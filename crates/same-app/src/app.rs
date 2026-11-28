@@ -11058,7 +11058,7 @@ impl Render for SameAppView {
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
+                if ev.keystroke.key == "escape" && !ev.is_held {
                     let prompt_focused = this
                         .prompt_input
                         .read(cx)
