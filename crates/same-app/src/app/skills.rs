@@ -664,6 +664,7 @@ impl SameAppView {
         self.skills_ui.validation_error = None;
         self.skills_ui.renaming = false;
         self.skills_ui.selected = Some(SelectedSkillItem::Managed(skill_id));
+        self.focus_settings_root = true;
         self.skills_ui.editor_input.update(cx, |s, cx| {
             s.set_value(content, window, cx);
         });
@@ -675,6 +676,7 @@ impl SameAppView {
         self.skills_ui.selected = Some(SelectedSkillItem::External(path));
         self.skills_ui.editor_dirty = false;
         self.skills_ui.renaming = false;
+        self.focus_settings_root = true;
     }
 
     pub(super) fn save_selected_skill(&mut self, cx: &mut Context<Self>) {
