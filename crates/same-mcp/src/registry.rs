@@ -68,6 +68,7 @@ impl McpRegistry {
                 || prev.command != server.command
                 || prev.args != server.args
                 || prev.url != server.url
+                || prev.exec_mode != server.exec_mode
         });
         if destination_changed && !has_new_secret {
             server.credential_ref = None;
@@ -115,12 +116,14 @@ impl McpRegistry {
     }
 
     pub fn delete_server(&self, id: &str) -> Result<()> {
-        if let Some(srv) = self.storage.get_mcp_server(id)? {
-            if let Some(cred_ref) = srv.credential_ref.as_deref() {
-                let _ = credentials::delete_secret(cred_ref);
-            }
-        }
+        let cred_ref = self
+            .storage
+            .get_mcp_server(id)?
+            .and_then(|srv| srv.credential_ref);
         self.storage.delete_mcp_server(id)?;
+        if let Some(key) = cred_ref.as_deref() {
+            let _ = credentials::delete_secret(key);
+        }
         self.events.publish(SameEvent::McpServerDeleted {
             server_id: id.to_string(),
         });
@@ -229,7 +232,8 @@ impl McpRegistry {
                 let same_endpoint = existing.transport == cfg.transport
                     && existing.command == cfg.command
                     && existing.args == cfg.args
-                    && existing.url == cfg.url;
+                    && existing.url == cfg.url
+                    && existing.exec_mode == cfg.exec_mode;
                 if same_endpoint && cfg.auth_type == McpAuthType::None && !has_new_secret {
                     cfg.auth_type = existing.auth_type;
                     cfg.auth_header = existing.auth_header.clone();

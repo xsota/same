@@ -21,7 +21,7 @@ use same_acp::exec::ExecTarget;
 use same_core::{McpCallLog, Storage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -49,6 +49,7 @@ struct GatewayInner {
     /// without dropping already-ready servers.
     tools_by_server: RwLock<HashMap<String, (String, Vec<Tool>)>>,
     cached_tools: RwLock<Vec<Tool>>,
+    catalog_version: AtomicU64,
     discovered_once: AtomicBool,
     /// Tracks upstream servers that failed during discovery so subsequent
     /// `tools/list` requests retry them after a bounded backoff.
@@ -78,6 +79,7 @@ impl McpGatewayServer {
                 router: RwLock::new(ToolRouter::new()),
                 tools_by_server: RwLock::new(HashMap::new()),
                 cached_tools: RwLock::new(Vec::new()),
+                catalog_version: AtomicU64::new(0),
                 discovered_once: AtomicBool::new(false),
                 failed_servers: RwLock::new(HashMap::new()),
                 storage,
@@ -124,6 +126,7 @@ impl McpGatewayServer {
         drop(router);
 
         *inner.cached_tools.write().await = exposed_tools.clone();
+        inner.catalog_version.fetch_add(1, Ordering::AcqRel);
         exposed_tools
     }
 
@@ -212,12 +215,20 @@ impl McpGatewayServer {
                         }
                         Err(err) => {
                             tracing::warn!(mcp_server = %sname, "Background MCP discovery failed: {err:#}");
-                            inner.tools_by_server.write().await.remove(&sid);
+                            let removed =
+                                inner.tools_by_server.write().await.remove(&sid).is_some();
                             inner
                                 .failed_servers
                                 .write()
                                 .await
                                 .insert(sid, Instant::now());
+                            if removed {
+                                let _ = Self::rebuild_exposed_tools(&inner).await;
+                                let peer = inner.downstream_peer.lock().await.clone();
+                                if let Some(peer) = peer {
+                                    let _ = peer.notify_tool_list_changed().await;
+                                }
+                            }
                         }
                     }
                 }
@@ -304,16 +315,37 @@ impl ServerHandler for McpGatewayServer {
                 .values()
                 .any(|ts| ts.elapsed() >= FAILED_DISCOVERY_RETRY_BACKOFF)
         };
-        let all_tools = if needs_initial || should_retry_failed {
-            self.refresh_tools().await
+        let (all_tools, version) = if needs_initial || should_retry_failed {
+            let tools = self.refresh_tools().await;
+            let ver = self.inner.catalog_version.load(Ordering::Acquire);
+            (tools, ver)
         } else {
-            self.inner.cached_tools.read().await.clone()
+            let tools = self.inner.cached_tools.read().await.clone();
+            let ver = self.inner.catalog_version.load(Ordering::Acquire);
+            (tools, ver)
         };
 
-        let offset: usize = request
-            .and_then(|p| p.cursor)
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
+        let offset: usize = match request.and_then(|p| p.cursor) {
+            None => 0,
+            Some(cursor) => {
+                let Some((ver_str, off_str)) = cursor.split_once(':') else {
+                    return Err(McpError::invalid_params("Invalid pagination cursor", None));
+                };
+                let Ok(cursor_ver) = ver_str.parse::<u64>() else {
+                    return Err(McpError::invalid_params("Invalid pagination cursor", None));
+                };
+                let Ok(off) = off_str.parse::<usize>() else {
+                    return Err(McpError::invalid_params("Invalid pagination cursor", None));
+                };
+                if cursor_ver != version {
+                    return Err(McpError::invalid_params(
+                        "Tool catalog changed; restart pagination without cursor",
+                        None,
+                    ));
+                }
+                off
+            }
+        };
 
         if offset >= all_tools.len() {
             return Ok(ListToolsResult::default());
@@ -323,7 +355,7 @@ impl ServerHandler for McpGatewayServer {
         let mut res = ListToolsResult::default();
         res.tools = all_tools[offset..end].to_vec();
         res.next_cursor = if end < all_tools.len() {
-            Some(end.to_string())
+            Some(format!("{version}:{end}"))
         } else {
             None
         };
