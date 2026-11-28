@@ -1039,6 +1039,7 @@ impl SameAppView {
                             let family = row.map(|i| this.font_names[i].clone());
                             this.set_font(mono, family, window, cx);
                             this.font_menu_open = None;
+                            window.focus(&this.focus_handle, cx);
                         }
                         cx.notify();
                     }
@@ -1281,7 +1282,11 @@ impl SameAppView {
             }
         })
         .detach();
-        app.prompt_input.update(cx, |s, cx| s.focus(window, cx));
+        if app.current_session().is_some() {
+            app.prompt_input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            window.focus(&app.focus_handle, cx);
+        }
         Ok(app)
     }
 
@@ -4943,6 +4948,7 @@ impl SameAppView {
     fn toggle_font_menu(&mut self, mono: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.font_menu_open == Some(mono) {
             self.font_menu_open = None;
+            window.focus(&self.focus_handle, cx);
             return;
         }
         self.font_menu_open = Some(mono);
@@ -8076,6 +8082,7 @@ impl SameAppView {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_font(mono, value.clone(), window, cx);
                     this.font_menu_open = None;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 })),
             )
@@ -11064,6 +11071,7 @@ impl Render for SameAppView {
                     } else if this.renaming_session_id.take().is_some()
                         || this.font_menu_open.take().is_some()
                     {
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     } else if this.active_view == MainView::Settings {
                         if this.settings_section == SettingsSection::Mcp
