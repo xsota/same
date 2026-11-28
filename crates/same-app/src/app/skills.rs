@@ -1385,6 +1385,7 @@ impl SameAppView {
                                 this.skills_ui.ai_generating = false;
                                 this.skills_ui.ai_request_id =
                                     this.skills_ui.ai_request_id.wrapping_add(1);
+                                this.focus_settings_root = true;
                                 cx.notify();
                             })),
                     )
@@ -2541,6 +2542,7 @@ impl SameAppView {
                                             match this.skills_ui.manager.delete_skill(&del_id) {
                                                 Ok(()) => {
                                                     this.skills_ui.selected = None;
+                                                    this.focus_settings_root = true;
                                                     this.reload_skills_state();
                                                     this.trigger_skills_sync_all(false);
                                                 }

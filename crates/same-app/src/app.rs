@@ -6504,6 +6504,7 @@ impl SameAppView {
                                                 };
                                             }
                                             this.editing_provider_id = None;
+                                            this.focus_settings_root = true;
                                             this.save_config();
                                             this.refresh_provider_checks();
                                             this.invalidate_and_refresh_quotas(Some(&pid_save));
@@ -6520,6 +6521,7 @@ impl SameAppView {
                                     .label(t(lang, "キャンセル", "Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.editing_provider_id = None;
+                                        this.focus_settings_root = true;
                                         cx.notify();
                                     })),
                                 ),
