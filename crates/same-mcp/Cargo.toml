@@ -1,0 +1,21 @@
+[package]
+name = "same-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+http = "1"
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-async-persistent", "crypto-rust", "tokio"] }
+rmcp.workspace = true
+same-acp.workspace = true
+same-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tokio-util = "0.7"
+tracing.workspace = true
+uuid.workspace = true

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/same-core",
     "crates/same-acp",
+    "crates/same-mcp",
     "crates/same-agent",
     "crates/same-app",
 ]
@@ -31,7 +32,9 @@ gpui-kit-assets = "0.11.0"
 notify-rust = "4.19"
 same-core = { path = "crates/same-core" }
 same-acp = { path = "crates/same-acp" }
+same-mcp = { path = "crates/same-mcp" }
 same-agent = { path = "crates/same-agent" }
+rmcp = { version = "3.12", features = ["server", "client", "transport-io", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "reqwest"] }
 
 # Keep only line tables for our own crates: backtraces still show file:line,
 # while target/ stays much smaller and linking is faster. Variables are not
