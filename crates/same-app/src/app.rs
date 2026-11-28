@@ -4845,7 +4845,9 @@ impl SameAppView {
         self.active_view = MainView::Settings;
         self.settings_section = section;
         self.show_skill_picker = false;
-        self.renaming_session_id = None;
+        if section != SettingsSection::Appearance {
+            self.font_menu_open = None;
+        }
         self.focus_settings_root = true;
         match section {
             SettingsSection::Providers => {
@@ -4867,6 +4869,7 @@ impl SameAppView {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = MainView::Chat;
+        self.font_menu_open = None;
         self.focus_settings_root = false;
         if self.current_session().is_some() {
             self.prompt_input.update(cx, |ta, cx| ta.focus(window, cx));
@@ -10969,6 +10972,7 @@ impl Render for SameAppView {
         self.apply_pending_skill_draft(window, cx);
         self.ensure_input_fields(window, cx);
         if std::mem::take(&mut self.focus_settings_root) && self.active_view == MainView::Settings {
+            self.commit_rename(cx);
             window.focus(&self.focus_handle, cx);
         }
         // Take keyboard answers on a new card, unless the user is typing.
