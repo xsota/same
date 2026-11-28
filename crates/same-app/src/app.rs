@@ -651,7 +651,7 @@ pub struct SameAppView {
     focus_approval: bool,
     /// Move focus to the root container at the next render after opening or
     /// switching a settings section so keyboard shortcuts stay active.
-    focus_settings_root: bool,
+    pub(super) focus_settings_root: bool,
     /// The window is in the foreground (no OS notifications then).
     window_active: bool,
     /// Per session: the approval mode before it switched to plan, restored
@@ -11027,8 +11027,7 @@ impl Render for SameAppView {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusPrompt, window, cx| {
-                this.active_view = MainView::Chat;
-                this.prompt_input.update(cx, |s, cx| s.focus(window, cx));
+                this.close_settings(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {

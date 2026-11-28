@@ -531,6 +531,7 @@ impl SameAppView {
                 self.mcp_ui.selected_id = Some(saved.id.clone());
                 self.mcp_ui.mode = McpPanelMode::Detail;
                 self.mcp_ui.form_error = None;
+                self.focus_settings_root = true;
                 self.refresh_mcp_state();
                 self.note(
                     NoteKind::Info,
@@ -593,6 +594,7 @@ impl SameAppView {
                 }
                 self.mcp_ui.mode = McpPanelMode::Detail;
                 self.mcp_ui.form_error = None;
+                self.focus_settings_root = true;
                 self.refresh_mcp_state();
                 self.note(
                     NoteKind::Info,
@@ -804,6 +806,9 @@ impl SameAppView {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mcp_ui.selected_id = Some(id.clone());
+                                if this.mcp_ui.mode != McpPanelMode::Detail {
+                                    this.focus_settings_root = true;
+                                }
                                 this.mcp_ui.mode = McpPanelMode::Detail;
                                 this.mcp_ui.logs = this
                                     .storage
@@ -1288,6 +1293,7 @@ impl SameAppView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mcp_ui.mode = McpPanelMode::Detail;
                                 this.mcp_ui.form_error = None;
+                                this.focus_settings_root = true;
                                 cx.notify();
                             })),
                     ),
@@ -1401,6 +1407,7 @@ impl SameAppView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mcp_ui.mode = McpPanelMode::Detail;
                                 this.mcp_ui.form_error = None;
+                                this.focus_settings_root = true;
                                 cx.notify();
                             })),
                     ),
