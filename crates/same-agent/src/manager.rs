@@ -1398,7 +1398,7 @@ impl AgentManager {
                     Ok(translated)
                 })
                 .collect();
-            let mcp_plan_res: Result<crate::mcp::McpDeliveryPlan> =
+            let mcp_prep_fut = async {
                 if let Some(mcp_ctx) = req.mcp_context.as_ref() {
                     match crate::mcp::prepare_mcp_delivery(
                         mcp_ctx,
@@ -1432,7 +1432,23 @@ impl AgentManager {
                         .await
                 } else {
                     Ok(crate::mcp::McpDeliveryPlan::default())
-                };
+                }
+            };
+            let mcp_plan_res: Result<crate::mcp::McpDeliveryPlan> = tokio::select! {
+                _ = &mut cancel_rx => {
+                    manager.cancellers.lock().await.remove(&sid);
+                    manager.withdraw_acp_permissions(&sid).await;
+                    manager.events.publish(SameEvent::SessionCancelled {
+                        session_id: sid.clone(),
+                    });
+                    manager.events.publish(SameEvent::SessionStatusChanged {
+                        session_id: sid,
+                        status: SessionStatus::Cancelled,
+                    });
+                    return;
+                }
+                res = mcp_prep_fut => res,
+            };
             let res = match (files_res, mcp_plan_res) {
                 (Err(err), _) | (_, Err(err)) => Err(err),
                 (Ok(files), Ok(mcp_plan)) => match req.provider.kind {

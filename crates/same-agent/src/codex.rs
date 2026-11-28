@@ -161,15 +161,17 @@ fn codex_fingerprint(
     provider: &ProviderConfig,
     cwd: &Path,
     target: &ExecTarget,
+    mcp_args: &[String],
     mcp_hash: &str,
 ) -> String {
     format!(
-        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{}",
+        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{}",
         provider.command,
         provider.args,
         provider.env,
         cwd.display(),
         target,
+        mcp_args,
         mcp_hash,
     )
 }
@@ -205,7 +207,7 @@ pub(crate) async fn run_codex_turn(
     mut t: CodexTurnRequest<'_>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let fingerprint = codex_fingerprint(t.provider, t.cwd, t.target, t.mcp_hash);
+    let fingerprint = codex_fingerprint(t.provider, t.cwd, t.target, t.mcp_args, t.mcp_hash);
     let mut lease = t.pool.lease(t.session_id).await;
     if lease.reusable(&fingerprint).await.is_none() {
         let mut args = ArgList::new(&t.provider.args);

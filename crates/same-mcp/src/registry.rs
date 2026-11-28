@@ -40,9 +40,11 @@ impl McpRegistry {
         let prev_cred_ref = existing.as_ref().and_then(|e| e.credential_ref.clone());
         server.updated_at = Utc::now();
 
+        let has_new_secret = secret.is_some_and(|s| !s.is_empty());
+
         // If an existing server's upstream command/URL/transport/launch context
-        // changed, revoke prior Read Only approvals and stale per-tool rules so
-        // the replacement server cannot silently inherit approval.
+        // or authentication changed, revoke prior Read Only approvals and stale
+        // per-tool rules so the replacement context cannot silently inherit approval.
         let upstream_changed = existing.as_ref().is_some_and(|prev| {
             prev.transport != server.transport
                 || prev.command != server.command
@@ -51,6 +53,9 @@ impl McpRegistry {
                 || prev.exec_mode != server.exec_mode
                 || prev.env != server.env
                 || prev.headers != server.headers
+                || prev.auth_type != server.auth_type
+                || prev.auth_header != server.auth_header
+                || has_new_secret
         });
         if upstream_changed {
             server.read_only_allowed = false;
@@ -64,7 +69,6 @@ impl McpRegistry {
                 || prev.args != server.args
                 || prev.url != server.url
         });
-        let has_new_secret = secret.is_some_and(|s| !s.is_empty());
         if destination_changed && !has_new_secret {
             server.credential_ref = None;
         }
@@ -185,56 +189,126 @@ impl McpRegistry {
         enable_on_confirm: bool,
     ) -> Result<Vec<McpServerConfig>> {
         let mut imported = parse_mcp_servers_json(raw, scope, scope_id.clone())?;
+        let now = Utc::now();
 
-        // Pre-validate the entire batch for cross-scope conflicts before
-        // writing any servers or credentials.
-        for item in &mut imported {
-            item.config.enabled = enable_on_confirm;
-            if let Some(existing) = self.storage.get_mcp_server_by_name(&item.config.name)? {
+        struct PreparedImport {
+            config: McpServerConfig,
+            is_new: bool,
+            upstream_changed: bool,
+            prev_cred_ref: Option<String>,
+            secret: Option<String>,
+        }
+
+        // 1. Pre-validate all entries for scope conflicts before writing anything.
+        let mut prepared = Vec::with_capacity(imported.len());
+        for item in imported.drain(..) {
+            let mut cfg = item.config;
+            cfg.enabled = enable_on_confirm;
+            cfg.updated_at = now;
+            let secret = item.extracted_secret.filter(|s| !s.is_empty());
+            let has_new_secret = secret.is_some();
+
+            let existing = self.storage.get_mcp_server_by_name(&cfg.name)?;
+            let is_new = existing.is_none();
+            let prev_cred_ref = existing.as_ref().and_then(|e| e.credential_ref.clone());
+            let mut upstream_changed = false;
+
+            if let Some(existing) = existing {
                 if existing.scope != scope || existing.scope_id != scope_id {
                     anyhow::bail!(
                         "MCP server '{}' already exists in a different scope ({}); rename it or import into the same scope",
-                        item.config.name,
+                        cfg.name,
                         existing.scope.as_str()
                     );
                 }
-                item.config.id = existing.id.clone();
-                item.config.created_at = existing.created_at;
-                // Preserve existing permission policy (Ask / Deny / Allow) and
-                // Read Only opt-in; `save_server` will revoke Read Only if the
-                // upstream command/URL changed.
-                item.config.default_permission = existing.default_permission;
-                item.config.read_only_allowed = existing.read_only_allowed;
+                cfg.id = existing.id.clone();
+                cfg.created_at = existing.created_at;
+                cfg.default_permission = existing.default_permission;
+                cfg.read_only_allowed = existing.read_only_allowed;
 
-                // Preserve existing keyring authentication when re-importing a
-                // credential-free export for the same upstream endpoint.
-                let same_endpoint = existing.transport == item.config.transport
-                    && existing.command == item.config.command
-                    && existing.args == item.config.args
-                    && existing.url == item.config.url;
-                if same_endpoint
-                    && item.config.auth_type == McpAuthType::None
-                    && item.extracted_secret.is_none()
-                {
-                    item.config.auth_type = existing.auth_type;
-                    item.config.auth_header = existing.auth_header;
-                    item.config.credential_ref = existing.credential_ref;
+                let same_endpoint = existing.transport == cfg.transport
+                    && existing.command == cfg.command
+                    && existing.args == cfg.args
+                    && existing.url == cfg.url;
+                if same_endpoint && cfg.auth_type == McpAuthType::None && !has_new_secret {
+                    cfg.auth_type = existing.auth_type;
+                    cfg.auth_header = existing.auth_header.clone();
+                    cfg.credential_ref = existing.credential_ref.clone();
+                }
+
+                upstream_changed = !same_endpoint
+                    || existing.exec_mode != cfg.exec_mode
+                    || existing.env != cfg.env
+                    || existing.headers != cfg.headers
+                    || existing.auth_type != cfg.auth_type
+                    || existing.auth_header != cfg.auth_header
+                    || has_new_secret;
+                if upstream_changed {
+                    cfg.read_only_allowed = false;
+                }
+                if !same_endpoint && !has_new_secret {
+                    cfg.credential_ref = None;
                 }
             }
+
+            prepared.push(PreparedImport {
+                config: cfg,
+                is_new,
+                upstream_changed,
+                prev_cred_ref,
+                secret,
+            });
         }
 
-        let mut saved = Vec::with_capacity(imported.len());
-        for item in imported {
-            let server_id = item.config.id.clone();
-            let cfg = self.save_server(item.config, item.extracted_secret.as_deref())?;
-            if !enable_on_confirm {
-                // Ensure existing project-level `enabled = true` overrides
-                // cannot activate an unconfirmed/disabled re-import.
-                self.storage
-                    .clear_enabled_mcp_assignments_for_server(&server_id)?;
+        // 2. Stage all replacement secrets in the OS keyring before touching SQLite.
+        let mut staged_keys: Vec<String> = Vec::new();
+        for item in &mut prepared {
+            if let Some(sec) = item.secret.as_deref() {
+                let new_key = credentials::new_credential_key(&item.config.id);
+                if let Err(err) = credentials::store_secret(&new_key, sec) {
+                    for k in &staged_keys {
+                        let _ = credentials::delete_secret(k);
+                    }
+                    return Err(err);
+                }
+                item.config.credential_ref = Some(new_key.clone());
+                staged_keys.push(new_key);
             }
-            saved.push(cfg);
         }
+
+        // 3. Commit all servers, rule resets, and assignment clears atomically.
+        let clear_enabled = !enable_on_confirm;
+        let batch_ops: Vec<(McpServerConfig, bool, bool)> = prepared
+            .iter()
+            .map(|p| (p.config.clone(), p.upstream_changed, clear_enabled))
+            .collect();
+        if let Err(err) = self.storage.apply_mcp_server_batch(&batch_ops) {
+            for k in &staged_keys {
+                let _ = credentials::delete_secret(k);
+            }
+            return Err(err);
+        }
+
+        // 4. Clean up superseded credentials and publish events.
+        let mut saved = Vec::with_capacity(prepared.len());
+        for p in prepared {
+            if let Some(old_key) = p.prev_cred_ref.as_deref() {
+                if p.config.credential_ref.as_deref() != Some(old_key) {
+                    let _ = credentials::delete_secret(old_key);
+                }
+            }
+            if p.is_new {
+                self.events.publish(SameEvent::McpServerCreated {
+                    server_id: p.config.id.clone(),
+                });
+            } else {
+                self.events.publish(SameEvent::McpServerUpdated {
+                    server_id: p.config.id.clone(),
+                });
+            }
+            saved.push(p.config);
+        }
+        self.events.publish(SameEvent::McpConfigChanged);
         Ok(saved)
     }
 

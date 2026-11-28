@@ -29,6 +29,10 @@ use uuid::Uuid;
 
 const PAGE_SIZE: usize = 100;
 const FAILED_DISCOVERY_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// Maximum time `refresh_tools` blocks waiting for slow upstreams before
+/// returning already-discovered healthy tools and letting slower servers
+/// finish in the background (emitting `notifications/tools/list_changed`).
+const DISCOVERY_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct McpGatewayServer {
@@ -41,6 +45,9 @@ struct GatewayInner {
     read_only: bool,
     pool: UpstreamPool,
     router: RwLock<ToolRouter>,
+    /// Per-server discovered raw tools so background completions merge cleanly
+    /// without dropping already-ready servers.
+    tools_by_server: RwLock<HashMap<String, (String, Vec<Tool>)>>,
     cached_tools: RwLock<Vec<Tool>>,
     discovered_once: AtomicBool,
     /// Tracks upstream servers that failed during discovery so subsequent
@@ -69,6 +76,7 @@ impl McpGatewayServer {
                 read_only,
                 pool,
                 router: RwLock::new(ToolRouter::new()),
+                tools_by_server: RwLock::new(HashMap::new()),
                 cached_tools: RwLock::new(Vec::new()),
                 discovered_once: AtomicBool::new(false),
                 failed_servers: RwLock::new(HashMap::new()),
@@ -78,63 +86,33 @@ impl McpGatewayServer {
         }
     }
 
-    /// Discovers tools from all active upstream servers in parallel, isolates
-    /// per-server errors, preserves established tool name bindings, and applies
-    /// permission filtering.
-    pub async fn refresh_tools(&self) -> Vec<Tool> {
-        let entries: Vec<(String, String)> = self
-            .inner
-            .pool
-            .server_entries()
-            .into_iter()
-            .map(|e| (e.config.id.clone(), e.config.name.clone()))
-            .collect();
-
-        let mut join_set = tokio::task::JoinSet::new();
-        for (server_id, server_name) in entries {
-            let inner = self.inner.clone();
-            join_set.spawn(async move {
-                let res = inner.pool.list_tools(&server_id).await;
-                (server_id, server_name, res)
-            });
-        }
-
-        let mut collected: Vec<(String, String, Vec<Tool>)> = Vec::new();
-        let mut failed_now: HashMap<String, Instant> = HashMap::new();
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok((sid, sname, Ok(tools))) => collected.push((sid, sname, tools)),
-                Ok((sid, sname, Err(err))) => {
-                    tracing::warn!(mcp_server = %sname, "Skipping unavailable MCP server: {err:#}");
-                    failed_now.insert(sid, Instant::now());
-                }
-                Err(err) => {
-                    tracing::warn!("Upstream tool discovery task failed: {err}");
-                }
-            }
-        }
-        // Keep deterministic order by server name.
+    async fn rebuild_exposed_tools(inner: &GatewayInner) -> Vec<Tool> {
+        let mut collected: Vec<(String, String, Vec<Tool>)> = {
+            let map = inner.tools_by_server.read().await;
+            map.iter()
+                .map(|(sid, (sname, tools))| (sid.clone(), sname.clone(), tools.clone()))
+                .collect()
+        };
         collected.sort_by(|a, b| a.1.cmp(&b.1));
 
         // Preserve existing `ToolRouter` bindings across refreshes so a missing
         // server can never cause another tool to hijack an already-exposed name.
-        let mut router = self.inner.router.write().await;
+        let mut router = inner.router.write().await;
         let mut exposed_tools = Vec::new();
 
         for (server_id, server_name, tools) in collected {
-            let Some(entry) = self.inner.pool.get_entry(&server_id) else {
+            let Some(entry) = inner.pool.get_entry(&server_id) else {
                 continue;
             };
             for mut tool in tools {
                 let original_name = tool.name.to_string();
                 let decision =
-                    evaluate_tool_permission(&entry.policy, &original_name, self.inner.read_only);
+                    evaluate_tool_permission(&entry.policy, &original_name, inner.read_only);
                 if matches!(decision, ToolDecision::Deny(_)) {
                     continue;
                 }
                 let exposed_name = router.register(&server_id, &server_name, &original_name);
                 tool.name = exposed_name.into();
-                // Prefix description with server name so the agent knows its origin.
                 let prefix = format!("[MCP: {server_name}] ");
                 tool.description = Some(match tool.description {
                     Some(desc) if !desc.is_empty() => format!("{prefix}{desc}").into(),
@@ -145,9 +123,107 @@ impl McpGatewayServer {
         }
         drop(router);
 
-        *self.inner.failed_servers.write().await = failed_now;
-        *self.inner.cached_tools.write().await = exposed_tools.clone();
+        *inner.cached_tools.write().await = exposed_tools.clone();
+        exposed_tools
+    }
+
+    /// Discovers tools from all active upstream servers in parallel within
+    /// [`DISCOVERY_WAIT_BUDGET`]. Slow upstreams finish in the background and
+    /// emit `notifications/tools/list_changed` once ready so they never block
+    /// healthy servers during downstream client startup.
+    pub async fn refresh_tools(&self) -> Vec<Tool> {
+        let entries: Vec<(String, String)> = self
+            .inner
+            .pool
+            .server_entries()
+            .into_iter()
+            .map(|e| (e.config.id.clone(), e.config.name.clone()))
+            .collect();
+
+        if entries.is_empty() {
+            self.inner.discovered_once.store(true, Ordering::Release);
+            return Vec::new();
+        }
+
+        let total = entries.len();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (server_id, server_name) in entries {
+            let inner = self.inner.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = inner.pool.list_tools(&server_id).await;
+                let _ = tx.send((server_id, server_name, res));
+            });
+        }
+        drop(tx);
+
+        let deadline = tokio::time::Instant::now() + DISCOVERY_WAIT_BUDGET;
+        let mut received = 0usize;
+        while received < total {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some((sid, sname, Ok(tools)))) => {
+                    received += 1;
+                    self.inner
+                        .tools_by_server
+                        .write()
+                        .await
+                        .insert(sid.clone(), (sname, tools));
+                    self.inner.failed_servers.write().await.remove(&sid);
+                }
+                Ok(Some((sid, sname, Err(err)))) => {
+                    received += 1;
+                    tracing::warn!(mcp_server = %sname, "Skipping unavailable MCP server: {err:#}");
+                    self.inner.tools_by_server.write().await.remove(&sid);
+                    self.inner
+                        .failed_servers
+                        .write()
+                        .await
+                        .insert(sid, Instant::now());
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        let exposed_tools = Self::rebuild_exposed_tools(&self.inner).await;
         self.inner.discovered_once.store(true, Ordering::Release);
+
+        // Let any slower upstreams complete asynchronously and notify downstream.
+        if received < total {
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                while let Some((sid, sname, res)) = rx.recv().await {
+                    match res {
+                        Ok(tools) => {
+                            inner
+                                .tools_by_server
+                                .write()
+                                .await
+                                .insert(sid.clone(), (sname, tools));
+                            inner.failed_servers.write().await.remove(&sid);
+                            let _ = Self::rebuild_exposed_tools(&inner).await;
+                            let peer = inner.downstream_peer.lock().await.clone();
+                            if let Some(peer) = peer {
+                                let _ = peer.notify_tool_list_changed().await;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(mcp_server = %sname, "Background MCP discovery failed: {err:#}");
+                            inner.tools_by_server.write().await.remove(&sid);
+                            inner
+                                .failed_servers
+                                .write()
+                                .await
+                                .insert(sid, Instant::now());
+                        }
+                    }
+                }
+            });
+        }
+
         exposed_tools
     }
 

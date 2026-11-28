@@ -1661,6 +1661,96 @@ impl Storage {
         Ok(())
     }
 
+    /// Atomically applies a batch of MCP server upserts, optional tool-rule
+    /// clears, and optional positive-assignment clears in a single SQLite
+    /// transaction.
+    pub fn apply_mcp_server_batch(&self, ops: &[(McpServerConfig, bool, bool)]) -> Result<()> {
+        for (server, _, _) in ops {
+            server.validate()?;
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (server, clear_tool_rules, clear_enabled_assignments) in ops {
+            let args_json = serde_json::to_string(&server.args)?;
+            let env_json = serde_json::to_string(&server.env)?;
+            let headers_json = serde_json::to_string(&server.headers)?;
+            tx.execute(
+                "INSERT INTO mcp_servers (
+                    id, name, description, transport, command, args_json, env_json,
+                    url, headers_json, auth_type, auth_header, credential_ref,
+                    exec_mode, scope, scope_id, timeout_secs, enabled,
+                    default_permission, read_only_allowed, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20, ?21
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    description = excluded.description,
+                    transport = excluded.transport,
+                    command = excluded.command,
+                    args_json = excluded.args_json,
+                    env_json = excluded.env_json,
+                    url = excluded.url,
+                    headers_json = excluded.headers_json,
+                    auth_type = excluded.auth_type,
+                    auth_header = excluded.auth_header,
+                    credential_ref = excluded.credential_ref,
+                    exec_mode = excluded.exec_mode,
+                    scope = excluded.scope,
+                    scope_id = excluded.scope_id,
+                    timeout_secs = excluded.timeout_secs,
+                    enabled = excluded.enabled,
+                    default_permission = excluded.default_permission,
+                    read_only_allowed = excluded.read_only_allowed,
+                    updated_at = excluded.updated_at",
+                params![
+                    server.id,
+                    server.name.trim(),
+                    server.description,
+                    server.transport.as_str(),
+                    server.command,
+                    args_json,
+                    env_json,
+                    server.url,
+                    headers_json,
+                    server.auth_type.as_str(),
+                    server.auth_header,
+                    server.credential_ref,
+                    server.exec_mode.encode(),
+                    server.scope.as_str(),
+                    server.scope_id,
+                    server.timeout_secs as i64,
+                    server.enabled as i64,
+                    server.default_permission.as_str(),
+                    server.read_only_allowed as i64,
+                    server.created_at.to_rfc3339(),
+                    server.updated_at.to_rfc3339(),
+                ],
+            )?;
+            if *clear_tool_rules {
+                tx.execute(
+                    "DELETE FROM mcp_tool_rules WHERE server_id = ?1",
+                    params![server.id],
+                )?;
+            }
+            if *clear_enabled_assignments {
+                tx.execute(
+                    "UPDATE mcp_server_assignments SET enabled = NULL WHERE server_id = ?1 AND enabled = 1",
+                    params![server.id],
+                )?;
+                tx.execute(
+                    "DELETE FROM mcp_server_assignments WHERE server_id = ?1 AND enabled IS NULL AND permission_override IS NULL",
+                    params![server.id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reads MCP servers, assignments, and tool rules from a single consistent
     /// SQLite transaction snapshot.
     pub fn snapshot_mcp_policy_inputs(
