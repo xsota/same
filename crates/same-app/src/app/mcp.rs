@@ -273,6 +273,7 @@ impl SameAppView {
     fn begin_create_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mcp_ui.mode = McpPanelMode::Create;
         self.mcp_ui.editing_id = None;
+        self.focus_settings_root = true;
         self.mcp_ui.form_transport = McpTransportKind::Stdio;
         self.mcp_ui.form_auth_type = McpAuthType::None;
         self.mcp_ui.form_exec_mode = McpExecMode::Auto;
@@ -324,6 +325,7 @@ impl SameAppView {
     ) {
         self.mcp_ui.mode = McpPanelMode::Edit;
         self.mcp_ui.editing_id = Some(server.id.clone());
+        self.focus_settings_root = true;
         self.mcp_ui.form_transport = server.transport;
         self.mcp_ui.form_auth_type = server.auth_type;
         self.mcp_ui.form_exec_mode = server.exec_mode.clone();
@@ -702,6 +704,7 @@ impl SameAppView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mcp_ui.mode = McpPanelMode::ImportJson;
                                 this.mcp_ui.form_error = None;
+                                this.focus_settings_root = true;
                                 cx.notify();
                             })),
                     )
