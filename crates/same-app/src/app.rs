@@ -1,4 +1,5 @@
 mod approvals;
+mod mcp;
 mod parallel;
 mod skills;
 mod token_stats;
@@ -484,6 +485,10 @@ enum UiAsyncMsg {
         git_info: GitInfo,
         worktrees: Option<Vec<same_core::WorktreeInfo>>,
     },
+    McpHealthChecked {
+        generation: u64,
+        result: same_mcp::McpHealthCheckResult,
+    },
 }
 
 enum UpdateState {
@@ -504,6 +509,7 @@ const MODELS_CACHE_FILE: &str = "models_cache.json";
 enum MainView {
     Chat,
     Skills,
+    Mcp,
     Usage,
     Settings,
 }
@@ -737,6 +743,8 @@ pub struct SameAppView {
     font_menu_open: Option<bool>,
     // Skills Manager
     skills_ui: skills::SkillsUiState,
+    // MCP Gateway Manager
+    mcp_ui: mcp::McpUiState,
     /// Virtualized rows of the font dropdown, one per `font_rows` entry.
     /// Shared by both pickers (only one is open at a time).
     font_list: ListState,
@@ -1019,6 +1027,7 @@ impl SameAppView {
             window,
             cx,
         );
+        let mcp_ui = mcp::McpUiState::new(storage.clone(), events.clone(), window, cx);
         subscriptions.push(cx.subscribe_in(
             &skills_ui.editor_input,
             window,
@@ -1173,6 +1182,7 @@ impl SameAppView {
             font_menu_open: None,
             font_search,
             skills_ui,
+            mcp_ui,
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
             background_alerts: Vec::new(),
@@ -3130,6 +3140,17 @@ impl SameAppView {
                     _ => {}
                 }
             }
+            UiAsyncMsg::McpHealthChecked { generation, result } => {
+                self.mcp_ui.testing_ids.remove(&result.server_id);
+                let current_gen = *self
+                    .mcp_ui
+                    .health_generations
+                    .get(&result.server_id)
+                    .unwrap_or(&0);
+                if generation == current_gen {
+                    self.mcp_ui.health.insert(result.server_id.clone(), result);
+                }
+            }
             UiAsyncMsg::UpdateChecked { result, manual } => {
                 let lang = self.config.language;
                 match result {
@@ -3793,6 +3814,13 @@ impl SameAppView {
             SameEvent::SkillConflictDetected { skill_name, detail } => {
                 self.logs
                     .push(format!("[skills] conflict on '{skill_name}': {detail}"));
+            }
+            SameEvent::McpServerCreated { .. }
+            | SameEvent::McpServerUpdated { .. }
+            | SameEvent::McpServerDeleted { .. }
+            | SameEvent::McpAssignmentChanged { .. }
+            | SameEvent::McpConfigChanged => {
+                self.refresh_mcp_state();
             }
         }
         (true, false)
@@ -4507,6 +4535,13 @@ impl SameAppView {
                 resolution: self.skills_ui.resolution.clone(),
                 explicit_skills: explicit_skill_pairs,
             }),
+            mcp_context: Some(same_agent::PromptMcpContext {
+                storage: self.storage.clone(),
+                db_path: self.paths.db_file.clone(),
+                workspace_id: self.current_project().map(|p| p.workspace_id.clone()),
+                project_id: self.selected_project_id.clone(),
+                quest_id: session.quest_id.clone(),
+            }),
         });
         if let Err(err) = start_res {
             self.live_drafts.remove(&session.id);
@@ -5184,6 +5219,25 @@ impl SameAppView {
             cx.notify();
         }));
 
+        let mcp_button = title_icon_button(
+            "sidebar-mcp",
+            IconName::Globe,
+            self.active_view == MainView::Mcp,
+            &theme,
+        )
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(t(lang, "MCP管理", "MCP Manager"))
+                .build(window, cx)
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.active_view == MainView::Mcp {
+                this.active_view = MainView::Chat;
+            } else {
+                this.open_mcp_view();
+            }
+            cx.notify();
+        }));
+
         // The one way into the settings (and back out).
         let settings_button = title_icon_button(
             "sidebar-settings",
@@ -5237,6 +5291,7 @@ impl SameAppView {
                             .gap_1()
                             .child(settings_button)
                             .child(skills_button)
+                            .child(mcp_button)
                             .child(format!("SAME {}", updater::display_version())),
                     )
                     .when_some(
@@ -8000,6 +8055,30 @@ impl SameAppView {
                                         cx.notify();
                                     }))
                             })
+                            .child({
+                                let active_mcp = self.active_mcp_server_count();
+                                let label = if active_mcp > 0 {
+                                    format!("MCP ({active_mcp})")
+                                } else {
+                                    "MCP".to_string()
+                                };
+                                Button::new("chat-header-mcp")
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(match lang {
+                                        Language::Ja => format!(
+                                            "有効なMCPサーバー: {active_mcp} 件（クリックで管理画面を開く）"
+                                        ),
+                                        Language::En => format!(
+                                            "Active MCP servers: {active_mcp} (click to manage)"
+                                        ),
+                                    })
+                                    .label(label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_mcp_view();
+                                        cx.notify();
+                                    }))
+                            })
                             // Where this project's agents run (Windows only: WSL or not).
                             .when(cfg!(windows), |el| {
                                 let mode = self.exec_mode();
@@ -9707,6 +9786,7 @@ impl SameAppView {
         } else {
             tc.title.clone()
         };
+        let mcp_origin = mcp::parse_mcp_tool_origin(&title);
         let mono = theme.mono_font_family.clone();
         div()
             .v_flex()
@@ -9731,6 +9811,16 @@ impl SameAppView {
                         "▸"
                     }))
                     .child(div().text_color(color).child(badge))
+                    .when_some(mcp_origin, |el, (srv, _)| {
+                        el.child(
+                            div()
+                                .px_1()
+                                .rounded(px(3.0))
+                                .bg(accent().opacity(0.18))
+                                .text_color(accent_text())
+                                .child(format!("MCP: {srv}")),
+                        )
+                    })
                     .when_some(tc.kind.clone(), |el, k| {
                         el.child(
                             div()
@@ -10686,6 +10776,9 @@ impl SameAppView {
             MainView::Skills => {
                 crumbs.push(t(lang, "スキル", "Skills").into());
             }
+            MainView::Mcp => {
+                crumbs.push("MCP".into());
+            }
             MainView::Usage => {
                 crumbs.push(t(lang, "使用量", "Usage").into());
             }
@@ -10954,6 +11047,7 @@ impl Render for SameAppView {
                     .child(match self.active_view {
                         MainView::Chat => self.render_chat_view(cx).into_any_element(),
                         MainView::Skills => self.render_skills_view(cx).into_any_element(),
+                        MainView::Mcp => self.render_mcp_view(cx).into_any_element(),
                         MainView::Usage => self.render_usage_view(cx).into_any_element(),
                         MainView::Settings => self.render_settings_view(cx).into_any_element(),
                     })

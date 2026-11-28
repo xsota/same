@@ -15,13 +15,30 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("mcp")
+        && args.get(2).map(String::as_str) == Some("serve")
+    {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+            )
+            .init();
+        if let Err(err) = run_mcp_serve_cli(&args[3..]) {
+            eprintln!("same mcp serve failed: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let first_arg = std::env::args().nth(1);
+    let first_arg = args.get(1).cloned();
     if matches!(first_arg.as_deref(), Some("--version" | "-V")) {
         println!("same {}", updater::display_version());
         return;
@@ -65,4 +82,34 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+fn run_mcp_serve_cli(args: &[String]) -> anyhow::Result<()> {
+    let mut profile_id: Option<String> = None;
+    let mut db_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                i += 1;
+                profile_id = args.get(i).cloned();
+            }
+            "--db" => {
+                i += 1;
+                db_path = args.get(i).map(PathBuf::from);
+            }
+            other => {
+                anyhow::bail!("Unknown argument for `same mcp serve`: {other}");
+            }
+        }
+        i += 1;
+    }
+    let profile_id =
+        profile_id.ok_or_else(|| anyhow::anyhow!("Missing required --profile <profile-id>"))?;
+    let db_path = match db_path {
+        Some(p) => p,
+        None => same_core::AppPaths::resolve()?.db_file,
+    };
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(same_mcp::serve_profile_stdio(&profile_id, &db_path))
 }
