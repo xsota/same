@@ -10853,6 +10853,10 @@ impl SameAppView {
                             .flex_shrink_0()
                             .when(in_settings, |el| {
                                 el.cursor_pointer()
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
                                     .tooltip(move |window, cx| {
                                         gpui_component::tooltip::Tooltip::new(t(
                                             lang,
