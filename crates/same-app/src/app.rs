@@ -649,6 +649,9 @@ pub struct SameAppView {
     approval_focus: FocusHandle,
     /// Move the focus to that card at the next render.
     focus_approval: bool,
+    /// Move focus to the root container at the next render after opening or
+    /// switching a settings section so keyboard shortcuts stay active.
+    focus_settings_root: bool,
     /// The window is in the foreground (no OS notifications then).
     window_active: bool,
     /// Per session: the approval mode before it switched to plan, restored
@@ -1131,6 +1134,7 @@ impl SameAppView {
             pending_inputs: vec![],
             approval_focus: cx.focus_handle(),
             focus_approval: false,
+            focus_settings_root: false,
             window_active: true,
             pre_plan_mode: HashMap::new(),
             slash_commands: HashMap::new(),
@@ -4840,6 +4844,7 @@ impl SameAppView {
     fn open_settings(&mut self, section: SettingsSection) {
         self.active_view = MainView::Settings;
         self.settings_section = section;
+        self.focus_settings_root = true;
         match section {
             SettingsSection::Providers => {
                 self.refresh_provider_checks();
@@ -4855,6 +4860,16 @@ impl SameAppView {
                 self.refresh_usage_on_open();
             }
             SettingsSection::General | SettingsSection::Appearance | SettingsSection::About => {}
+        }
+    }
+
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = MainView::Chat;
+        self.focus_settings_root = false;
+        if self.current_session().is_some() {
+            self.prompt_input.update(cx, |ta, cx| ta.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
         }
     }
 
@@ -6773,8 +6788,8 @@ impl SameAppView {
                     .gap_2()
                     .child(t(lang, "← チャットに戻る", "← Back to chat")),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.active_view = MainView::Chat;
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.close_settings(window, cx);
                 cx.notify();
             }));
 
@@ -10841,8 +10856,8 @@ impl SameAppView {
                                         ))
                                         .build(window, cx)
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_view = MainView::Chat;
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_settings(window, cx);
                                         cx.notify();
                                     }))
                             })
@@ -10934,8 +10949,8 @@ impl SameAppView {
                                     ))
                                     .build(window, cx)
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_view = MainView::Chat;
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_settings(window, cx);
                                     cx.notify();
                                 })),
                         )
@@ -10951,6 +10966,9 @@ impl Render for SameAppView {
         }
         self.apply_pending_skill_draft(window, cx);
         self.ensure_input_fields(window, cx);
+        if std::mem::take(&mut self.focus_settings_root) && self.active_view == MainView::Settings {
+            window.focus(&self.focus_handle, cx);
+        }
         // Take keyboard answers on a new card, unless the user is typing.
         if std::mem::take(&mut self.focus_approval) && self.active_view == MainView::Chat {
             let typing = !self.prompt_input.read(cx).value().is_empty()
@@ -11013,9 +11031,9 @@ impl Render for SameAppView {
                 this.show_right_panel = !this.show_right_panel;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 if this.active_view == MainView::Settings {
-                    this.active_view = MainView::Chat;
+                    this.close_settings(window, cx);
                 } else {
                     let section = this.settings_section;
                     this.open_settings(section);
@@ -11043,8 +11061,9 @@ impl Render for SameAppView {
                         {
                             this.mcp_ui.mode = mcp::McpPanelMode::Detail;
                             this.mcp_ui.form_error = None;
+                            window.focus(&this.focus_handle, cx);
                         } else {
-                            this.active_view = MainView::Chat;
+                            this.close_settings(window, cx);
                         }
                         cx.notify();
                     } else if prompt_focused

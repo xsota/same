@@ -4,7 +4,7 @@
 //! The numbers come from the provider's own CLI (see `same_agent::quota`);
 //! anything a provider cannot report is shown as unavailable, never guessed.
 
-use super::{settings_card, settings_header, MainView, SameAppView, SettingsSection, UiAsyncMsg};
+use super::{settings_card, settings_header, SameAppView, SettingsSection, UiAsyncMsg};
 use crate::i18n::t;
 use crate::theme::{status_amber, status_red};
 use chrono::{DateTime, Local, Utc};
@@ -525,9 +525,9 @@ impl SameAppView {
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.is_viewing_section(SettingsSection::Usage) {
-                                    this.active_view = MainView::Chat;
+                                    this.close_settings(window, cx);
                                 } else {
                                     this.open_usage();
                                 }
@@ -738,9 +738,9 @@ impl SameAppView {
                     })
                     .build(window, cx)
                 })
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     if this.is_viewing_section(SettingsSection::Usage) {
-                        this.active_view = MainView::Chat;
+                        this.close_settings(window, cx);
                     } else {
                         this.open_usage();
                     }
