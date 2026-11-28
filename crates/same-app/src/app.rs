@@ -6794,6 +6794,7 @@ impl SameAppView {
             .small()
             .w_full()
             .h(px(30.0))
+            .accessibility_label(t(lang, "チャットに戻る", "Back to chat"))
             .tooltip(t(
                 lang,
                 "ワークスペースに戻る (Esc)",
@@ -6850,6 +6851,7 @@ impl SameAppView {
                         .toggled(selected)
                         .w_full()
                         .h(px(30.0))
+                        .accessibility_label(section.title(lang))
                         .child(
                             div()
                                 .h_flex()
