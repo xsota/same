@@ -116,18 +116,9 @@ impl UpstreamPool {
         let timeout = Duration::from_secs(managed.entry.config.timeout_secs.max(1));
         let svc = self.ensure_connected(server_id).await?;
 
-        let res = tokio::time::timeout(timeout, svc.peer().list_all_tools())
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "Timed out listing tools from MCP server '{}'",
-                    managed.entry.config.name
-                )
-            })?;
-
-        match res {
-            Ok(tools) => Ok(tools),
-            Err(err) => {
+        match tokio::time::timeout(timeout, svc.peer().list_all_tools()).await {
+            Ok(Ok(tools)) => Ok(tools),
+            Ok(Err(err)) => {
                 // Drop broken connection so a subsequent call can reconnect.
                 let mut guard = managed.service.lock().await;
                 if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, &svc)) {
@@ -135,6 +126,17 @@ impl UpstreamPool {
                 }
                 Err(anyhow!(
                     "Failed to list tools from MCP server '{}': {err}",
+                    managed.entry.config.name
+                ))
+            }
+            Err(_) => {
+                // Drop unresponsive connection so the next discovery retry reconnects.
+                let mut guard = managed.service.lock().await;
+                if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, &svc)) {
+                    *guard = None;
+                }
+                Err(anyhow!(
+                    "Timed out listing tools from MCP server '{}'",
                     managed.entry.config.name
                 ))
             }

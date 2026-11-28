@@ -21,7 +21,7 @@ use same_acp::exec::ExecTarget;
 use same_core::{McpCallLog, Storage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -48,8 +48,9 @@ struct GatewayInner {
     /// Per-server discovered raw tools so background completions merge cleanly
     /// without dropping already-ready servers.
     tools_by_server: RwLock<HashMap<String, (String, Vec<Tool>)>>,
-    cached_tools: RwLock<Vec<Tool>>,
-    catalog_version: AtomicU64,
+    /// `(catalog_version, exposed_tools)` stored under one lock so paginated
+    /// reads always see a consistent tools slice and cursor version.
+    cached_tools: RwLock<(u64, Vec<Tool>)>,
     discovered_once: AtomicBool,
     /// Tracks upstream servers that failed during discovery so subsequent
     /// `tools/list` requests retry them after a bounded backoff.
@@ -78,8 +79,7 @@ impl McpGatewayServer {
                 pool,
                 router: RwLock::new(ToolRouter::new()),
                 tools_by_server: RwLock::new(HashMap::new()),
-                cached_tools: RwLock::new(Vec::new()),
-                catalog_version: AtomicU64::new(0),
+                cached_tools: RwLock::new((0, Vec::new())),
                 discovered_once: AtomicBool::new(false),
                 failed_servers: RwLock::new(HashMap::new()),
                 storage,
@@ -88,7 +88,7 @@ impl McpGatewayServer {
         }
     }
 
-    async fn rebuild_exposed_tools(inner: &GatewayInner) -> Vec<Tool> {
+    async fn rebuild_exposed_tools(inner: &GatewayInner) -> (u64, Vec<Tool>) {
         let mut collected: Vec<(String, String, Vec<Tool>)> = {
             let map = inner.tools_by_server.read().await;
             map.iter()
@@ -125,16 +125,17 @@ impl McpGatewayServer {
         }
         drop(router);
 
-        *inner.cached_tools.write().await = exposed_tools.clone();
-        inner.catalog_version.fetch_add(1, Ordering::AcqRel);
-        exposed_tools
+        let mut cache = inner.cached_tools.write().await;
+        cache.0 += 1;
+        cache.1 = exposed_tools.clone();
+        (cache.0, exposed_tools)
     }
 
     /// Discovers tools from all active upstream servers in parallel within
     /// [`DISCOVERY_WAIT_BUDGET`]. Slow upstreams finish in the background and
     /// emit `notifications/tools/list_changed` once ready so they never block
     /// healthy servers during downstream client startup.
-    pub async fn refresh_tools(&self) -> Vec<Tool> {
+    pub async fn refresh_tools(&self) -> (u64, Vec<Tool>) {
         let entries: Vec<(String, String)> = self
             .inner
             .pool
@@ -145,7 +146,8 @@ impl McpGatewayServer {
 
         if entries.is_empty() {
             self.inner.discovered_once.store(true, Ordering::Release);
-            return Vec::new();
+            let ver = self.inner.cached_tools.read().await.0;
+            return (ver, Vec::new());
         }
 
         let total = entries.len();
@@ -315,14 +317,10 @@ impl ServerHandler for McpGatewayServer {
                 .values()
                 .any(|ts| ts.elapsed() >= FAILED_DISCOVERY_RETRY_BACKOFF)
         };
-        let (all_tools, version) = if needs_initial || should_retry_failed {
-            let tools = self.refresh_tools().await;
-            let ver = self.inner.catalog_version.load(Ordering::Acquire);
-            (tools, ver)
+        let (version, all_tools) = if needs_initial || should_retry_failed {
+            self.refresh_tools().await
         } else {
-            let tools = self.inner.cached_tools.read().await.clone();
-            let ver = self.inner.catalog_version.load(Ordering::Acquire);
-            (tools, ver)
+            self.inner.cached_tools.read().await.clone()
         };
 
         let offset: usize = match request.and_then(|p| p.cursor) {

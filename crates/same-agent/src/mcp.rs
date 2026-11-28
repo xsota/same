@@ -351,6 +351,29 @@ mod tests {
         }
     }
 
+    fn mock_codex_provider(json_payload: &str) -> ProviderConfig {
+        #[cfg(windows)]
+        {
+            test_provider(
+                ProviderKind::CodexCli,
+                "cmd.exe",
+                vec!["/C".into(), format!("echo {json_payload}& rem")],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            test_provider(
+                ProviderKind::CodexCli,
+                "sh",
+                vec![
+                    "-c".into(),
+                    format!("printf '%s' '{json_payload}'"),
+                    "_".into(),
+                ],
+            )
+        }
+    }
+
     #[tokio::test]
     async fn read_only_with_zero_servers_locks_down_claude_and_codex() {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
@@ -379,16 +402,7 @@ mod tests {
             .contains(&"--strict-mcp-config".to_string()));
         assert!(plan_claude.codex_args.is_empty());
 
-        // Mock `codex mcp list --json` via `sh -c` returning one native server.
-        let codex_mock = test_provider(
-            ProviderKind::CodexCli,
-            "sh",
-            vec![
-                "-c".into(),
-                r#"printf '[{"name":"native_srv","enabled":true}]'"#.into(),
-                "_".into(),
-            ],
-        );
+        let codex_mock = mock_codex_provider(r#"[{"name":"native_srv","enabled":true}]"#);
         let plan_codex = prepare_mcp_delivery(
             &ctx,
             &codex_mock,
@@ -454,15 +468,7 @@ mod tests {
             .contains(&"--mcp-config".to_string()));
 
         // Mock Codex having an existing `same_mcp_gateway` entry to verify collision avoidance.
-        let codex = test_provider(
-            ProviderKind::CodexCli,
-            "sh",
-            vec![
-                "-c".into(),
-                r#"printf '[{"name":"same_mcp_gateway","enabled":true}]'"#.into(),
-                "_".into(),
-            ],
-        );
+        let codex = mock_codex_provider(r#"[{"name":"same_mcp_gateway","enabled":true}]"#);
         let plan_codex = prepare_mcp_delivery(
             &ctx,
             &codex,

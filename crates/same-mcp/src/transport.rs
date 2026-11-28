@@ -48,17 +48,24 @@ pub async fn resolve_server_target(
     exec_mode: &McpExecMode,
     agent_target: &ExecTarget,
     cwd: &Path,
-) -> ExecTarget {
+) -> Result<ExecTarget> {
     if !cfg!(windows) {
-        return ExecTarget::Host;
+        return Ok(ExecTarget::Host);
     }
     match exec_mode {
-        McpExecMode::Auto => agent_target.clone(),
-        McpExecMode::Host => ExecTarget::Host,
-        McpExecMode::Wsl(Some(distro)) if !distro.trim().is_empty() => ExecTarget::Wsl {
+        McpExecMode::Auto => Ok(agent_target.clone()),
+        McpExecMode::Host => Ok(ExecTarget::Host),
+        McpExecMode::Wsl(Some(distro)) if !distro.trim().is_empty() => Ok(ExecTarget::Wsl {
             distro: distro.trim().to_string(),
-        },
-        McpExecMode::Wsl(_) => same_acp::exec::resolve_target(ExecPreference::Wsl, cwd).await,
+        }),
+        McpExecMode::Wsl(_) => {
+            match same_acp::exec::resolve_target(ExecPreference::Wsl, cwd).await {
+                wsl @ ExecTarget::Wsl { .. } => Ok(wsl),
+                ExecTarget::Host => Err(anyhow!(
+                    "WSL execution was explicitly requested, but no default WSL distribution is available"
+                )),
+            }
+        }
     }
 }
 
@@ -98,7 +105,7 @@ pub async fn connect_upstream(
 
         match server.transport {
             McpTransportKind::Stdio => {
-                let target = resolve_server_target(&server.exec_mode, agent_target, cwd).await;
+                let target = resolve_server_target(&server.exec_mode, agent_target, cwd).await?;
                 let mut env: BTreeMap<String, String> = server.env.clone();
                 if let (
                     McpAuthType::Env | McpAuthType::ApiKey | McpAuthType::BearerToken,
