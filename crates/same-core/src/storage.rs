@@ -1,3 +1,7 @@
+use crate::mcp::{
+    McpAuthType, McpCallLog, McpExecMode, McpPermissionMode, McpProfile, McpScope,
+    McpServerAssignment, McpServerConfig, McpToolRule, McpTransportKind,
+};
 use crate::models::{
     AgentRun, AgentRunStatus, ApprovalMode, ContextCheckpoint, HandoffMode, Message, MessageRole,
     Project, ProviderSession, ProviderSessionStatus, Quest, QuestStatus, Session, SessionStatus,
@@ -251,6 +255,80 @@ impl Storage {
                 ON session_workdirs(path);
             CREATE INDEX IF NOT EXISTS idx_skill_deployments_target
                 ON skill_deployments(provider_id, project_id, execution_target);
+
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                transport TEXT NOT NULL DEFAULT 'stdio',
+                command TEXT NOT NULL DEFAULT '',
+                args_json TEXT NOT NULL DEFAULT '[]',
+                env_json TEXT NOT NULL DEFAULT '{}',
+                url TEXT NOT NULL DEFAULT '',
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                auth_type TEXT NOT NULL DEFAULT 'none',
+                auth_header TEXT,
+                credential_ref TEXT,
+                exec_mode TEXT NOT NULL DEFAULT 'auto',
+                scope TEXT NOT NULL DEFAULT 'global',
+                scope_id TEXT,
+                timeout_secs INTEGER NOT NULL DEFAULT 30,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                default_permission TEXT NOT NULL DEFAULT 'allow',
+                read_only_allowed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mcp_servers_scope
+                ON mcp_servers(scope, scope_id);
+
+            CREATE TABLE IF NOT EXISTS mcp_server_assignments (
+                server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                scope_id TEXT NOT NULL,
+                enabled INTEGER,
+                permission_override TEXT,
+                PRIMARY KEY (server_id, scope, scope_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mcp_assignments_scope
+                ON mcp_server_assignments(scope, scope_id);
+
+            CREATE TABLE IF NOT EXISTS mcp_tool_rules (
+                server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+                tool_name TEXT NOT NULL,
+                permission TEXT NOT NULL DEFAULT 'allow',
+                read_only_safe INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (server_id, tool_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_profiles (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                session_id TEXT,
+                workdir TEXT NOT NULL DEFAULT '',
+                read_only INTEGER NOT NULL DEFAULT 0,
+                policy_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_call_logs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                server_id TEXT NOT NULL,
+                server_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mcp_call_logs_server
+                ON mcp_call_logs(server_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_mcp_call_logs_session
+                ON mcp_call_logs(session_id, created_at DESC);
             ",
         )?;
 
@@ -1497,6 +1575,504 @@ impl Storage {
         )?;
         Ok(())
     }
+
+    // ---- MCP servers, assignments, tool rules, profiles & logs ----
+
+    pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> Result<()> {
+        self.upsert_mcp_server_and_clear_rules(server, false)
+    }
+
+    /// Atomically upserts `server` and optionally clears all per-tool rules
+    /// for `server.id` within a single SQLite transaction.
+    pub fn upsert_mcp_server_and_clear_rules(
+        &self,
+        server: &McpServerConfig,
+        clear_tool_rules: bool,
+    ) -> Result<()> {
+        server.validate()?;
+        let args_json = serde_json::to_string(&server.args)?;
+        let env_json = serde_json::to_string(&server.env)?;
+        let headers_json = serde_json::to_string(&server.headers)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO mcp_servers (
+                id, name, description, transport, command, args_json, env_json,
+                url, headers_json, auth_type, auth_header, credential_ref,
+                exec_mode, scope, scope_id, timeout_secs, enabled,
+                default_permission, read_only_allowed, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                transport = excluded.transport,
+                command = excluded.command,
+                args_json = excluded.args_json,
+                env_json = excluded.env_json,
+                url = excluded.url,
+                headers_json = excluded.headers_json,
+                auth_type = excluded.auth_type,
+                auth_header = excluded.auth_header,
+                credential_ref = excluded.credential_ref,
+                exec_mode = excluded.exec_mode,
+                scope = excluded.scope,
+                scope_id = excluded.scope_id,
+                timeout_secs = excluded.timeout_secs,
+                enabled = excluded.enabled,
+                default_permission = excluded.default_permission,
+                read_only_allowed = excluded.read_only_allowed,
+                updated_at = excluded.updated_at",
+            params![
+                server.id,
+                server.name.trim(),
+                server.description,
+                server.transport.as_str(),
+                server.command,
+                args_json,
+                env_json,
+                server.url,
+                headers_json,
+                server.auth_type.as_str(),
+                server.auth_header,
+                server.credential_ref,
+                server.exec_mode.encode(),
+                server.scope.as_str(),
+                server.scope_id,
+                server.timeout_secs as i64,
+                server.enabled as i64,
+                server.default_permission.as_str(),
+                server.read_only_allowed as i64,
+                server.created_at.to_rfc3339(),
+                server.updated_at.to_rfc3339(),
+            ],
+        )?;
+        if clear_tool_rules {
+            tx.execute(
+                "DELETE FROM mcp_tool_rules WHERE server_id = ?1",
+                params![server.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads MCP servers, assignments, and tool rules from a single consistent
+    /// SQLite transaction snapshot.
+    pub fn snapshot_mcp_policy_inputs(
+        &self,
+    ) -> Result<(
+        Vec<McpServerConfig>,
+        Vec<McpServerAssignment>,
+        Vec<McpToolRule>,
+    )> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let servers = {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, description, transport, command, args_json, env_json,
+                        url, headers_json, auth_type, auth_header, credential_ref,
+                        exec_mode, scope, scope_id, timeout_secs, enabled,
+                        default_permission, read_only_allowed, created_at, updated_at
+                 FROM mcp_servers ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_mcp_server)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let assignments = {
+            let mut stmt = tx.prepare(
+                "SELECT server_id, scope, scope_id, enabled, permission_override
+                 FROM mcp_server_assignments",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(McpServerAssignment {
+                    server_id: r.get(0)?,
+                    scope: McpScope::from_str(&r.get::<_, String>(1)?),
+                    scope_id: r.get(2)?,
+                    enabled: r.get::<_, Option<i64>>(3)?.map(|v| v != 0),
+                    permission_override: r
+                        .get::<_, Option<String>>(4)?
+                        .map(|s| McpPermissionMode::from_str(&s)),
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let rules = {
+            let mut stmt = tx.prepare(
+                "SELECT server_id, tool_name, permission, read_only_safe
+                 FROM mcp_tool_rules ORDER BY server_id ASC, tool_name ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(McpToolRule {
+                    server_id: r.get(0)?,
+                    tool_name: r.get(1)?,
+                    permission: McpPermissionMode::from_str(&r.get::<_, String>(2)?),
+                    read_only_safe: r.get::<_, i64>(3)? != 0,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok((servers, assignments, rules))
+    }
+
+    pub fn get_mcp_server(&self, id: &str) -> Result<Option<McpServerConfig>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, description, transport, command, args_json, env_json,
+                    url, headers_json, auth_type, auth_header, credential_ref,
+                    exec_mode, scope, scope_id, timeout_secs, enabled,
+                    default_permission, read_only_allowed, created_at, updated_at
+             FROM mcp_servers WHERE id = ?1",
+            params![id],
+            row_to_mcp_server,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_mcp_server_by_name(&self, name: &str) -> Result<Option<McpServerConfig>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, description, transport, command, args_json, env_json,
+                    url, headers_json, auth_type, auth_header, credential_ref,
+                    exec_mode, scope, scope_id, timeout_secs, enabled,
+                    default_permission, read_only_allowed, created_at, updated_at
+             FROM mcp_servers WHERE name = ?1",
+            params![name.trim()],
+            row_to_mcp_server,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerConfig>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, transport, command, args_json, env_json,
+                    url, headers_json, auth_type, auth_header, credential_ref,
+                    exec_mode, scope, scope_id, timeout_secs, enabled,
+                    default_permission, read_only_allowed, created_at, updated_at
+             FROM mcp_servers ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_mcp_server)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_mcp_server(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn set_mcp_server_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE mcp_servers SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, enabled as i64, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_mcp_assignment(&self, assignment: &McpServerAssignment) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO mcp_server_assignments (server_id, scope, scope_id, enabled, permission_override)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(server_id, scope, scope_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                permission_override = excluded.permission_override",
+            params![
+                assignment.server_id,
+                assignment.scope.as_str(),
+                assignment.scope_id,
+                assignment.enabled.map(|b| b as i64),
+                assignment.permission_override.map(|p| p.as_str()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mcp_assignment(
+        &self,
+        server_id: &str,
+        scope: McpScope,
+        scope_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM mcp_server_assignments WHERE server_id = ?1 AND scope = ?2 AND scope_id = ?3",
+            params![server_id, scope.as_str(), scope_id],
+        )?;
+        Ok(())
+    }
+
+    /// Clears any positive `enabled = 1` scope overrides for `server_id` while
+    /// preserving explicit `enabled = 0` disables and `permission_override`s.
+    pub fn clear_enabled_mcp_assignments_for_server(&self, server_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE mcp_server_assignments SET enabled = NULL WHERE server_id = ?1 AND enabled = 1",
+            params![server_id],
+        )?;
+        conn.execute(
+            "DELETE FROM mcp_server_assignments WHERE server_id = ?1 AND enabled IS NULL AND permission_override IS NULL",
+            params![server_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mcp_assignments(&self) -> Result<Vec<McpServerAssignment>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT server_id, scope, scope_id, enabled, permission_override
+             FROM mcp_server_assignments",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(McpServerAssignment {
+                server_id: r.get(0)?,
+                scope: McpScope::from_str(&r.get::<_, String>(1)?),
+                scope_id: r.get(2)?,
+                enabled: r.get::<_, Option<i64>>(3)?.map(|v| v != 0),
+                permission_override: r
+                    .get::<_, Option<String>>(4)?
+                    .map(|s| McpPermissionMode::from_str(&s)),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_mcp_tool_rule(&self, rule: &McpToolRule) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO mcp_tool_rules (server_id, tool_name, permission, read_only_safe)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                permission = excluded.permission,
+                read_only_safe = excluded.read_only_safe",
+            params![
+                rule.server_id,
+                rule.tool_name,
+                rule.permission.as_str(),
+                rule.read_only_safe as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mcp_tool_rule(&self, server_id: &str, tool_name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM mcp_tool_rules WHERE server_id = ?1 AND tool_name = ?2",
+            params![server_id, tool_name],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mcp_tool_rules_for_server(&self, server_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM mcp_tool_rules WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mcp_tool_rules(&self, server_id: Option<&str>) -> Result<Vec<McpToolRule>> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(sid) = server_id {
+            let mut stmt = conn.prepare(
+                "SELECT server_id, tool_name, permission, read_only_safe
+                 FROM mcp_tool_rules WHERE server_id = ?1 ORDER BY tool_name ASC",
+            )?;
+            let rows = stmt.query_map(params![sid], |r| {
+                Ok(McpToolRule {
+                    server_id: r.get(0)?,
+                    tool_name: r.get(1)?,
+                    permission: McpPermissionMode::from_str(&r.get::<_, String>(2)?),
+                    read_only_safe: r.get::<_, i64>(3)? != 0,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT server_id, tool_name, permission, read_only_safe
+                 FROM mcp_tool_rules ORDER BY server_id ASC, tool_name ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(McpToolRule {
+                    server_id: r.get(0)?,
+                    tool_name: r.get(1)?,
+                    permission: McpPermissionMode::from_str(&r.get::<_, String>(2)?),
+                    read_only_safe: r.get::<_, i64>(3)? != 0,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn insert_mcp_profile(&self, profile: &McpProfile) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO mcp_profiles
+                (id, project_id, session_id, workdir, read_only, policy_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                profile.id,
+                profile.project_id,
+                profile.session_id,
+                profile.workdir,
+                profile.read_only as i64,
+                profile.policy_json,
+                profile.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_mcp_profile(&self, id: &str) -> Result<Option<McpProfile>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project_id, session_id, workdir, read_only, policy_json, created_at
+             FROM mcp_profiles WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(McpProfile {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    workdir: r.get(3)?,
+                    read_only: r.get::<_, i64>(4)? != 0,
+                    policy_json: r.get(5)?,
+                    created_at: parse_dt(r.get::<_, String>(6)?),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_mcp_profile(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM mcp_profiles WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn prune_old_mcp_profiles(&self, keep_latest: usize) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM mcp_profiles WHERE id NOT IN (
+                SELECT id FROM mcp_profiles ORDER BY created_at DESC LIMIT ?1
+             )",
+            params![keep_latest as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_mcp_call_log(&self, log: &McpCallLog) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO mcp_call_logs
+                (id, session_id, server_id, server_name, tool_name, status, duration_ms, error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                log.id,
+                log.session_id,
+                log.server_id,
+                log.server_name,
+                log.tool_name,
+                log.status,
+                log.duration_ms,
+                log.error,
+                log.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mcp_call_logs(
+        &self,
+        server_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<McpCallLog>> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(sid) = server_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, server_id, server_name, tool_name, status, duration_ms, error, created_at
+                 FROM mcp_call_logs WHERE server_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![sid, limit as i64], row_to_mcp_call_log)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, server_id, server_name, tool_name, status, duration_ms, error, created_at
+                 FROM mcp_call_logs ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], row_to_mcp_call_log)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_mcp_server(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerConfig> {
+    let args_json: String = r.get(5)?;
+    let env_json: String = r.get(6)?;
+    let headers_json: String = r.get(8)?;
+    Ok(McpServerConfig {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        transport: McpTransportKind::from_str(&r.get::<_, String>(3)?),
+        command: r.get(4)?,
+        args: serde_json::from_str(&args_json).unwrap_or_default(),
+        env: serde_json::from_str(&env_json).unwrap_or_default(),
+        url: r.get(7)?,
+        headers: serde_json::from_str(&headers_json).unwrap_or_default(),
+        auth_type: McpAuthType::from_str(&r.get::<_, String>(9)?),
+        auth_header: r.get(10)?,
+        credential_ref: r.get(11)?,
+        exec_mode: McpExecMode::decode(&r.get::<_, String>(12)?),
+        scope: McpScope::from_str(&r.get::<_, String>(13)?),
+        scope_id: r.get(14)?,
+        timeout_secs: r.get::<_, i64>(15)?.max(1) as u64,
+        enabled: r.get::<_, i64>(16)? != 0,
+        default_permission: McpPermissionMode::from_str(&r.get::<_, String>(17)?),
+        read_only_allowed: r.get::<_, i64>(18)? != 0,
+        created_at: parse_dt(r.get::<_, String>(19)?),
+        updated_at: parse_dt(r.get::<_, String>(20)?),
+    })
+}
+
+fn row_to_mcp_call_log(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpCallLog> {
+    Ok(McpCallLog {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        server_id: r.get(2)?,
+        server_name: r.get(3)?,
+        tool_name: r.get(4)?,
+        status: r.get(5)?,
+        duration_ms: r.get(6)?,
+        error: r.get(7)?,
+        created_at: parse_dt(r.get::<_, String>(8)?),
+    })
 }
 
 fn row_to_provider_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderSession> {

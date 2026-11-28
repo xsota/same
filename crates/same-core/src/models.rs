@@ -299,6 +299,8 @@ pub struct ProviderCapabilities {
     pub supports_slash_commands: bool,
     #[serde(default)]
     pub supports_read_only: bool,
+    #[serde(default)]
+    pub supports_mcp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

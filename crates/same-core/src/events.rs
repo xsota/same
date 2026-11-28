@@ -150,6 +150,20 @@ pub enum SameEvent {
         skill_name: String,
         detail: String,
     },
+    McpServerCreated {
+        server_id: String,
+    },
+    McpServerUpdated {
+        server_id: String,
+    },
+    McpServerDeleted {
+        server_id: String,
+    },
+    McpAssignmentChanged {
+        server_id: String,
+        scope_id: String,
+    },
+    McpConfigChanged,
 }
 
 #[derive(Clone)]

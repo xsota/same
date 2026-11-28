@@ -1,6 +1,7 @@
 pub mod config;
 pub mod context;
 pub mod events;
+pub mod mcp;
 pub mod models;
 pub mod paths;
 pub mod skills;
@@ -16,6 +17,12 @@ pub use context::{
     DEFAULT_SMART_BUDGET_TOKENS,
 };
 pub use events::{EventBus, SameEvent};
+pub use mcp::{
+    export_mcp_servers_json, looks_like_secret_key, parse_mcp_servers_json, McpAuthType,
+    McpCallLog, McpExecMode, McpImportedServer, McpPermissionMode, McpProfile, McpScope,
+    McpServerAssignment, McpServerConfig, McpToolInfo, McpToolRule, McpTransportKind,
+    DEFAULT_MCP_TIMEOUT_SECS,
+};
 pub use models::*;
 pub use skills::{
     EffectiveSkillState, ExternalSkill, ImportCandidate, ImportConflictPolicy, ImportPreview,
