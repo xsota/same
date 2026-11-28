@@ -5318,7 +5318,7 @@ impl SameAppView {
                             .h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(format!("v{}", updater::display_version()))
+                            .child(updater::display_version())
                             .when_some(
                                 match &self.update_state {
                                     UpdateState::Available(info) => {
@@ -6754,18 +6754,25 @@ impl SameAppView {
         let lang = self.config.language;
         let current = self.settings_section;
 
-        let back_button = list_row("settings-back-to-chat", false, &theme)
-            .py(px(6.0))
-            .text_color(theme.foreground)
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(t(
-                    lang,
-                    "ワークスペースに戻る (Esc)",
-                    "Back to workspace (Esc)",
-                ))
-                .build(window, cx)
-            })
-            .child(div().child(t(lang, "← チャットに戻る", "← Back to chat")))
+        let back_button = Button::new("settings-back-to-chat")
+            .ghost()
+            .small()
+            .w_full()
+            .h(px(30.0))
+            .tooltip(t(
+                lang,
+                "ワークスペースに戻る (Esc)",
+                "Back to workspace (Esc)",
+            ))
+            .child(
+                div()
+                    .h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_start()
+                    .gap_2()
+                    .child(t(lang, "← チャットに戻る", "← Back to chat")),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.active_view = MainView::Chat;
                 cx.notify();
@@ -6798,31 +6805,26 @@ impl SameAppView {
                     )
                     .children(group.sections().iter().copied().map(|section| {
                         let selected = section == current;
-                        list_row(
-                            SharedString::from(format!(
-                                "settings-nav-{}",
-                                section.title(Language::En)
-                            )),
-                            selected,
-                            &theme,
-                        )
-                        .py(px(6.0))
-                        .when(selected, |d| {
-                            d.font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                        })
-                        .when(!selected, |d| d.text_color(theme.muted_foreground))
+                        Button::new(SharedString::from(format!(
+                            "settings-nav-{}",
+                            section.title(Language::En)
+                        )))
+                        .ghost()
+                        .small()
+                        .selected(selected)
+                        .toggled(selected)
+                        .w_full()
+                        .h(px(30.0))
                         .child(
-                            Icon::new(section.icon())
-                                .small()
-                                .flex_shrink_0()
-                                .text_color(if selected {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
-                                }),
+                            div()
+                                .h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_start()
+                                .gap_2()
+                                .child(Icon::new(section.icon()).small().flex_shrink_0())
+                                .child(div().truncate().child(section.title(lang))),
                         )
-                        .child(div().truncate().child(section.title(lang)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_settings(section);
                             cx.notify();
