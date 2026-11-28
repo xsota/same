@@ -1,8 +1,8 @@
 use crate::exec::{build_command, build_wsl_command, ExecTarget};
 use crate::protocol::{
-    parse_model_state, parse_session_update, AcpModelState, AcpPermissionOption, InitializeResult,
-    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, NewSessionResult,
-    PromptResult, SessionUpdate,
+    parse_model_state, parse_session_update, AcpMcpServer, AcpModelState, AcpPermissionOption,
+    InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    NewSessionResult, PromptResult, SessionUpdate,
 };
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -427,12 +427,20 @@ impl AcpClient {
     }
 
     pub async fn new_session(&self, cwd: &Path) -> Result<NewSessionResult> {
+        self.new_session_with_mcp(cwd, &[]).await
+    }
+
+    pub async fn new_session_with_mcp(
+        &self,
+        cwd: &Path,
+        mcp_servers: &[AcpMcpServer],
+    ) -> Result<NewSessionResult> {
         let val = self
             .request(
                 "session/new",
                 json!({
                     "cwd": self.target.to_target_path(cwd),
-                    "mcpServers": []
+                    "mcpServers": mcp_servers
                 }),
             )
             .await?;
@@ -451,6 +459,15 @@ impl AcpClient {
         session_id: &str,
         cwd: &Path,
     ) -> Result<(Option<AcpModelState>, Option<Value>)> {
+        self.load_session_with_mcp(session_id, cwd, &[]).await
+    }
+
+    pub async fn load_session_with_mcp(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: &[AcpMcpServer],
+    ) -> Result<(Option<AcpModelState>, Option<Value>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let val = self
             .request_with_id(
@@ -459,7 +476,7 @@ impl AcpClient {
                 json!({
                     "sessionId": session_id,
                     "cwd": self.target.to_target_path(cwd),
-                    "mcpServers": []
+                    "mcpServers": mcp_servers
                 }),
                 Some(session_id.to_string()),
             )

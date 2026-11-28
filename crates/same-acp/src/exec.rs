@@ -347,38 +347,56 @@ pub async fn build_wsl_command(
     if let Some(cwd) = linux_cwd {
         cmd.arg("--cd").arg(cwd);
     }
-    match login_env(distro).await {
-        Some(login) => {
-            // The shell's variables reach Linux through WSLENV, not the
-            // command line, so secrets such as API keys stay out of it.
-            if !login.vars.is_empty() {
-                let mut names: Vec<String> = std::env::var("WSLENV")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .into_iter()
-                    .collect();
-                for (k, v) in &login.vars {
-                    cmd.env(k, v);
-                    names.push(k.clone());
-                }
-                cmd.env("WSLENV", names.join(":"));
+    // Forward both login-shell vars and explicit `env` entries through
+    // `WSLENV` rather than command-line `env KEY=VALUE` arguments so secrets
+    // (such as MCP tokens or API keys) never appear in process command lines.
+    let mut wslenv_names: Vec<String> = std::env::var("WSLENV")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .into_iter()
+        .collect();
+    let login = login_env(distro).await;
+    if let Some(ref l) = login {
+        for (k, v) in &l.vars {
+            if !env.contains_key(k) {
+                cmd.env(k, v);
+                wslenv_names.push(k.clone());
             }
-            // `env` sets variables and resolves `program` on the given PATH
-            // without a shell, so arguments pass through untouched.
-            let path = login.path;
-            cmd.arg("--exec").arg("env").arg(format!("PATH={path}"));
-            for (k, v) in env {
-                cmd.arg(format!("{k}={v}"));
-            }
-            cmd.arg(program).args(args);
         }
-        None => {
+    }
+    let mut explicit_path: Option<&str> = None;
+    for (k, v) in env {
+        if k == "PATH" {
+            explicit_path = Some(v.as_str());
+        } else {
+            cmd.env(k, v);
+            wslenv_names.push(k.clone());
+        }
+    }
+    if !wslenv_names.is_empty() {
+        cmd.env("WSLENV", wslenv_names.join(":"));
+    }
+
+    match (login, explicit_path) {
+        (_, Some(path)) => {
+            cmd.arg("--exec")
+                .arg("env")
+                .arg(format!("PATH={path}"))
+                .arg(program)
+                .args(args);
+        }
+        (Some(l), None) => {
+            // `env` resolves `program` on the login PATH without a shell, so
+            // arguments pass through untouched.
+            cmd.arg("--exec")
+                .arg("env")
+                .arg(format!("PATH={}", l.path))
+                .arg(program)
+                .args(args);
+        }
+        (None, None) => {
             // Fall back to a login shell for PATH.
-            cmd.args(["--exec", "env"]);
-            for (k, v) in env {
-                cmd.arg(format!("{k}={v}"));
-            }
-            cmd.args(["sh", "-lc", r#"exec "$@""#, "_", program])
+            cmd.args(["--exec", "sh", "-lc", r#"exec "$@""#, "_", program])
                 .args(args);
         }
     }

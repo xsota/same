@@ -67,6 +67,26 @@ pub struct AuthMethod {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpMcpEnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+/// An MCP server passed to an ACP agent via `session/new` or `session/load`
+/// (`mcpServers` array, stdio baseline per the ACP specification).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpMcpServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<AcpMcpEnvVar>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionResult {
