@@ -652,6 +652,9 @@ pub struct SameAppView {
     /// Move focus to the root container at the next render after opening or
     /// switching a settings section so keyboard shortcuts stay active.
     pub(super) focus_settings_root: bool,
+    /// Tracks a physical Escape press across backends (e.g. X11) that report
+    /// `is_held: false` on auto-repeat keydown events.
+    escape_held: bool,
     /// The window is in the foreground (no OS notifications then).
     window_active: bool,
     /// Per session: the approval mode before it switched to plan, restored
@@ -1051,6 +1054,9 @@ impl SameAppView {
         // OS notifications only while the window is in the background.
         subscriptions.push(cx.observe_window_activation(window, |this, window, _| {
             this.window_active = window.is_window_active();
+            if !this.window_active {
+                this.escape_held = false;
+            }
         }));
 
         // Stop agent processes on quit so none outlive the app.
@@ -1136,6 +1142,7 @@ impl SameAppView {
             approval_focus: cx.focus_handle(),
             focus_approval: false,
             focus_settings_root: false,
+            escape_held: false,
             window_active: true,
             pre_plan_mode: HashMap::new(),
             slash_commands: HashMap::new(),
@@ -11049,17 +11056,21 @@ impl Render for SameAppView {
                 this.show_right_panel = !this.show_right_panel;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                if this.active_view == MainView::Settings {
-                    this.close_settings(window, cx);
-                } else {
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                if this.active_view != MainView::Settings {
                     let section = this.settings_section;
                     this.open_settings(section);
+                    cx.notify();
                 }
-                cx.notify();
+            }))
+            .on_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _, _| {
+                if ev.keystroke.key == "escape" {
+                    this.escape_held = false;
+                }
             }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && !ev.is_held {
+                if ev.keystroke.key == "escape" && !ev.is_held && !this.escape_held {
+                    this.escape_held = true;
                     let prompt_focused = this
                         .prompt_input
                         .read(cx)
