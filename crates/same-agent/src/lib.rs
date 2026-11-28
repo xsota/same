@@ -4,6 +4,7 @@ pub mod codex;
 pub mod diff;
 pub mod discovery;
 pub mod manager;
+pub mod mcp;
 pub mod permissions;
 pub mod process;
 pub mod quota;
@@ -15,6 +16,7 @@ pub use manager::{
     PromptRequest, PromptSkillSync, ProviderAuthStatus, ProviderCheckResult, ProviderSetup,
     SetupOutcome,
 };
+pub use mcp::{prepare_mcp_delivery, McpDeliveryPlan, PromptMcpContext};
 pub use same_acp::exec::{self, ExecPreference, ExecTarget};
 pub use skills::{
     discover_external_skills, generate_skill_draft, provider_skill_method, GeneratedSkillDraft,

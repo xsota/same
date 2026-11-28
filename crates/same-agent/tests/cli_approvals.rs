@@ -90,6 +90,7 @@ impl Session {
             fallback_handoff_prompt: None,
             skill_delivery: None,
             skill_sync: None,
+            mcp_context: None,
         });
 
         let mut out = Outcome {

@@ -77,6 +77,9 @@ pub struct PromptRequest {
     /// Optional deferred skill sync + explicit skill formatting performed
     /// inside `start_prompt` under the session's cancellation token.
     pub skill_sync: Option<PromptSkillSync>,
+    /// Optional MCP context used to resolve active MCP servers and launch
+    /// the SAME MCP Gateway for this turn.
+    pub mcp_context: Option<crate::mcp::PromptMcpContext>,
 }
 
 /// A one-off setup step for a provider's CLI.
@@ -294,6 +297,7 @@ struct AcpSessionHandle {
     /// the updated skill roots.
     skill_args: Vec<String>,
     skill_env: std::collections::BTreeMap<String, String>,
+    mcp_hash: String,
     client: Arc<AcpClient>,
     acp_session_id: String,
     /// The models the agent offers and the one in use; also updated by the
@@ -628,6 +632,7 @@ impl AgentManager {
                 supports_model_select: true,
                 supports_slash_commands: true,
                 supports_read_only: true,
+                supports_mcp: true,
             },
             ProviderKind::ClaudeCli => ProviderCapabilities {
                 supports_acp: false,
@@ -640,6 +645,7 @@ impl AgentManager {
                 supports_model_select: true,
                 supports_slash_commands: false,
                 supports_read_only: true,
+                supports_mcp: true,
             },
             ProviderKind::CodexCli => ProviderCapabilities {
                 supports_acp: false,
@@ -652,6 +658,7 @@ impl AgentManager {
                 supports_model_select: true,
                 supports_slash_commands: false,
                 supports_read_only: true,
+                supports_mcp: true,
             },
         }
     }
@@ -1391,11 +1398,48 @@ impl AgentManager {
                     Ok(translated)
                 })
                 .collect();
-            let res = match files_res {
-                Err(err) => Err(err),
-                Ok(files) => match req.provider.kind {
+            let mcp_plan_res: Result<crate::mcp::McpDeliveryPlan> =
+                if let Some(mcp_ctx) = req.mcp_context.as_ref() {
+                    match crate::mcp::prepare_mcp_delivery(
+                        mcp_ctx,
+                        &req.provider,
+                        &req.session_id,
+                        &req.cwd,
+                        req.read_only,
+                        &target,
+                    )
+                    .await
+                    {
+                        Ok(plan) => Ok(plan),
+                        Err(err) if req.read_only => {
+                            // Fail closed in Read Only mode so native MCP configs
+                            // can never bypass SAME's Read Only restrictions.
+                            Err(err.context(
+                                "Failed to prepare MCP Gateway policy in Read Only mode",
+                            ))
+                        }
+                        Err(err) => {
+                            manager.events.publish(SameEvent::AgentLog {
+                                session_id: Some(req.session_id.clone()),
+                                provider_id: req.provider.id.clone(),
+                                line: format!("Failed to prepare MCP Gateway profile: {err:#}"),
+                            });
+                            Ok(crate::mcp::McpDeliveryPlan::default())
+                        }
+                    }
+                } else if req.read_only {
+                    crate::mcp::McpDeliveryPlan::read_only_lockdown(&req.provider, &req.cwd, &target)
+                        .await
+                } else {
+                    Ok(crate::mcp::McpDeliveryPlan::default())
+                };
+            let res = match (files_res, mcp_plan_res) {
+                (Err(err), _) | (_, Err(err)) => Err(err),
+                (Ok(files), Ok(mcp_plan)) => match req.provider.kind {
                     ProviderKind::Acp => {
-                        manager.run_acp_prompt(req, target, files, cancel_rx).await
+                        manager
+                            .run_acp_prompt(req, target, files, mcp_plan, cancel_rx)
+                            .await
                     }
                     ProviderKind::ClaudeCli => {
                         let prompt = claude_prompt_with_attachments(&req.prompt, &files);
@@ -1428,6 +1472,8 @@ impl AgentManager {
                                 fallback_handoff_prompt: fallback_prompt.as_deref(),
                                 skill_args,
                                 skill_hash,
+                                mcp_args: &mcp_plan.claude_args,
+                                mcp_hash: &mcp_plan.mcp_hash,
                                 gate: &manager.gate,
                                 events: &manager.events,
                             },
@@ -1469,6 +1515,8 @@ impl AgentManager {
                                 images: &images,
                                 skill_roots,
                                 skill_hash,
+                                mcp_args: &mcp_plan.codex_args,
+                                mcp_hash: &mcp_plan.mcp_hash,
                                 gate: &manager.gate,
                                 events: &manager.events,
                             },
@@ -1515,6 +1563,7 @@ impl AgentManager {
         req: PromptRequest,
         target: ExecTarget,
         files: Vec<String>,
+        mcp_plan: crate::mcp::McpDeliveryPlan,
         mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<()> {
         let (client, acp_session_id, model_state, fell_back) = tokio::select! {
@@ -1529,7 +1578,7 @@ impl AgentManager {
                 });
                 return Ok(());
             }
-            res = self.ensure_acp_session(&req, target) => res?,
+            res = self.ensure_acp_session(&req, target, &mcp_plan) => res?,
         };
         self.apply_acp_model(&req, &client, &acp_session_id, &model_state)
             .await;
@@ -1725,6 +1774,7 @@ impl AgentManager {
         &self,
         req: &PromptRequest,
         target: ExecTarget,
+        mcp_plan: &crate::mcp::McpDeliveryPlan,
     ) -> Result<(Arc<AcpClient>, String, SharedModelState, bool)> {
         let wanted_skill_args = req
             .skill_delivery
@@ -1736,6 +1786,7 @@ impl AgentManager {
             .as_ref()
             .map(|d| d.extra_env.clone())
             .unwrap_or_default();
+        let wanted_mcp_hash = mcp_plan.mcp_hash.clone();
         {
             let existing = {
                 let guard = self.acp_sessions.lock().await;
@@ -1751,6 +1802,7 @@ impl AgentManager {
                         && ext_ok
                         && handle.skill_args == wanted_skill_args
                         && handle.skill_env == wanted_skill_env
+                        && handle.mcp_hash == wanted_mcp_hash
                     {
                         Some((
                             handle.client.clone(),
@@ -2061,7 +2113,10 @@ impl AgentManager {
 
         let mut fell_back = false;
         let loaded = match req.external_session_id.as_deref() {
-            Some(ext_id) => match client.load_session(ext_id, &req.cwd).await {
+            Some(ext_id) => match client
+                .load_session_with_mcp(ext_id, &req.cwd, &mcp_plan.acp_mcp_servers)
+                .await
+            {
                 Ok((state, modes)) => Some((ext_id.to_string(), state, modes)),
                 Err(err) => {
                     let reason = format!(
@@ -2086,7 +2141,9 @@ impl AgentManager {
         let (acp_session_id, initial_models, modes) = match loaded {
             Some(found) => found,
             None => {
-                let res = client.new_session(&req.cwd).await?;
+                let res = client
+                    .new_session_with_mcp(&req.cwd, &mcp_plan.acp_mcp_servers)
+                    .await?;
                 if let Some(state) = &res.model_state {
                     self.record_acp_defaults(&req.provider.id, state).await;
                 }
@@ -2164,6 +2221,7 @@ impl AgentManager {
                 read_only: req.read_only,
                 skill_args: wanted_skill_args,
                 skill_env: wanted_skill_env,
+                mcp_hash: wanted_mcp_hash,
                 client: client.clone(),
                 acp_session_id: acp_session_id.clone(),
                 model_state: model_state.clone(),
@@ -2709,6 +2767,7 @@ mod tests {
             fallback_handoff_prompt: None,
             skill_delivery: None,
             skill_sync: None,
+            mcp_context: None,
         };
         let apply = |req: PromptRequest| {
             let (mgr, client, sid, state) = (&mgr, &client, res.session_id.clone(), state.clone());
@@ -3155,6 +3214,7 @@ mod tests {
             fallback_handoff_prompt: None,
             skill_delivery: None,
             skill_sync: None,
+            mcp_context: None,
         };
 
         // Start session 1 -> succeeds.

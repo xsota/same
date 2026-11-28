@@ -157,14 +157,20 @@ pub(crate) fn codex_mode_settings(mode: ApprovalMode) -> ModeSettings {
     }
 }
 
-fn codex_fingerprint(provider: &ProviderConfig, cwd: &Path, target: &ExecTarget) -> String {
+fn codex_fingerprint(
+    provider: &ProviderConfig,
+    cwd: &Path,
+    target: &ExecTarget,
+    mcp_hash: &str,
+) -> String {
     format!(
-        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}",
+        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{}",
         provider.command,
         provider.args,
         provider.env,
         cwd.display(),
         target,
+        mcp_hash,
     )
 }
 
@@ -187,6 +193,8 @@ pub(crate) struct CodexTurnRequest<'a> {
     pub images: &'a [String],
     pub skill_roots: &'a [String],
     pub skill_hash: &'a str,
+    pub mcp_args: &'a [String],
+    pub mcp_hash: &'a str,
     pub gate: &'a PermissionGate,
     pub events: &'a EventBus,
 }
@@ -197,11 +205,14 @@ pub(crate) async fn run_codex_turn(
     mut t: CodexTurnRequest<'_>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let fingerprint = codex_fingerprint(t.provider, t.cwd, t.target);
+    let fingerprint = codex_fingerprint(t.provider, t.cwd, t.target, t.mcp_hash);
     let mut lease = t.pool.lease(t.session_id).await;
     if lease.reusable(&fingerprint).await.is_none() {
         let mut args = ArgList::new(&t.provider.args);
         args.arg("app-server");
+        for a in t.mcp_args {
+            args.arg(a);
+        }
         let proc = LineProcess::spawn(t.provider, &args.0, t.cwd, t.target, t.events, t.session_id)
             .await?;
         let mut process = CodexProcess {

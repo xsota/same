@@ -196,9 +196,10 @@ fn claude_fingerprint(
     target: &ExecTarget,
     skill_args: &[String],
     skill_hash: &str,
+    mcp_hash: &str,
 ) -> String {
     format!(
-        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{}",
+        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{}",
         provider.command,
         provider.args,
         provider.env,
@@ -208,6 +209,7 @@ fn claude_fingerprint(
         effort.unwrap_or(""),
         skill_args,
         skill_hash,
+        mcp_hash,
     )
 }
 
@@ -229,6 +231,8 @@ pub(crate) struct ClaudeTurn<'a> {
     pub fallback_handoff_prompt: Option<&'a str>,
     pub skill_args: &'a [String],
     pub skill_hash: &'a str,
+    pub mcp_args: &'a [String],
+    pub mcp_hash: &'a str,
     pub gate: &'a PermissionGate,
     pub events: &'a EventBus,
 }
@@ -247,6 +251,7 @@ pub(crate) async fn run_claude_turn(
         t.target,
         t.skill_args,
         t.skill_hash,
+        t.mcp_hash,
     );
     let mut lease = t.pool.lease(t.session_id).await;
     let mut resume = t.external_session_id.filter(|s| !s.trim().is_empty());
@@ -367,6 +372,9 @@ async fn spawn_claude(
         args.arg("--resume").arg(ext);
     }
     for a in t.skill_args {
+        args.arg(a);
+    }
+    for a in t.mcp_args {
         args.arg(a);
     }
     let proc =

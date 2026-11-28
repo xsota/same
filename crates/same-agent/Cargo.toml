@@ -13,4 +13,5 @@ tokio.workspace = true
 directories.workspace = true
 same-core.workspace = true
 same-acp.workspace = true
+same-mcp.workspace = true
 similar = "2.7"
