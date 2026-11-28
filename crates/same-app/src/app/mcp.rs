@@ -638,6 +638,10 @@ impl SameAppView {
     pub(super) fn render_mcp_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
+        let project_name = self
+            .current_project()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| t(lang, "プロジェクト未選択", "No Project").to_string());
 
         let list_pane = div()
             .v_flex()
@@ -654,11 +658,25 @@ impl SameAppView {
                     .h_flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t(lang, "MCP サーバー", "MCP Servers")),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .px_1p5()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.secondary)
+                            .text_color(theme.secondary_foreground)
+                            .child(project_name),
                     ),
             )
             .child(

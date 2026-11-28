@@ -4844,6 +4844,8 @@ impl SameAppView {
     fn open_settings(&mut self, section: SettingsSection) {
         self.active_view = MainView::Settings;
         self.settings_section = section;
+        self.show_skill_picker = false;
+        self.renaming_session_id = None;
         self.focus_settings_root = true;
         match section {
             SettingsSection::Providers => {
