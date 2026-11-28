@@ -1267,6 +1267,7 @@ impl SameAppView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.skills_ui.selected = Some(SelectedSkillItem::Creating);
                                         this.skills_ui.ai_error = None;
+                                        this.focus_settings_root = true;
                                         cx.notify();
                                     })),
                             )

@@ -649,6 +649,9 @@ pub struct SameAppView {
     approval_focus: FocusHandle,
     /// Move the focus to that card at the next render.
     focus_approval: bool,
+    /// Focus of the settings navigation rail, used to preserve keyboard focus
+    /// when activating a section button with Enter/Space.
+    settings_nav_focus: FocusHandle,
     /// Move focus to the root container at the next render after opening or
     /// switching a settings section so keyboard shortcuts stay active.
     pub(super) focus_settings_root: bool,
@@ -1141,6 +1144,7 @@ impl SameAppView {
             pending_inputs: vec![],
             approval_focus: cx.focus_handle(),
             focus_approval: false,
+            settings_nav_focus: cx.focus_handle(),
             focus_settings_root: false,
             escape_held: false,
             window_active: true,
@@ -6816,6 +6820,7 @@ impl SameAppView {
 
         let nav = div()
             .v_flex()
+            .track_focus(&self.settings_nav_focus)
             .w(px(220.0))
             .h_full()
             .flex_shrink_0()
@@ -10995,7 +11000,9 @@ impl Render for SameAppView {
         self.ensure_input_fields(window, cx);
         if std::mem::take(&mut self.focus_settings_root) && self.active_view == MainView::Settings {
             self.commit_rename(cx);
-            window.focus(&self.focus_handle, cx);
+            if !self.settings_nav_focus.contains_focused(window, cx) {
+                window.focus(&self.focus_handle, cx);
+            }
         }
         // Take keyboard answers on a new card, unless the user is typing.
         if std::mem::take(&mut self.focus_approval) && self.active_view == MainView::Chat {
