@@ -87,6 +87,7 @@ actions!(
         SaveFile,
         FocusPrompt,
         ToggleRightPanel,
+        OpenSettings,
         SendPrompt
     ]
 );
@@ -98,6 +99,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveFile, None),
         KeyBinding::new("ctrl-l", FocusPrompt, None),
         KeyBinding::new("ctrl-b", ToggleRightPanel, None),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-,"
+            },
+            OpenSettings,
+            None,
+        ),
         // Sends the prompt when the send key is Ctrl/Cmd+Enter, in case the
         // textarea does not report that chord itself.
         KeyBinding::new(
@@ -508,9 +518,6 @@ const MODELS_CACHE_FILE: &str = "models_cache.json";
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum MainView {
     Chat,
-    Skills,
-    Mcp,
-    Usage,
     Settings,
 }
 
@@ -520,22 +527,56 @@ enum SettingsSection {
     General,
     Appearance,
     Providers,
+    Mcp,
+    Skills,
+    Usage,
     About,
 }
 
-impl SettingsSection {
-    const ALL: [SettingsSection; 4] = [
-        SettingsSection::General,
-        SettingsSection::Appearance,
-        SettingsSection::Providers,
-        SettingsSection::About,
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SettingsGroup {
+    App,
+    Connections,
+    Other,
+}
+
+impl SettingsGroup {
+    const ALL: [SettingsGroup; 3] = [
+        SettingsGroup::App,
+        SettingsGroup::Connections,
+        SettingsGroup::Other,
     ];
 
+    fn title(self, lang: Language) -> &'static str {
+        match self {
+            SettingsGroup::App => t(lang, "アプリ", "APP"),
+            SettingsGroup::Connections => t(lang, "接続・拡張", "CONNECTIONS"),
+            SettingsGroup::Other => t(lang, "その他", "OTHER"),
+        }
+    }
+
+    fn sections(self) -> &'static [SettingsSection] {
+        match self {
+            SettingsGroup::App => &[SettingsSection::General, SettingsSection::Appearance],
+            SettingsGroup::Connections => &[
+                SettingsSection::Providers,
+                SettingsSection::Mcp,
+                SettingsSection::Skills,
+            ],
+            SettingsGroup::Other => &[SettingsSection::Usage, SettingsSection::About],
+        }
+    }
+}
+
+impl SettingsSection {
     fn title(self, lang: Language) -> &'static str {
         match self {
             SettingsSection::General => t(lang, "一般", "General"),
             SettingsSection::Appearance => t(lang, "外観", "Appearance"),
             SettingsSection::Providers => t(lang, "プロバイダ接続", "Providers"),
+            SettingsSection::Mcp => t(lang, "MCP サーバー", "MCP Servers"),
+            SettingsSection::Skills => t(lang, "スキル", "Skills"),
+            SettingsSection::Usage => t(lang, "使用量", "Usage"),
             SettingsSection::About => t(lang, "SAME について", "About"),
         }
     }
@@ -545,6 +586,9 @@ impl SettingsSection {
             SettingsSection::General => IconName::Settings2,
             SettingsSection::Appearance => IconName::Palette,
             SettingsSection::Providers => IconName::Bot,
+            SettingsSection::Mcp => IconName::Globe,
+            SettingsSection::Skills => IconName::BookOpen,
+            SettingsSection::Usage => IconName::ChartPie,
             SettingsSection::About => IconName::Info,
         }
     }
@@ -4789,11 +4833,28 @@ impl SameAppView {
         }
     }
 
+    fn is_viewing_section(&self, section: SettingsSection) -> bool {
+        self.active_view == MainView::Settings && self.settings_section == section
+    }
+
     fn open_settings(&mut self, section: SettingsSection) {
         self.active_view = MainView::Settings;
         self.settings_section = section;
-        if section == SettingsSection::Providers {
-            self.refresh_provider_checks();
+        match section {
+            SettingsSection::Providers => {
+                self.refresh_provider_checks();
+            }
+            SettingsSection::Mcp => {
+                self.refresh_mcp_state();
+            }
+            SettingsSection::Skills => {
+                self.reload_skills_state();
+                self.trigger_external_skill_discovery();
+            }
+            SettingsSection::Usage => {
+                self.refresh_usage_on_open();
+            }
+            SettingsSection::General | SettingsSection::Appearance | SettingsSection::About => {}
         }
     }
 
@@ -5200,63 +5261,30 @@ impl SameAppView {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
-        let skills_button = title_icon_button(
-            "sidebar-skills",
-            IconName::BookOpen,
-            self.active_view == MainView::Skills,
-            &theme,
-        )
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(t(lang, "スキル管理", "Skills Manager"))
-                .build(window, cx)
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            if this.active_view == MainView::Skills {
-                this.active_view = MainView::Chat;
-            } else {
-                this.open_skills_view();
-            }
-            cx.notify();
-        }));
 
-        let mcp_button = title_icon_button(
-            "sidebar-mcp",
-            IconName::Globe,
-            self.active_view == MainView::Mcp,
-            &theme,
-        )
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(t(lang, "MCP管理", "MCP Manager"))
-                .build(window, cx)
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            if this.active_view == MainView::Mcp {
-                this.active_view = MainView::Chat;
-            } else {
-                this.open_mcp_view();
-            }
-            cx.notify();
-        }));
-
-        // The one way into the settings (and back out).
-        let settings_button = title_icon_button(
-            "sidebar-settings",
-            IconName::Settings,
-            self.active_view == MainView::Settings,
-            &theme,
-        )
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(t(lang, "設定", "Settings")).build(window, cx)
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            if this.active_view == MainView::Settings {
-                this.active_view = MainView::Chat;
-            } else {
+        let settings_button = Button::new("sidebar-settings")
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Settings).small())
+            .label(t(lang, "設定", "Settings"))
+            .tooltip(t(
+                lang,
+                if cfg!(target_os = "macos") {
+                    "設定 (Cmd+,)"
+                } else {
+                    "設定 (Ctrl+,)"
+                },
+                if cfg!(target_os = "macos") {
+                    "Settings (Cmd+,)"
+                } else {
+                    "Settings (Ctrl+,)"
+                },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
                 let section = this.settings_section;
                 this.open_settings(section);
-            }
-            cx.notify();
-        }));
+                cx.notify();
+            }));
 
         div()
             .v_flex()
@@ -5284,43 +5312,43 @@ impl SameAppView {
                     .justify_between()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    .child(settings_button)
                     .child(
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_1()
-                            .child(settings_button)
-                            .child(skills_button)
-                            .child(mcp_button)
-                            .child(format!("SAME {}", updater::display_version())),
-                    )
-                    .when_some(
-                        match &self.update_state {
-                            UpdateState::Available(info) => Some(format!("↑ v{}", info.version)),
-                            UpdateState::Installed(ver) => Some(match lang {
-                                Language::Ja => format!("再起動 (v{ver})"),
-                                Language::En => format!("Restart (v{ver})"),
-                            }),
-                            _ => None,
-                        },
-                        |el, badge| {
-                            el.child(
-                                div()
-                                    .id("sidebar-update-badge")
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(accent())
-                                    .text_color(accent_foreground())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .child(badge)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings(SettingsSection::About);
-                                        cx.notify();
-                                    })),
-                            )
-                        },
+                            .gap_1p5()
+                            .child(format!("v{}", updater::display_version()))
+                            .when_some(
+                                match &self.update_state {
+                                    UpdateState::Available(info) => {
+                                        Some(format!("↑ v{}", info.version))
+                                    }
+                                    UpdateState::Installed(ver) => Some(match lang {
+                                        Language::Ja => format!("再起動 (v{ver})"),
+                                        Language::En => format!("Restart (v{ver})"),
+                                    }),
+                                    _ => None,
+                                },
+                                |el, badge| {
+                                    el.child(
+                                        div()
+                                            .id("sidebar-update-badge")
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(accent())
+                                            .text_color(accent_foreground())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .child(badge)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_settings(SettingsSection::About);
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            ),
                     ),
             )
     }
@@ -6719,66 +6747,106 @@ fn settings_row(
 }
 
 impl SameAppView {
-    /// The settings screen: a section list on the left, the section's page
-    /// on the right.
+    /// The settings screen: replaces the workspace sidebar with a dedicated
+    /// settings navigation rail on the left and the active section on the right.
     fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let current = self.settings_section;
 
-        let nav = div()
-            .v_flex()
-            .w(px(200.0))
-            .h_full()
-            .flex_shrink_0()
-            .p_3()
-            .gap_1()
-            .border_r_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .px_2()
-                    .pb_2()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(t(lang, "設定", "SETTINGS")),
-            )
-            .children(SettingsSection::ALL.into_iter().map(|section| {
-                let selected = section == current;
-                Button::new(SharedString::from(format!(
-                    "settings-nav-{}",
-                    section.title(Language::En)
-                )))
-                .ghost()
-                .small()
-                .selected(selected)
-                .toggled(selected)
-                .w_full()
-                .justify_start()
-                .icon(Icon::new(section.icon()).small())
-                .label(section.title(lang))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_settings(section);
-                    cx.notify();
-                }))
+        let back_button = list_row("settings-back-to-chat", false, &theme)
+            .py(px(6.0))
+            .text_color(theme.foreground)
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(t(
+                    lang,
+                    "ワークスペースに戻る (Esc)",
+                    "Back to workspace (Esc)",
+                ))
+                .build(window, cx)
+            })
+            .child(div().child(t(lang, "← チャットに戻る", "← Back to chat")))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_view = MainView::Chat;
+                cx.notify();
             }));
 
-        let body = match current {
-            SettingsSection::General => self.render_general_settings(cx),
-            SettingsSection::Appearance => self.render_appearance_settings(cx),
-            SettingsSection::Providers => self.render_providers_settings(cx),
-            SettingsSection::About => self.render_about_settings(cx),
-        };
-
-        div()
-            .h_flex()
-            .flex_1()
+        let nav = div()
+            .v_flex()
+            .w(px(220.0))
             .h_full()
-            .min_w_0()
-            .bg(theme.background)
-            .child(nav)
-            .child(
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            .p_3()
+            .gap_3()
+            .border_r_1()
+            .border_color(theme.border)
+            .child(back_button)
+            .child(div().h(px(1.0)).bg(theme.border))
+            .children(SettingsGroup::ALL.into_iter().map(|group| {
+                div()
+                    .v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(group.title(lang)),
+                    )
+                    .children(group.sections().iter().copied().map(|section| {
+                        let selected = section == current;
+                        list_row(
+                            SharedString::from(format!(
+                                "settings-nav-{}",
+                                section.title(Language::En)
+                            )),
+                            selected,
+                            &theme,
+                        )
+                        .py(px(6.0))
+                        .when(selected, |d| {
+                            d.font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                        })
+                        .when(!selected, |d| d.text_color(theme.muted_foreground))
+                        .child(
+                            Icon::new(section.icon())
+                                .small()
+                                .flex_shrink_0()
+                                .text_color(if selected {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                }),
+                        )
+                        .child(div().truncate().child(section.title(lang)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_settings(section);
+                            cx.notify();
+                        }))
+                    }))
+            }));
+
+        let content: AnyElement = match current {
+            SettingsSection::Mcp => self.render_mcp_view(cx).into_any_element(),
+            SettingsSection::Skills => self.render_skills_view(cx).into_any_element(),
+            SettingsSection::Usage => self.render_usage_view(cx).into_any_element(),
+            SettingsSection::General
+            | SettingsSection::Appearance
+            | SettingsSection::Providers
+            | SettingsSection::About => {
+                let body = match current {
+                    SettingsSection::General => self.render_general_settings(cx),
+                    SettingsSection::Appearance => self.render_appearance_settings(cx),
+                    SettingsSection::Providers => self.render_providers_settings(cx),
+                    SettingsSection::About => self.render_about_settings(cx),
+                    SettingsSection::Mcp | SettingsSection::Skills | SettingsSection::Usage => {
+                        unreachable!()
+                    }
+                };
                 div()
                     .id(SharedString::from(format!(
                         "settings-page-scroll-{}",
@@ -6788,8 +6856,19 @@ impl SameAppView {
                     .h_full()
                     .min_w_0()
                     .overflow_y_scroll()
-                    .child(div().p_6().max_w(px(880.0)).child(body)),
-            )
+                    .child(div().p_6().max_w(px(880.0)).child(body))
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .h_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .bg(theme.background)
+            .child(nav)
+            .child(content)
     }
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> Div {
@@ -8030,55 +8109,6 @@ impl SameAppView {
                             .gap_1()
                             .flex_shrink_0()
                             .child(self.render_workdir_header_menu(session, running, cx))
-                            .child({
-                                let active_n = self.skills_ui.resolution.active_skills.len();
-                                let ext_n = self.skills_ui.external_skills.len();
-                                let label = if active_n > 0 {
-                                    format!("Skills ({active_n})")
-                                } else {
-                                    "Skills".to_string()
-                                };
-                                Button::new("chat-header-skills")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(match lang {
-                                        Language::Ja => format!(
-                                            "有効なスキル: {active_n} 件 / 外部スキル: {ext_n} 件（クリックで管理画面を開く）"
-                                        ),
-                                        Language::En => format!(
-                                            "Active skills: {active_n} / External: {ext_n} (click to manage)"
-                                        ),
-                                    })
-                                    .label(label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_skills_view();
-                                        cx.notify();
-                                    }))
-                            })
-                            .child({
-                                let active_mcp = self.active_mcp_server_count();
-                                let label = if active_mcp > 0 {
-                                    format!("MCP ({active_mcp})")
-                                } else {
-                                    "MCP".to_string()
-                                };
-                                Button::new("chat-header-mcp")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(match lang {
-                                        Language::Ja => format!(
-                                            "有効なMCPサーバー: {active_mcp} 件（クリックで管理画面を開く）"
-                                        ),
-                                        Language::En => format!(
-                                            "Active MCP servers: {active_mcp} (click to manage)"
-                                        ),
-                                    })
-                                    .label(label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_mcp_view();
-                                        cx.notify();
-                                    }))
-                            })
                             // Where this project's agents run (Windows only: WSL or not).
                             .when(cfg!(windows), |el| {
                                 let mode = self.exec_mode();
@@ -10765,7 +10795,7 @@ impl SameAppView {
         let lang = self.config.language;
 
         // Breadcrumb: the current project (the session title is already the
-        // chat header), or the current screen.
+        // chat header), or the current settings page.
         let mut crumbs: Vec<String> = Vec::new();
         match self.active_view {
             MainView::Chat => {
@@ -10773,21 +10803,13 @@ impl SameAppView {
                     crumbs.push(p.name.clone());
                 }
             }
-            MainView::Skills => {
-                crumbs.push(t(lang, "スキル", "Skills").into());
-            }
-            MainView::Mcp => {
-                crumbs.push("MCP".into());
-            }
-            MainView::Usage => {
-                crumbs.push(t(lang, "使用量", "Usage").into());
-            }
             MainView::Settings => {
                 crumbs.push(t(lang, "設定", "Settings").into());
                 crumbs.push(self.settings_section.title(lang).into());
             }
         }
         let crumb_count = crumbs.len();
+        let in_settings = self.active_view == MainView::Settings;
 
         TitleBar::new()
             .h(TITLE_BAR_HEIGHT)
@@ -10802,10 +10824,26 @@ impl SameAppView {
                     .flex_1()
                     .child(
                         div()
+                            .id("tb-brand")
                             .h_flex()
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
+                            .when(in_settings, |el| {
+                                el.cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(t(
+                                            lang,
+                                            "チャットに戻る",
+                                            "Back to chat",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_view = MainView::Chat;
+                                        cx.notify();
+                                    }))
+                            })
                             .child(gpui::img(crate::brand::shark_egg()).size(px(22.0)))
                             .child(
                                 div()
@@ -10861,52 +10899,6 @@ impl SameAppView {
                         el.child(rings)
                             .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(theme.border))
                     })
-                    .child(
-                        title_icon_button("tb-lang", IconName::Globe, false, &theme)
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(t(
-                                    lang,
-                                    "Switch to English",
-                                    "日本語に切り替え",
-                                ))
-                                .build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let next = match this.config.language {
-                                    Language::Ja => Language::En,
-                                    Language::En => Language::Ja,
-                                };
-                                this.set_language(next, window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        title_icon_button(
-                            "tb-theme",
-                            match self.config.theme {
-                                ThemeMode::Dark => IconName::Sun,
-                                ThemeMode::Light => IconName::Moon,
-                            },
-                            false,
-                            &theme,
-                        )
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(t(
-                                lang,
-                                "テーマ切替",
-                                "Toggle theme",
-                            ))
-                            .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let next = match this.config.theme {
-                                ThemeMode::Dark => ThemeMode::Light,
-                                ThemeMode::Light => ThemeMode::Dark,
-                            };
-                            this.set_theme_mode(next, window, cx);
-                            cx.notify();
-                        })),
-                    )
                     .when(self.active_view == MainView::Chat, |el| {
                         el.child(
                             title_icon_button(
@@ -10929,9 +10921,22 @@ impl SameAppView {
                             })),
                         )
                     })
-                    // Keep its place elsewhere so the icons left of it don't move.
-                    .when(self.active_view != MainView::Chat, |el| {
-                        el.child(div().size(px(28.0)))
+                    .when(self.active_view == MainView::Settings, |el| {
+                        el.child(
+                            title_icon_button("tb-settings-close", IconName::Close, false, &theme)
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(t(
+                                        lang,
+                                        "設定を閉じる (Esc)",
+                                        "Close settings (Esc)",
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_view = MainView::Chat;
+                                    cx.notify();
+                                })),
+                        )
                     }),
             )
     }
@@ -10976,7 +10981,7 @@ impl Render for SameAppView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
-                if this.active_view == MainView::Skills && this.skills_ui.editor_dirty {
+                if this.is_viewing_section(SettingsSection::Skills) && this.skills_ui.editor_dirty {
                     this.save_selected_skill(cx);
                     cx.notify();
                 } else if this.opened_file_path.is_some() && this.file_dirty {
@@ -11006,6 +11011,15 @@ impl Render for SameAppView {
                 this.show_right_panel = !this.show_right_panel;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                if this.active_view == MainView::Settings {
+                    this.active_view = MainView::Chat;
+                } else {
+                    let section = this.settings_section;
+                    this.open_settings(section);
+                }
+                cx.notify();
+            }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     let prompt_focused = this
@@ -11020,6 +11034,16 @@ impl Render for SameAppView {
                     } else if this.renaming_session_id.take().is_some()
                         || this.font_menu_open.take().is_some()
                     {
+                        cx.notify();
+                    } else if this.active_view == MainView::Settings {
+                        if this.settings_section == SettingsSection::Mcp
+                            && this.mcp_ui.mode != mcp::McpPanelMode::Detail
+                        {
+                            this.mcp_ui.mode = mcp::McpPanelMode::Detail;
+                            this.mcp_ui.form_error = None;
+                        } else {
+                            this.active_view = MainView::Chat;
+                        }
                         cx.notify();
                     } else if prompt_focused
                         && this
@@ -11043,12 +11067,11 @@ impl Render for SameAppView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.render_sidebar(cx))
+                    .when(self.active_view == MainView::Chat, |el| {
+                        el.child(self.render_sidebar(cx))
+                    })
                     .child(match self.active_view {
                         MainView::Chat => self.render_chat_view(cx).into_any_element(),
-                        MainView::Skills => self.render_skills_view(cx).into_any_element(),
-                        MainView::Mcp => self.render_mcp_view(cx).into_any_element(),
-                        MainView::Usage => self.render_usage_view(cx).into_any_element(),
                         MainView::Settings => self.render_settings_view(cx).into_any_element(),
                     })
                     .when(

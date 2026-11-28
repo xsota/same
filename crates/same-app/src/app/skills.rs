@@ -640,9 +640,7 @@ impl SameAppView {
     }
 
     pub(super) fn open_skills_view(&mut self) {
-        self.active_view = MainView::Skills;
-        self.reload_skills_state();
-        self.trigger_external_skill_discovery();
+        self.open_settings(super::SettingsSection::Skills);
     }
 
     pub(super) fn select_managed_skill(

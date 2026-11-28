@@ -4,7 +4,7 @@
 //! The numbers come from the provider's own CLI (see `same_agent::quota`);
 //! anything a provider cannot report is shown as unavailable, never guessed.
 
-use super::{settings_card, settings_header, MainView, SameAppView, UiAsyncMsg};
+use super::{settings_card, settings_header, MainView, SameAppView, SettingsSection, UiAsyncMsg};
 use crate::i18n::t;
 use crate::theme::{status_amber, status_red};
 use chrono::{DateTime, Local, Utc};
@@ -107,17 +107,21 @@ impl SameAppView {
     }
 
     pub(super) fn open_usage(&mut self) {
-        self.active_view = MainView::Usage;
+        self.open_settings(SettingsSection::Usage);
+    }
+
+    pub(super) fn refresh_usage_on_open(&mut self) {
         self.refresh_quotas(QUOTA_REFRESH_SOON, None);
         self.refresh_stats(QUOTA_REFRESH);
     }
 
     /// Periodic refresh: often while the dashboard is open, rarely otherwise.
     pub(super) fn tick_quotas(&mut self) {
-        if self.active_view == MainView::Usage {
+        let on_usage = self.is_viewing_section(SettingsSection::Usage);
+        if on_usage {
             self.refresh_stats(QUOTA_REFRESH);
         }
-        let max_age = if self.active_view == MainView::Usage {
+        let max_age = if on_usage {
             QUOTA_REFRESH
         } else {
             QUOTA_REFRESH_BACKGROUND
@@ -498,7 +502,7 @@ impl SameAppView {
             .iter()
             .filter(|p| self.is_provider_visible_in_workspace(p) && reports_quota(p))
             .collect();
-        let on_usage = self.active_view == MainView::Usage;
+        let on_usage = self.is_viewing_section(SettingsSection::Usage);
         if providers.is_empty() {
             if self.stats_providers().is_empty() {
                 return None;
@@ -522,7 +526,7 @@ impl SameAppView {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.active_view == MainView::Usage {
+                                if this.is_viewing_section(SettingsSection::Usage) {
                                     this.active_view = MainView::Chat;
                                 } else {
                                     this.open_usage();
@@ -735,7 +739,7 @@ impl SameAppView {
                     .build(window, cx)
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if this.active_view == MainView::Usage {
+                    if this.is_viewing_section(SettingsSection::Usage) {
                         this.active_view = MainView::Chat;
                     } else {
                         this.open_usage();

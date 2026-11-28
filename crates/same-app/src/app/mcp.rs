@@ -4,7 +4,7 @@ use same_core::{
     McpAuthType, McpCallLog, McpExecMode, McpPermissionMode, McpScope, McpServerAssignment,
     McpServerConfig, McpToolRule, McpTransportKind, DEFAULT_MCP_TIMEOUT_SECS,
 };
-use same_mcp::{McpHealthCheckResult, McpRegistry, McpScopeContext};
+use same_mcp::{McpHealthCheckResult, McpRegistry};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,11 +261,6 @@ fn split_args_string(raw: &str) -> Vec<String> {
 }
 
 impl SameAppView {
-    pub(super) fn open_mcp_view(&mut self) {
-        self.active_view = MainView::Mcp;
-        self.refresh_mcp_state();
-    }
-
     pub(super) fn refresh_mcp_state(&mut self) {
         self.mcp_ui.reload();
         let selected = self.mcp_ui.selected_id.clone();
@@ -273,30 +268,6 @@ impl SameAppView {
             .storage
             .list_mcp_call_logs(selected.as_deref(), 50)
             .unwrap_or_default();
-    }
-
-    /// Number of active MCP servers for the currently selected project/session.
-    pub(super) fn active_mcp_server_count(&self) -> usize {
-        let read_only = self
-            .selected_session_id
-            .as_deref()
-            .and_then(|sid| self.session_workdirs.get(sid))
-            .is_some_and(|w| w.mode == WorkdirMode::ReadOnly);
-        let ctx = McpScopeContext {
-            workspace_id: self.current_project().map(|p| p.workspace_id.clone()),
-            project_id: self.selected_project_id.clone(),
-            quest_id: self.current_session().and_then(|s| s.quest_id.clone()),
-            session_id: self.selected_session_id.clone(),
-            read_only,
-        };
-        same_mcp::resolve_from_parts(
-            &self.mcp_ui.servers,
-            &self.mcp_ui.assignments,
-            &self.mcp_ui.tool_rules,
-            &ctx,
-        )
-        .servers
-        .len()
     }
 
     fn begin_create_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -675,7 +646,7 @@ impl SameAppView {
             .flex_shrink_0()
             .border_r_1()
             .border_color(theme.border)
-            .bg(theme.sidebar)
+            .bg(theme.background)
             .p_3()
             .gap_2()
             .child(
@@ -688,16 +659,6 @@ impl SameAppView {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t(lang, "MCP サーバー", "MCP Servers")),
-                    )
-                    .child(
-                        Button::new("mcp-close-view")
-                            .xsmall()
-                            .ghost()
-                            .label(t(lang, "戻る", "Back"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_view = MainView::Chat;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
