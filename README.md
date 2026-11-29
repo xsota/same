@@ -24,6 +24,7 @@ A lightweight, local-first, multi-provider AI agent desktop workspace written in
 - **Parallel Sessions**: Run multiple sessions concurrently across the same or different providers and projects, with independent per-session UI state (draft prompts, attachments, selected skills, scroll position), cross-project active session list and stop controls, and clickable background notifications.
 - **Context Handoff & Provider Session Reuse**: Switch providers or models inside the same SAME session while preserving conversation history and continuity. Native provider sessions are stored per `(provider, exec_mode, workdir)` and reused with delta sync when returning to a previous provider; when native resume is unavailable, `Smart`, `Full`, or `Fresh` context handoff restores work seamlessly.
 - **Working Environment Isolation**: Choose `Shared`, `Isolated (Git Worktree)`, or `Read Only` per session (with configurable default in Settings). Create or attach Git worktrees, inspect branch/diff status, and merge or remove worktrees with explicit confirmation and uncommitted-change protection. Non-Git projects continue to work normally.
+- **Centralized MCP Gateway**: Register stdio and Streamable HTTP MCP servers once in Settings (with standard `mcpServers` JSON import/export, OS credential store for tokens and multi-secret header/env bundles, Global and Project overrides, and Read Only lockdown) and expose them uniformly to Claude Code, Codex, and ACP agents through the built-in `same mcp serve` stdio gateway.
 - **Structured Workspace**: Organize work into `Workspace -> Project -> Quest -> Session` (with quick sessions supported without forcing hierarchy).
 - **Streaming & Tool Visibility**: Real-time streaming responses, collapsible thinking/reasoning blocks, compact tool call summaries in chat with full details in the splittable right-pane **Tools** view, approval cards with diffs and keyboard answers for every provider, question and plan cards, OS notifications while in the background, and file/image attachments.
 - **Usage Dashboard**: Plan limits of Claude Code and Codex (5-hour and weekly windows, share used and left, time until reset) in one place, read from the CLIs without spending tokens.
@@ -102,6 +103,7 @@ Settings open from the ⚙ next to the version at the bottom of the sidebar (cli
 crates/
 ├── same-core/    # Domain models, SQLite storage, TOML config, EventBus
 ├── same-acp/     # ACP v1 stdio JSON-RPC 2.0 client & protocol types
+├── same-mcp/     # Centralized MCP Gateway (rmcp), OS credential store, policy resolver
 ├── same-agent/   # Provider-agnostic AgentRuntime, Capabilities, Provider adapters
 └── same-app/     # Native GPU-accelerated desktop GUI (GPUI + gpui-component)
 ```
