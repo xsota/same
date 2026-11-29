@@ -313,6 +313,13 @@ impl Storage {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS mcp_pending_secret_deletes (
+                credential_ref TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                ready_at TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'deleting'
+            );
+
             CREATE TABLE IF NOT EXISTS mcp_call_logs (
                 id TEXT PRIMARY KEY,
                 session_id TEXT,
@@ -1579,15 +1586,22 @@ impl Storage {
     // ---- MCP servers, assignments, tool rules, profiles & logs ----
 
     pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> Result<()> {
-        self.upsert_mcp_server_and_clear_rules(server, false)
+        self.upsert_mcp_server_and_clear_rules(server, false, None, None, None)
     }
 
-    /// Atomically upserts `server` and optionally clears all per-tool rules
-    /// for `server.id` within a single SQLite transaction.
+    /// Atomically upserts `server`, optionally verifies `expected_prev_credential_ref`
+    /// on existing rows (optimistic concurrency guard), optionally clears all
+    /// per-tool rules for `server.id`, promotes `staged_credential_ref` (failing
+    /// if cleanup has already transitioned it to `'deleting'`), and optionally
+    /// records a superseded OS credential key for persistent cleanup retry
+    /// within a single SQLite transaction.
     pub fn upsert_mcp_server_and_clear_rules(
         &self,
         server: &McpServerConfig,
         clear_tool_rules: bool,
+        expected_prev_credential_ref: Option<Option<&str>>,
+        staged_credential_ref: Option<&str>,
+        superseded_credential_ref: Option<&str>,
     ) -> Result<()> {
         server.validate()?;
         let args_json = serde_json::to_string(&server.args)?;
@@ -1595,6 +1609,20 @@ impl Storage {
         let headers_json = serde_json::to_string(&server.headers)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if let Some(expected) = expected_prev_credential_ref {
+            let current: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT credential_ref FROM mcp_servers WHERE id = ?1",
+                    params![server.id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            if current.as_ref().and_then(|c| c.as_deref()) != expected {
+                return Err(anyhow::anyhow!(
+                    "MCP server credentials were modified concurrently; please reload and retry"
+                ));
+            }
+        }
         tx.execute(
             "INSERT INTO mcp_servers (
                 id, name, description, transport, command, args_json, env_json,
@@ -1657,20 +1685,67 @@ impl Storage {
                 params![server.id],
             )?;
         }
+        // Promote the newly staged credential_ref out of the pending-delete
+        // outbox atomically with the server commit. If cleanup already
+        // transitioned it to `'deleting'`, abort the commit so we never point
+        // SQLite at a partially or fully deleted credential.
+        if let Some(staged_ref) = staged_credential_ref {
+            let promoted = tx.execute(
+                "DELETE FROM mcp_pending_secret_deletes
+                 WHERE credential_ref = ?1 AND state = 'staging'",
+                params![staged_ref],
+            )?;
+            if promoted == 0 {
+                return Err(anyhow::anyhow!(
+                    "Staged MCP credential was claimed by background cleanup before commit; please retry saving"
+                ));
+            }
+        }
+        if let Some(old_ref) = superseded_credential_ref {
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO mcp_pending_secret_deletes (credential_ref, created_at, ready_at, state)
+                 VALUES (?1, ?2, ?2, 'deleting')
+                 ON CONFLICT(credential_ref) DO UPDATE SET ready_at = excluded.ready_at, state = 'deleting'",
+                params![old_ref, now],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     /// Atomically applies a batch of MCP server upserts, optional tool-rule
-    /// clears, and optional positive-assignment clears in a single SQLite
-    /// transaction.
-    pub fn apply_mcp_server_batch(&self, ops: &[(McpServerConfig, bool, bool)]) -> Result<()> {
-        for (server, _, _) in ops {
+    /// clears, optional positive-assignment clears, optional optimistic
+    /// concurrency checks on existing `credential_ref` values, staged
+    /// credential promotions, and superseded credential cleanup records in a
+    /// single SQLite transaction.
+    pub fn apply_mcp_server_batch(
+        &self,
+        ops: &[(McpServerConfig, bool, bool, Option<Option<String>>)],
+        staged_credential_refs: &[String],
+        superseded_credential_refs: &[String],
+    ) -> Result<()> {
+        for (server, _, _, _) in ops {
             server.validate()?;
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        for (server, clear_tool_rules, clear_enabled_assignments) in ops {
+        for (server, clear_tool_rules, clear_enabled_assignments, expected_prev_cred) in ops {
+            if let Some(expected) = expected_prev_cred.as_ref() {
+                let current: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT credential_ref FROM mcp_servers WHERE id = ?1",
+                        params![server.id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?;
+                if current.as_ref().and_then(|c| c.as_deref()) != expected.as_deref() {
+                    return Err(anyhow::anyhow!(
+                        "MCP server '{}' credentials were modified concurrently; please retry importing",
+                        server.name
+                    ));
+                }
+            }
             let args_json = serde_json::to_string(&server.args)?;
             let env_json = serde_json::to_string(&server.env)?;
             let headers_json = serde_json::to_string(&server.headers)?;
@@ -1746,6 +1821,27 @@ impl Storage {
                     params![server.id],
                 )?;
             }
+        }
+        for staged_ref in staged_credential_refs {
+            let promoted = tx.execute(
+                "DELETE FROM mcp_pending_secret_deletes
+                 WHERE credential_ref = ?1 AND state = 'staging'",
+                params![staged_ref],
+            )?;
+            if promoted == 0 {
+                return Err(anyhow::anyhow!(
+                    "Staged MCP credential was claimed by background cleanup before commit; please retry importing"
+                ));
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        for old_ref in superseded_credential_refs {
+            tx.execute(
+                "INSERT INTO mcp_pending_secret_deletes (credential_ref, created_at, ready_at, state)
+                 VALUES (?1, ?2, ?2, 'deleting')
+                 ON CONFLICT(credential_ref) DO UPDATE SET ready_at = excluded.ready_at, state = 'deleting'",
+                params![old_ref, now],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1855,8 +1951,142 @@ impl Storage {
     }
 
     pub fn delete_mcp_server(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let cred_ref: Option<String> = tx
+            .query_row(
+                "SELECT credential_ref FROM mcp_servers WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        if let Some(old_ref) = cred_ref {
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO mcp_pending_secret_deletes (credential_ref, created_at, ready_at, state)
+                 VALUES (?1, ?2, ?2, 'deleting')
+                 ON CONFLICT(credential_ref) DO UPDATE SET ready_at = excluded.ready_at, state = 'deleting'",
+                params![old_ref, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records a staged credential key in the cleanup outbox with a future
+    /// lease (`lease_secs`) so another app instance sharing the DB will not
+    /// delete it while staging is still in progress. On commit the row is
+    /// removed atomically; on failure the caller marks it ready immediately.
+    pub fn add_staged_mcp_secret_delete(
+        &self,
+        credential_ref: &str,
+        lease_secs: i64,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let ready_at = now + chrono::Duration::seconds(lease_secs.max(0));
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        conn.execute(
+            "INSERT INTO mcp_pending_secret_deletes (credential_ref, created_at, ready_at, state)
+             VALUES (?1, ?2, ?3, 'staging')
+             ON CONFLICT(credential_ref) DO UPDATE SET ready_at = excluded.ready_at, state = 'staging'",
+            params![credential_ref, now.to_rfc3339(), ready_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a previously staged credential key as immediately eligible for
+    /// cleanup (e.g. after staging or DB commit failed) and transitions it to
+    /// `'deleting'` so it can never be promoted.
+    pub fn mark_pending_mcp_secret_delete_ready(&self, credential_ref: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE mcp_pending_secret_deletes
+             SET ready_at = ?2, state = 'deleting'
+             WHERE credential_ref = ?1",
+            params![credential_ref, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_mcp_secret_deletes(&self) -> Result<Vec<String>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT credential_ref FROM mcp_pending_secret_deletes
+             WHERE ready_at <= ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Atomically transitions a ready outbox entry to `'deleting'` and leases
+    /// it for `lease_secs` so concurrent drains do not duplicate work, a
+    /// concurrent writer cannot promote it, and a crashed deleter is
+    /// automatically recovered once the lease expires.
+    pub fn claim_pending_mcp_secret_delete(
+        &self,
+        credential_ref: &str,
+        lease_secs: i64,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let next_ready = now + chrono::Duration::seconds(lease_secs.max(1));
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE mcp_pending_secret_deletes
+             SET state = 'deleting', ready_at = ?3
+             WHERE credential_ref = ?1 AND ready_at <= ?2",
+            params![credential_ref, now.to_rfc3339(), next_ready.to_rfc3339()],
+        )?;
+        Ok(updated == 1)
+    }
+
+    /// Makes a `'deleting'` entry immediately retryable if OS keyring deletion
+    /// failed, while keeping `state = 'deleting'` so it remains ineligible for
+    /// promotion.
+    pub fn release_pending_mcp_secret_delete(&self, credential_ref: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE mcp_pending_secret_deletes
+             SET ready_at = ?2, state = 'deleting'
+             WHERE credential_ref = ?1",
+            params![credential_ref, now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the earliest `ready_at` timestamp among pending deletions that
+    /// are not yet ready, if any.
+    pub fn next_pending_mcp_secret_delete_ready_at(&self) -> Result<Option<DateTime<Utc>>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT MIN(ready_at) FROM mcp_pending_secret_deletes
+                 WHERE ready_at > ?1",
+                params![now],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.and_then(|s| {
+            DateTime::parse_from_rfc3339(&s)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        }))
+    }
+
+    pub fn remove_pending_mcp_secret_delete(&self, credential_ref: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM mcp_pending_secret_deletes WHERE credential_ref = ?1",
+            params![credential_ref],
+        )?;
         Ok(())
     }
 

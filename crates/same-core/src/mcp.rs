@@ -444,11 +444,14 @@ impl McpSecretBundle {
     }
 
     /// Merges non-empty fields from `overlay` on top of `self`.
+    /// HTTP header names are matched case-insensitively so rotating a header
+    /// under different casing replaces the old value instead of leaving duplicates.
     pub fn merge_from(&mut self, overlay: &Self) {
         if let Some(p) = overlay.primary.as_deref().filter(|s| !s.is_empty()) {
             self.primary = Some(p.to_string());
         }
         for (k, v) in &overlay.headers {
+            self.headers.retain(|ek, _| !ek.eq_ignore_ascii_case(k));
             self.headers.insert(k.clone(), v.clone());
         }
         for (k, v) in &overlay.env {
@@ -831,6 +834,35 @@ mod tests {
             .unwrap();
         assert!(hdrs.contains_key("X-Tenant"));
         assert!(!hdrs.contains_key("X-API-Key"));
+    }
+
+    #[test]
+    fn merge_secret_bundle_deduplicates_headers_case_insensitively() {
+        let mut base = McpSecretBundle::default();
+        base.primary = Some("old-token".into());
+        base.headers
+            .insert("CF-Access-Client-Secret".into(), "old-secret".into());
+        base.headers.insert("X-Other".into(), "keep".into());
+
+        let mut updates = McpSecretBundle::default();
+        updates
+            .headers
+            .insert("cf-access-client-secret".into(), "new-secret".into());
+
+        base.merge_from(&updates);
+        assert_eq!(base.primary.as_deref(), Some("old-token"));
+        assert_eq!(base.headers.len(), 2);
+        assert!(!base.headers.contains_key("CF-Access-Client-Secret"));
+        assert_eq!(
+            base.headers
+                .get("cf-access-client-secret")
+                .map(String::as_str),
+            Some("new-secret")
+        );
+        assert_eq!(
+            base.headers.get("X-Other").map(String::as_str),
+            Some("keep")
+        );
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub(super) struct McpUiState {
     pub(super) form_scope: McpScope,
     pub(super) form_permission: McpPermissionMode,
     pub(super) form_read_only_allowed: bool,
+    pub(super) form_clear_secrets: bool,
     pub(super) form_error: Option<String>,
 
     // JSON import state
@@ -135,6 +136,7 @@ impl McpUiState {
             form_scope: McpScope::Global,
             form_permission: McpPermissionMode::Allow,
             form_read_only_allowed: false,
+            form_clear_secrets: false,
             form_error: None,
             json_import_input,
             import_scope: McpScope::Global,
@@ -292,6 +294,7 @@ impl SameAppView {
         self.mcp_ui.form_scope = McpScope::Global;
         self.mcp_ui.form_permission = McpPermissionMode::Allow;
         self.mcp_ui.form_read_only_allowed = false;
+        self.mcp_ui.form_clear_secrets = false;
         self.mcp_ui.form_error = None;
         self.mcp_ui
             .name_input
@@ -350,6 +353,7 @@ impl SameAppView {
         self.mcp_ui.form_scope = server.scope;
         self.mcp_ui.form_permission = server.default_permission;
         self.mcp_ui.form_read_only_allowed = server.read_only_allowed;
+        self.mcp_ui.form_clear_secrets = false;
         self.mcp_ui.form_error = None;
         let name = server.name.clone();
         let desc = server.description.clone();
@@ -551,8 +555,13 @@ impl SameAppView {
             env: secret_env,
         };
         let secrets_opt = (!secret_bundle.is_empty()).then_some(&secret_bundle);
-        match self.mcp_ui.registry.save_server(cfg, secrets_opt) {
-            Ok(saved) => {
+        match self
+            .mcp_ui
+            .registry
+            .save_server(cfg, secrets_opt, self.mcp_ui.form_clear_secrets)
+        {
+            Ok(outcome) => {
+                let saved = outcome.server;
                 // Invalidate cached health/tools and bump generation so any
                 // in-flight connection test for the previous config is ignored.
                 self.mcp_ui.health.remove(&saved.id);
@@ -562,26 +571,37 @@ impl SameAppView {
                     .entry(saved.id.clone())
                     .or_insert(0);
                 *gen_entry += 1;
+                self.mcp_ui.form_clear_secrets = false;
                 self.mcp_ui
                     .secret_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.mcp_ui
+                    .secret_headers_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.mcp_ui
+                    .secret_env_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.mcp_ui.selected_id = Some(saved.id.clone());
                 self.mcp_ui.mode = McpPanelMode::Detail;
                 self.mcp_ui.form_error = None;
                 self.focus_settings_root = true;
                 self.refresh_mcp_state();
-                self.note(
-                    NoteKind::Info,
-                    format!(
-                        "{}: {}",
-                        t(
-                            self.config.language,
-                            "MCPサーバーを保存しました",
-                            "Saved MCP server"
+                if let Some(warning) = outcome.cleanup_warning {
+                    self.note(NoteKind::Warning, warning);
+                } else {
+                    self.note(
+                        NoteKind::Info,
+                        format!(
+                            "{}: {}",
+                            t(
+                                self.config.language,
+                                "MCPサーバーを保存しました",
+                                "Saved MCP server"
+                            ),
+                            saved.name
                         ),
-                        saved.name
-                    ),
-                );
+                    );
+                }
             }
             Err(err) => {
                 self.mcp_ui.form_error = Some(format!("{err:#}"));
@@ -1235,6 +1255,40 @@ impl SameAppView {
                     ),
                 )
             })
+            .when(
+                is_edit
+                    && self
+                        .mcp_ui
+                        .editing_id
+                        .as_deref()
+                        .and_then(|id| self.mcp_ui.servers.iter().find(|s| s.id == id))
+                        .is_some_and(|s| s.credential_ref.is_some()),
+                |el| {
+                    let clearing = self.mcp_ui.form_clear_secrets;
+                    el.child(
+                        div().h_flex().items_center().gap_2().child(
+                            Button::new("mcp-clear-secrets-toggle")
+                                .xsmall()
+                                .label(if clearing {
+                                    t(
+                                        lang,
+                                        "保存済みシークレットをクリア: ON（保存時に削除）",
+                                        "Clear stored secrets on save: ON",
+                                    )
+                                } else {
+                                    t(lang, "保存済みシークレットをクリア", "Clear stored secrets")
+                                })
+                                .when(clearing, |b| b.primary())
+                                .when(!clearing, |b| b.ghost())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mcp_ui.form_clear_secrets =
+                                        !this.mcp_ui.form_clear_secrets;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                },
+            )
             .child(
                 self.form_row(
                     t(lang, "適用スコープ", "Scope"),
