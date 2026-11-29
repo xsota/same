@@ -20,8 +20,8 @@ pub use events::{EventBus, SameEvent};
 pub use mcp::{
     export_mcp_servers_json, looks_like_secret_key, parse_mcp_servers_json, McpAuthType,
     McpCallLog, McpExecMode, McpImportedServer, McpPermissionMode, McpProfile, McpScope,
-    McpServerAssignment, McpServerConfig, McpToolInfo, McpToolRule, McpTransportKind,
-    DEFAULT_MCP_TIMEOUT_SECS,
+    McpSecretBundle, McpServerAssignment, McpServerConfig, McpToolInfo, McpToolRule,
+    McpTransportKind, DEFAULT_MCP_TIMEOUT_SECS,
 };
 pub use models::*;
 pub use skills::{

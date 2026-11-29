@@ -83,11 +83,13 @@ pub async fn connect_upstream(
     };
 
     let fut = async move {
-        let secret = match server.credential_ref.as_deref() {
+        let secret_bundle = match server.credential_ref.as_deref() {
             Some(key) => {
                 let key_owned = key.to_string();
-                match tokio::task::spawn_blocking(move || credentials::load_secret(&key_owned))
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    credentials::load_secret_bundle(&key_owned)
+                })
+                .await
                 {
                     Ok(Ok(s)) => s,
                     Ok(Err(err)) => {
@@ -107,17 +109,22 @@ pub async fn connect_upstream(
             McpTransportKind::Stdio => {
                 let target = resolve_server_target(&server.exec_mode, agent_target, cwd).await?;
                 let mut env: BTreeMap<String, String> = server.env.clone();
-                if let (
-                    McpAuthType::Env | McpAuthType::ApiKey | McpAuthType::BearerToken,
-                    Some(sec),
-                ) = (server.auth_type, secret.as_deref())
-                {
-                    if let Some(var_name) = server
-                        .auth_header
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
+                if let Some(bundle) = secret_bundle.as_ref() {
+                    if let (
+                        McpAuthType::Env | McpAuthType::ApiKey | McpAuthType::BearerToken,
+                        Some(sec),
+                    ) = (server.auth_type, bundle.primary.as_deref())
                     {
-                        env.insert(var_name.trim().to_string(), sec.to_string());
+                        if let Some(var_name) = server
+                            .auth_header
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            env.insert(var_name.trim().to_string(), sec.to_string());
+                        }
+                    }
+                    for (k, v) in &bundle.env {
+                        env.insert(k.clone(), v.clone());
                     }
                 }
                 let cmd = build_command(&target, &server.command, &server.args, cwd, &env).await;
@@ -159,34 +166,22 @@ pub async fn connect_upstream(
                     }
                 }
 
-                if let Some(sec) = secret.as_deref() {
-                    match server.auth_type {
-                        McpAuthType::BearerToken => {
-                            let token = sec
-                                .strip_prefix("Bearer ")
-                                .or_else(|| sec.strip_prefix("bearer "))
-                                .unwrap_or(sec);
-                            cfg = cfg.auth_header(token.to_string());
-                        }
-                        McpAuthType::ApiKey => {
-                            let hdr = server
-                                .auth_header
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("X-API-Key");
-                            if let (Ok(name), Ok(val)) = (
-                                HeaderName::from_bytes(hdr.trim().as_bytes()),
-                                HeaderValue::from_str(sec),
-                            ) {
-                                custom_headers.insert(name, val);
+                if let Some(bundle) = secret_bundle.as_ref() {
+                    if let Some(sec) = bundle.primary.as_deref().filter(|s| !s.is_empty()) {
+                        match server.auth_type {
+                            McpAuthType::BearerToken => {
+                                let token = sec
+                                    .strip_prefix("Bearer ")
+                                    .or_else(|| sec.strip_prefix("bearer "))
+                                    .unwrap_or(sec);
+                                cfg = cfg.auth_header(token.to_string());
                             }
-                        }
-                        McpAuthType::CustomHeaders => {
-                            if let Some(hdr) = server
-                                .auth_header
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                            {
+                            McpAuthType::ApiKey => {
+                                let hdr = server
+                                    .auth_header
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("X-API-Key");
                                 if let (Ok(name), Ok(val)) = (
                                     HeaderName::from_bytes(hdr.trim().as_bytes()),
                                     HeaderValue::from_str(sec),
@@ -194,8 +189,33 @@ pub async fn connect_upstream(
                                     custom_headers.insert(name, val);
                                 }
                             }
+                            McpAuthType::CustomHeaders => {
+                                if let Some(hdr) = server
+                                    .auth_header
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    if let (Ok(name), Ok(val)) = (
+                                        HeaderName::from_bytes(hdr.trim().as_bytes()),
+                                        HeaderValue::from_str(sec),
+                                    ) {
+                                        custom_headers.insert(name, val);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+
+                    // Apply all additional secret headers (e.g. `CF-Access-Client-Secret`,
+                    // `X-API-Key`, etc.) alongside Bearer or other primary auth.
+                    for (k, v) in &bundle.headers {
+                        if let (Ok(name), Ok(val)) = (
+                            HeaderName::from_bytes(k.trim().as_bytes()),
+                            HeaderValue::from_str(v),
+                        ) {
+                            custom_headers.insert(name, val);
+                        }
                     }
                 }
 

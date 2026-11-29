@@ -1,8 +1,8 @@
 use super::*;
 use gpui_component::scroll::ScrollableElement;
 use same_core::{
-    McpAuthType, McpCallLog, McpExecMode, McpPermissionMode, McpScope, McpServerAssignment,
-    McpServerConfig, McpToolRule, McpTransportKind, DEFAULT_MCP_TIMEOUT_SECS,
+    McpAuthType, McpCallLog, McpExecMode, McpPermissionMode, McpScope, McpSecretBundle,
+    McpServerAssignment, McpServerConfig, McpToolRule, McpTransportKind, DEFAULT_MCP_TIMEOUT_SECS,
 };
 use same_mcp::{McpHealthCheckResult, McpRegistry};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +38,8 @@ pub(super) struct McpUiState {
     pub(super) headers_input: Entity<TextareaState>,
     pub(super) auth_header_input: Entity<InputState>,
     pub(super) secret_input: Entity<InputState>,
+    pub(super) secret_headers_input: Entity<TextareaState>,
+    pub(super) secret_env_input: Entity<TextareaState>,
     pub(super) timeout_input: Entity<InputState>,
     pub(super) wsl_distro_input: Entity<InputState>,
     pub(super) form_transport: McpTransportKind,
@@ -85,6 +87,14 @@ impl McpUiState {
                 .placeholder("Stored in OS credential store (optional)")
                 .masked(true)
         });
+        let secret_headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("CF-Access-Client-Secret: value (one per line, stored in OS keyring)")
+        });
+        let secret_env_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("GITHUB_TOKEN=value (one per line, stored in OS keyring)")
+        });
         let timeout_input = cx.new(|cx| InputState::new(window, cx).placeholder("30"));
         let wsl_distro_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default WSL distro"));
@@ -115,6 +125,8 @@ impl McpUiState {
             headers_input,
             auth_header_input,
             secret_input,
+            secret_headers_input,
+            secret_env_input,
             timeout_input,
             wsl_distro_input,
             form_transport: McpTransportKind::Stdio,
@@ -308,6 +320,12 @@ impl SameAppView {
         self.mcp_ui
             .secret_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_ui
+            .secret_headers_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_ui
+            .secret_env_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.mcp_ui.timeout_input.update(cx, |s, cx| {
             s.set_value(DEFAULT_MCP_TIMEOUT_SECS.to_string(), window, cx)
         });
@@ -374,6 +392,12 @@ impl SameAppView {
             .secret_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.mcp_ui
+            .secret_headers_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_ui
+            .secret_env_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_ui
             .timeout_input
             .update(cx, |s, cx| s.set_value(timeout, window, cx));
         self.mcp_ui
@@ -429,6 +453,12 @@ impl SameAppView {
             .to_string();
         let auth_header = (!auth_header_raw.is_empty()).then_some(auth_header_raw);
         let secret = self.mcp_ui.secret_input.read(cx).value().trim().to_string();
+        let secret_headers = parse_kv_lines(
+            self.mcp_ui.secret_headers_input.read(cx).value().as_ref(),
+            ':',
+        );
+        let secret_env =
+            parse_kv_lines(self.mcp_ui.secret_env_input.read(cx).value().as_ref(), '=');
         let timeout_secs = self
             .mcp_ui
             .timeout_input
@@ -515,8 +545,13 @@ impl SameAppView {
             updated_at: now,
         };
 
-        let secret_opt = (!secret.is_empty()).then_some(secret.as_str());
-        match self.mcp_ui.registry.save_server(cfg, secret_opt) {
+        let secret_bundle = McpSecretBundle {
+            primary: (!secret.is_empty()).then_some(secret),
+            headers: secret_headers,
+            env: secret_env,
+        };
+        let secrets_opt = (!secret_bundle.is_empty()).then_some(&secret_bundle);
+        match self.mcp_ui.registry.save_server(cfg, secrets_opt) {
             Ok(saved) => {
                 // Invalidate cached health/tools and bump generation so any
                 // in-flight connection test for the previous config is ignored.
@@ -1163,6 +1198,38 @@ impl SameAppView {
                         Input::new(&self.mcp_ui.secret_input)
                             .small()
                             .mask_toggle()
+                            .into_any_element(),
+                        &theme,
+                    ),
+                )
+            })
+            .when(!is_stdio, |el| {
+                el.child(
+                    self.form_row(
+                        t(
+                            lang,
+                            "追加シークレットヘッダー (Name: Value · OS資格情報ストアに保存)",
+                            "Additional Secret Headers (Name: Value · OS credential store)",
+                        ),
+                        div()
+                            .h(px(68.0))
+                            .child(Textarea::new(&self.mcp_ui.secret_headers_input).h_full())
+                            .into_any_element(),
+                        &theme,
+                    ),
+                )
+            })
+            .when(is_stdio, |el| {
+                el.child(
+                    self.form_row(
+                        t(
+                            lang,
+                            "シークレット環境変数 (KEY=VALUE · OS資格情報ストアに保存)",
+                            "Secret Environment Variables (KEY=VALUE · OS credential store)",
+                        ),
+                        div()
+                            .h(px(68.0))
+                            .child(Textarea::new(&self.mcp_ui.secret_env_input).h_full())
                             .into_any_element(),
                         &theme,
                     ),

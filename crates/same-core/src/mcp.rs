@@ -394,13 +394,77 @@ pub struct McpCallLog {
     pub created_at: DateTime<Utc>,
 }
 
+/// Secret material stored exclusively in the OS credential store (never in
+/// SQLite, plaintext config files, logs, or exports).
+///
+/// Supports combining a primary authentication secret (e.g. Bearer token) with
+/// any number of additional secret HTTP headers (e.g. `CF-Access-Client-Secret`)
+/// or secret stdio environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSecretBundle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+const SECRET_BUNDLE_PREFIX: &str = "same-mcp-bundle-v1:";
+
+impl McpSecretBundle {
+    pub fn is_empty(&self) -> bool {
+        self.primary.as_deref().is_none_or(str::is_empty)
+            && self.headers.is_empty()
+            && self.env.is_empty()
+    }
+
+    pub fn encode(&self) -> Result<String> {
+        let json = serde_json::to_string(self)?;
+        Ok(format!("{SECRET_BUNDLE_PREFIX}{json}"))
+    }
+
+    /// Decodes a keyring payload, remaining backward-compatible with legacy
+    /// single-secret plain strings stored before `McpSecretBundle` existed.
+    pub fn decode(raw: &str) -> Self {
+        if let Some(json_str) = raw.strip_prefix(SECRET_BUNDLE_PREFIX) {
+            if let Ok(bundle) = serde_json::from_str::<Self>(json_str) {
+                return bundle;
+            }
+        }
+        if raw.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                primary: Some(raw.to_string()),
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+            }
+        }
+    }
+
+    /// Merges non-empty fields from `overlay` on top of `self`.
+    pub fn merge_from(&mut self, overlay: &Self) {
+        if let Some(p) = overlay.primary.as_deref().filter(|s| !s.is_empty()) {
+            self.primary = Some(p.to_string());
+        }
+        for (k, v) in &overlay.headers {
+            self.headers.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &overlay.env {
+            self.env.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 /// Result of parsing an imported MCP server entry before persisting.
 #[derive(Debug, Clone)]
 pub struct McpImportedServer {
     pub config: McpServerConfig,
-    /// Optional secret extracted from Authorization/Bearer headers so the caller
-    /// can store it in the OS credential store rather than plaintext config.
-    pub extracted_secret: Option<String>,
+    /// Secrets extracted from Authorization, secret headers (e.g.
+    /// `CF-Access-Client-Secret`, `X-API-Key`), or secret env vars so the
+    /// caller stores them in the OS credential store rather than SQLite.
+    pub extracted_secrets: McpSecretBundle,
 }
 
 /// Parses standard MCP JSON configuration (`{"mcpServers": { ... }}` or a raw
@@ -486,20 +550,16 @@ pub fn parse_mcp_servers_json(
         let mut headers = BTreeMap::new();
         let mut auth_type = McpAuthType::None;
         let mut auth_header = None;
-        let mut extracted_secret = None;
+        let mut extracted_secrets = McpSecretBundle::default();
 
         if let Some(raw_env) = obj.get("env").and_then(Value::as_object) {
             for (k, v) in raw_env {
                 let Some(val_str) = v.as_str() else { continue };
                 if looks_like_secret_key(k) {
-                    if extracted_secret.is_some() {
-                        bail!(
-                            "Server '{name}' has multiple secret env vars ('{k}'); configure additional secrets manually after import"
-                        );
+                    extracted_secrets.env.insert(k.clone(), val_str.to_string());
+                    if auth_type == McpAuthType::None {
+                        auth_type = McpAuthType::Env;
                     }
-                    auth_type = McpAuthType::Env;
-                    auth_header = Some(k.clone());
-                    extracted_secret = Some(val_str.to_string());
                     continue;
                 }
                 env.insert(k.clone(), val_str.to_string());
@@ -510,43 +570,39 @@ pub fn parse_mcp_servers_json(
             for (k, v) in hdrs {
                 let Some(val_str) = v.as_str() else { continue };
                 if k.eq_ignore_ascii_case("authorization") {
-                    if extracted_secret.is_some() {
-                        bail!(
-                            "Server '{name}' has multiple secret headers; configure additional secrets manually after import"
-                        );
-                    }
                     if let Some(tok) = val_str
                         .strip_prefix("Bearer ")
                         .or_else(|| val_str.strip_prefix("bearer "))
                     {
                         auth_type = McpAuthType::BearerToken;
                         auth_header = Some("Authorization".to_string());
-                        extracted_secret = Some(tok.trim().to_string());
+                        extracted_secrets.primary = Some(tok.trim().to_string());
                     } else {
-                        auth_type = McpAuthType::CustomHeaders;
-                        auth_header = Some(k.clone());
-                        extracted_secret = Some(val_str.trim().to_string());
+                        extracted_secrets
+                            .headers
+                            .insert(k.clone(), val_str.trim().to_string());
+                        if auth_type == McpAuthType::None {
+                            auth_type = McpAuthType::CustomHeaders;
+                        }
                     }
                     continue;
                 }
                 if looks_like_secret_key(k) {
-                    if extracted_secret.is_some() {
-                        bail!(
-                            "Server '{name}' has multiple secret headers ('{k}'); configure additional secrets manually after import"
-                        );
+                    extracted_secrets
+                        .headers
+                        .insert(k.clone(), val_str.trim().to_string());
+                    if auth_type == McpAuthType::None {
+                        let norm: String = k
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .collect::<String>()
+                            .to_ascii_uppercase();
+                        auth_type = if norm.contains("APIKEY") {
+                            McpAuthType::ApiKey
+                        } else {
+                            McpAuthType::CustomHeaders
+                        };
                     }
-                    let norm: String = k
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .collect::<String>()
-                        .to_ascii_uppercase();
-                    auth_type = if norm.contains("APIKEY") {
-                        McpAuthType::ApiKey
-                    } else {
-                        McpAuthType::CustomHeaders
-                    };
-                    auth_header = Some(k.clone());
-                    extracted_secret = Some(val_str.trim().to_string());
                     continue;
                 }
                 headers.insert(k.clone(), val_str.to_string());
@@ -592,7 +648,7 @@ pub fn parse_mcp_servers_json(
         cfg.validate()?;
         out.push(McpImportedServer {
             config: cfg,
-            extracted_secret,
+            extracted_secrets,
         });
     }
 
@@ -689,7 +745,7 @@ mod tests {
         let gh = parsed.iter().find(|p| p.config.name == "github").unwrap();
         assert_eq!(gh.config.transport, McpTransportKind::StreamableHttp);
         assert_eq!(gh.config.auth_type, McpAuthType::BearerToken);
-        assert_eq!(gh.extracted_secret.as_deref(), Some("secret-tok"));
+        assert_eq!(gh.extracted_secrets.primary.as_deref(), Some("secret-tok"));
         assert!(!gh.config.headers.contains_key("Authorization"));
         assert_eq!(
             gh.config.headers.get("X-Custom").map(String::as_str),
@@ -705,6 +761,53 @@ mod tests {
         assert_eq!(pw.config.transport, McpTransportKind::Stdio);
         assert_eq!(pw.config.command, "npx");
         assert_eq!(pw.config.args, vec!["@playwright/mcp@latest"]);
+    }
+
+    #[test]
+    fn parses_bearer_with_cloudflare_access_headers() {
+        let raw = r#"{
+            "mcpServers": {
+                "cf-mcp": {
+                    "type": "http",
+                    "url": "https://mcp.example.com/",
+                    "headers": {
+                        "Authorization": "Bearer my-bearer-token",
+                        "CF-Access-Client-Id": "cf-id-123.access",
+                        "CF-Access-Client-Secret": "cf-secret-xyz"
+                    }
+                }
+            }
+        }"#;
+        let parsed = parse_mcp_servers_json(raw, McpScope::Global, None).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let item = &parsed[0];
+        assert_eq!(item.config.auth_type, McpAuthType::BearerToken);
+        assert_eq!(
+            item.extracted_secrets.primary.as_deref(),
+            Some("my-bearer-token")
+        );
+        assert_eq!(
+            item.extracted_secrets
+                .headers
+                .get("CF-Access-Client-Secret")
+                .map(String::as_str),
+            Some("cf-secret-xyz")
+        );
+        // Non-secret CF-Access-Client-Id stays in plaintext headers; secrets do not.
+        assert_eq!(
+            item.config
+                .headers
+                .get("CF-Access-Client-Id")
+                .map(String::as_str),
+            Some("cf-id-123.access")
+        );
+        assert!(!item.config.headers.contains_key("CF-Access-Client-Secret"));
+        assert!(!item.config.headers.contains_key("Authorization"));
+
+        // Bundle encode/decode round-trips cleanly.
+        let encoded = item.extracted_secrets.encode().unwrap();
+        let decoded = McpSecretBundle::decode(&encoded);
+        assert_eq!(decoded, item.extracted_secrets);
     }
 
     #[test]

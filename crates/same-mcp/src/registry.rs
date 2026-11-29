@@ -6,7 +6,8 @@ use anyhow::Result;
 use chrono::Utc;
 use same_core::{
     export_mcp_servers_json, parse_mcp_servers_json, EventBus, McpAuthType, McpPermissionMode,
-    McpScope, McpServerAssignment, McpServerConfig, McpToolRule, SameEvent, Storage,
+    McpScope, McpSecretBundle, McpServerAssignment, McpServerConfig, McpToolRule, SameEvent,
+    Storage,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -33,14 +34,14 @@ impl McpRegistry {
     pub fn save_server(
         &self,
         mut server: McpServerConfig,
-        secret: Option<&str>,
+        secrets: Option<&McpSecretBundle>,
     ) -> Result<McpServerConfig> {
         let existing = self.storage.get_mcp_server(&server.id)?;
         let is_new = existing.is_none();
         let prev_cred_ref = existing.as_ref().and_then(|e| e.credential_ref.clone());
         server.updated_at = Utc::now();
 
-        let has_new_secret = secret.is_some_and(|s| !s.is_empty());
+        let has_new_secret = secrets.is_some_and(|b| !b.is_empty());
 
         // If an existing server's upstream command/URL/transport/launch context
         // or authentication changed, revoke prior Read Only approvals and stale
@@ -62,7 +63,7 @@ impl McpRegistry {
         }
 
         // Never silently forward an existing stored credential to a changed
-        // destination endpoint unless the caller explicitly supplied a new secret.
+        // destination endpoint unless the caller explicitly supplied new secrets.
         let destination_changed = existing.as_ref().is_some_and(|prev| {
             prev.transport != server.transport
                 || prev.command != server.command
@@ -74,12 +75,24 @@ impl McpRegistry {
             server.credential_ref = None;
         }
 
-        // Stage any replacement secret under a fresh key so a failed SQLite
-        // save never corrupts the existing server's stored credential.
+        // Stage any replacement secret bundle under a fresh key so a failed
+        // SQLite save never corrupts the existing server's stored credentials.
+        // When updating the same destination, merge partial updates with any
+        // existing bundle so users can update e.g. `CF-Access-Client-Secret`
+        // without retyping their Bearer token (or vice versa).
         let mut staged_key: Option<String> = None;
-        if let Some(sec) = secret.filter(|s| !s.is_empty()) {
+        if let Some(new_bundle) = secrets.filter(|b| !b.is_empty()) {
+            let mut effective = if !destination_changed {
+                prev_cred_ref
+                    .as_deref()
+                    .and_then(|k| credentials::load_secret_bundle(k).ok().flatten())
+                    .unwrap_or_default()
+            } else {
+                McpSecretBundle::default()
+            };
+            effective.merge_from(new_bundle);
             let new_key = credentials::new_credential_key(&server.id);
-            credentials::store_secret(&new_key, sec)?;
+            credentials::store_secret_bundle(&new_key, &effective)?;
             server.credential_ref = Some(new_key.clone());
             staged_key = Some(new_key);
         }
@@ -199,7 +212,7 @@ impl McpRegistry {
             is_new: bool,
             upstream_changed: bool,
             prev_cred_ref: Option<String>,
-            secret: Option<String>,
+            secrets: Option<McpSecretBundle>,
         }
 
         // 1. Pre-validate all entries for scope conflicts before writing anything.
@@ -208,8 +221,8 @@ impl McpRegistry {
             let mut cfg = item.config;
             cfg.enabled = enable_on_confirm;
             cfg.updated_at = now;
-            let secret = item.extracted_secret.filter(|s| !s.is_empty());
-            let has_new_secret = secret.is_some();
+            let secrets = (!item.extracted_secrets.is_empty()).then_some(item.extracted_secrets);
+            let has_new_secret = secrets.is_some();
 
             let existing = self.storage.get_mcp_server_by_name(&cfg.name)?;
             let is_new = existing.is_none();
@@ -260,16 +273,16 @@ impl McpRegistry {
                 is_new,
                 upstream_changed,
                 prev_cred_ref,
-                secret,
+                secrets,
             });
         }
 
-        // 2. Stage all replacement secrets in the OS keyring before touching SQLite.
+        // 2. Stage all replacement secret bundles in the OS keyring before touching SQLite.
         let mut staged_keys: Vec<String> = Vec::new();
         for item in &mut prepared {
-            if let Some(sec) = item.secret.as_deref() {
+            if let Some(bundle) = item.secrets.as_ref() {
                 let new_key = credentials::new_credential_key(&item.config.id);
-                if let Err(err) = credentials::store_secret(&new_key, sec) {
+                if let Err(err) = credentials::store_secret_bundle(&new_key, bundle) {
                     for k in &staged_keys {
                         let _ = credentials::delete_secret(k);
                     }

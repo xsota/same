@@ -9,6 +9,7 @@
 //! GPUI main thread or inside a Tokio runtime never deadlock or panic.
 
 use anyhow::{anyhow, Context, Result};
+use same_core::McpSecretBundle;
 use uuid::Uuid;
 
 const SERVICE_NAME: &str = "same-mcp";
@@ -51,6 +52,18 @@ pub fn load_secret(key: &str) -> Result<Option<String>> {
             Err(err) => Err(err).context("Failed to read MCP secret from OS credential store"),
         }
     })
+}
+
+/// Stores an [`McpSecretBundle`] in the OS credential store under `key`.
+pub fn store_secret_bundle(key: &str, bundle: &McpSecretBundle) -> Result<()> {
+    let encoded = bundle.encode()?;
+    store_secret(key, &encoded)
+}
+
+/// Loads an [`McpSecretBundle`] from the OS credential store (backward-compatible
+/// with legacy plain-string secrets).
+pub fn load_secret_bundle(key: &str) -> Result<Option<McpSecretBundle>> {
+    Ok(load_secret(key)?.map(|raw| McpSecretBundle::decode(&raw)))
 }
 
 /// Removes a secret from the OS credential store (no-op if absent).
