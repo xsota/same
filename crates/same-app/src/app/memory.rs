@@ -173,11 +173,10 @@ impl SameAppView {
         };
 
         let allow_personal = selected.scope == MemoryScope::Personal;
-        if let Ok(hist) = self.storage.list_memory_history(
-            &selected.id,
-            project_id.as_deref(),
-            allow_personal,
-        ) {
+        if let Ok(hist) =
+            self.storage
+                .list_memory_history(&selected.id, project_id.as_deref(), allow_personal)
+        {
             self.memory_ui.selected_history = hist;
         }
         if let Some(ref sup_id) = selected.supersedes_id {
@@ -214,7 +213,12 @@ impl SameAppView {
         cx.notify();
     }
 
-    fn begin_edit_memory(&mut self, item: &MemoryItem, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_edit_memory(
+        &mut self,
+        item: &MemoryItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.memory_ui.mode = MemoryPanelMode::Edit;
         self.memory_ui.editing_id = Some(item.id.clone());
         self.memory_ui.editing_revision = item.revision;
@@ -242,7 +246,13 @@ impl SameAppView {
 
     fn save_memory_form(&mut self, cx: &mut Context<Self>) {
         let lang = self.config.language;
-        let title = self.memory_ui.title_input.read(cx).value().trim().to_string();
+        let title = self
+            .memory_ui
+            .title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let content = self
             .memory_ui
             .content_input
@@ -457,12 +467,11 @@ impl SameAppView {
                     div()
                         .v_flex()
                         .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(t(lang, "対象プロジェクト", "Project")),
-                        )
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                            lang,
+                            "対象プロジェクト",
+                            "Project",
+                        )))
                         .child(
                             div()
                                 .h_flex()
@@ -470,14 +479,13 @@ impl SameAppView {
                                 .gap_1()
                                 .when(self.projects.is_empty(), |row| {
                                     row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(t(
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            t(
                                                 lang,
                                                 "プロジェクトがありません。",
                                                 "No projects available.",
-                                            )),
+                                            ),
+                                        ),
                                     )
                                 })
                                 .children(self.projects.iter().map(|proj| {
@@ -493,22 +501,19 @@ impl SameAppView {
                                     } else {
                                         proj.name.clone()
                                     };
-                                    Button::new(SharedString::from(format!(
-                                        "mem-proj-{}",
-                                        proj.id
-                                    )))
-                                    .xsmall()
-                                    .when(is_active, |b| b.primary())
-                                    .when(!is_active, |b| b.ghost())
-                                    .label(lbl)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.memory_ui.viewing_project_id = Some(pid.clone());
-                                        this.memory_ui.selected_id = None;
-                                        this.memory_ui.mode = MemoryPanelMode::Detail;
-                                        this.memory_ui.form_error = None;
-                                        this.refresh_memory_state(cx);
-                                        cx.notify();
-                                    }))
+                                    Button::new(SharedString::from(format!("mem-proj-{}", proj.id)))
+                                        .xsmall()
+                                        .when(is_active, |b| b.primary())
+                                        .when(!is_active, |b| b.ghost())
+                                        .label(lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.memory_ui.viewing_project_id = Some(pid.clone());
+                                            this.memory_ui.selected_id = None;
+                                            this.memory_ui.mode = MemoryPanelMode::Detail;
+                                            this.memory_ui.form_error = None;
+                                            this.refresh_memory_state(cx);
+                                            cx.notify();
+                                        }))
                                 })),
                         ),
                 )
@@ -731,12 +736,11 @@ impl SameAppView {
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.background)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(t(lang, "グローバルメモリー", "Global Memory")),
-                        )
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                            lang,
+                            "グローバルメモリー",
+                            "Global Memory",
+                        )))
                         .child(div().h_flex().gap_1().children([true, false].map(|val| {
                             Button::new(SharedString::from(format!("mem-global-enabled-{val}")))
                                 .xsmall()
@@ -780,12 +784,11 @@ impl SameAppView {
                                 .border_1()
                                 .border_color(theme.border)
                                 .bg(theme.background)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(t(lang, "プロジェクトメモリー", "Project Memory")),
-                                )
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                                    lang,
+                                    "プロジェクトメモリー",
+                                    "Project Memory",
+                                )))
                                 .child(div().h_flex().gap_1().children([true, false].map(|val| {
                                     let pid_click = pid_a.clone();
                                     Button::new(SharedString::from(format!(
@@ -821,16 +824,11 @@ impl SameAppView {
                                 .border_1()
                                 .border_color(theme.border)
                                 .bg(theme.background)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(t(
-                                            lang,
-                                            "グローバルメモリーを参照",
-                                            "Use Global Memory",
-                                        )),
-                                )
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                                    lang,
+                                    "グローバルメモリーを参照",
+                                    "Use Global Memory",
+                                )))
                                 .child(div().h_flex().gap_1().children([true, false].map(|val| {
                                     let pid_click = pid_b.clone();
                                     Button::new(SharedString::from(format!(
@@ -856,16 +854,11 @@ impl SameAppView {
                                 }))),
                         )
                         .when(!global_enabled && pcfg.use_global, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t(
-                                        lang,
-                                        "※グローバルメモリー本体がオフのため無効です",
-                                        "Global Memory is currently turned off",
-                                    )),
-                            )
+                            el.child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                                lang,
+                                "※グローバルメモリー本体がオフのため無効です",
+                                "Global Memory is currently turned off",
+                            )))
                         });
                 }
                 bar
@@ -957,48 +950,44 @@ impl SameAppView {
                 div()
                     .v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(t(lang, "カテゴリ", "Category")),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(MemoryCategory::ALL.into_iter().map(|cat| {
-                                let active = selected_cat == cat;
-                                let lbl = match lang {
-                                    Language::Ja => cat.label_ja(),
-                                    Language::En => cat.label_en(),
-                                };
-                                Button::new(SharedString::from(format!(
-                                    "mem-form-cat-{}",
-                                    cat.as_str()
-                                )))
-                                .xsmall()
-                                .when(active, |b| b.primary())
-                                .when(!active, |b| b.ghost())
-                                .label(lbl)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                        lang,
+                        "カテゴリ",
+                        "Category",
+                    )))
+                    .child(div().h_flex().flex_wrap().gap_1().children(
+                        MemoryCategory::ALL.into_iter().map(|cat| {
+                            let active = selected_cat == cat;
+                            let lbl = match lang {
+                                Language::Ja => cat.label_ja(),
+                                Language::En => cat.label_en(),
+                            };
+                            Button::new(SharedString::from(format!(
+                                "mem-form-cat-{}",
+                                cat.as_str()
+                            )))
+                            .xsmall()
+                            .when(active, |b| b.primary())
+                            .when(!active, |b| b.ghost())
+                            .label(lbl)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.memory_ui.form_category = cat;
                                     cx.notify();
-                                }))
-                            })),
-                    ),
+                                },
+                            ))
+                        }),
+                    )),
             )
             .child(
                 div()
                     .v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(t(lang, "タイトル", "Title")),
-                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                        lang,
+                        "タイトル",
+                        "Title",
+                    )))
                     .child(Input::new(&self.memory_ui.title_input).small()),
             )
             .child(
@@ -1021,50 +1010,44 @@ impl SameAppView {
                 div()
                     .v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(t(lang, "タグ（カンマ区切り）", "Tags (comma-separated)")),
-                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                        lang,
+                        "タグ（カンマ区切り）",
+                        "Tags (comma-separated)",
+                    )))
                     .child(Input::new(&self.memory_ui.tags_input).small()),
             )
             .child(
                 div()
                     .v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(t(lang, "情報源（任意）", "Source Reference (optional)")),
-                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                        lang,
+                        "情報源（任意）",
+                        "Source Reference (optional)",
+                    )))
                     .child(Input::new(&self.memory_ui.source_ref_input).small()),
             )
             .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("mem-form-pin-toggle")
-                            .xsmall()
-                            .when(pinned, |b| b.primary())
-                            .when(!pinned, |b| b.ghost())
-                            .label(if pinned {
-                                t(
-                                    lang,
-                                    "★ ピン留め（セッション開始時に優先注入）",
-                                    "★ Pinned (priority session injection)",
-                                )
-                            } else {
-                                t(lang, "☆ ピン留めする", "☆ Pin memory")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.memory_ui.form_pinned = !this.memory_ui.form_pinned;
-                                cx.notify();
-                            })),
-                    ),
+                div().h_flex().items_center().gap_2().child(
+                    Button::new("mem-form-pin-toggle")
+                        .xsmall()
+                        .when(pinned, |b| b.primary())
+                        .when(!pinned, |b| b.ghost())
+                        .label(if pinned {
+                            t(
+                                lang,
+                                "★ ピン留め（セッション開始時に優先注入）",
+                                "★ Pinned (priority session injection)",
+                            )
+                        } else {
+                            t(lang, "☆ ピン留めする", "☆ Pin memory")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.memory_ui.form_pinned = !this.memory_ui.form_pinned;
+                            cx.notify();
+                        })),
+                ),
             )
             .child(
                 div()
@@ -1242,16 +1225,11 @@ impl SameAppView {
                     .border_1()
                     .border_color(accent())
                     .bg(theme.secondary)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t(
-                                lang,
-                                "AI からのメモリー提案（承認後も元の情報源 source_kind は保持されます）",
-                                "AI Memory Proposal (original source_kind is preserved after approval)",
-                            )),
-                    )
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(t(
+                        lang,
+                        "AI からのメモリー提案（承認後も元の情報源 source_kind は保持されます）",
+                        "AI Memory Proposal (original source_kind is preserved after approval)",
+                    )))
                     .when_some(self.memory_ui.superseded_target.clone(), |el, prev| {
                         el.child(
                             div()
@@ -1308,10 +1286,7 @@ impl SameAppView {
                                                 this.refresh_memory_state(cx);
                                             }
                                             Err(err) => {
-                                                this.note(
-                                                    NoteKind::Warning,
-                                                    format!("{err:#}"),
-                                                );
+                                                this.note(NoteKind::Warning, format!("{err:#}"));
                                             }
                                         }
                                         cx.notify();
@@ -1351,7 +1326,11 @@ impl SameAppView {
         );
 
         if !item.tags.is_empty() || item.source_ref.is_some() {
-            let mut meta_box = div().v_flex().gap_1().text_xs().text_color(theme.muted_foreground);
+            let mut meta_box = div()
+                .v_flex()
+                .gap_1()
+                .text_xs()
+                .text_color(theme.muted_foreground);
             if !item.tags.is_empty() {
                 meta_box = meta_box.child(format!("Tags: {}", item.tags.join(", ")));
             }
@@ -1362,47 +1341,45 @@ impl SameAppView {
         }
 
         if self.memory_ui.selected_history.len() > 1 {
-            container = container.child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child(t(lang, "変更履歴", "Revision History")),
-                    )
-                    .children(self.memory_ui.selected_history.iter().skip(1).map(|rev| {
-                        div()
-                            .v_flex()
-                            .p_2()
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(theme.border)
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(format!(
+            container =
+                container.child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(t(lang, "変更履歴", "Revision History")),
+                        )
+                        .children(self.memory_ui.selected_history.iter().skip(1).map(|rev| {
+                            div()
+                                .v_flex()
+                                .p_2()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .gap_1()
+                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(
+                                    format!(
                                         "v{} · {} · source={}",
                                         rev.revision,
                                         rev.title,
                                         rev.source_kind.as_str()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(rev.content.clone()),
-                            )
-                    })),
-            );
+                                    ),
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(rev.content.clone()),
+                                )
+                        })),
+                );
         }
 
         container

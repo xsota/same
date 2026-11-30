@@ -340,7 +340,10 @@ async fn native_mcp_memory_tools_enforce_scope_redaction_and_read_only() {
         "memory_propose",
         "memory_update_propose",
     ] {
-        assert!(names.contains(&expected.to_string()), "missing {expected} in {names:?}");
+        assert!(
+            names.contains(&expected.to_string()),
+            "missing {expected} in {names:?}"
+        );
     }
 
     // memory_get returns m1 with secret redacted and trust_notice.

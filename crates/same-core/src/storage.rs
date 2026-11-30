@@ -2730,7 +2730,9 @@ impl Storage {
         let mut stmt = conn.prepare(&sql)?;
         let lim = limit.clamp(1, 500) as i64;
         let rows = match scope {
-            MemoryScope::Project => stmt.query_map(params![project_id.unwrap(), lim], row_to_memory)?,
+            MemoryScope::Project => {
+                stmt.query_map(params![project_id.unwrap(), lim], row_to_memory)?
+            }
             MemoryScope::Personal => stmt.query_map(params![lim], row_to_memory)?,
         };
         let mut out = Vec::new();
@@ -2870,17 +2872,20 @@ impl Storage {
                  ORDER BY rank ASC
                  LIMIT ?"
             );
-            let mut fts_params: Vec<rusqlite::types::Value> = Vec::with_capacity(base_params.len() + 2);
+            let mut fts_params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(base_params.len() + 2);
             fts_params.push(fts_expr.into());
             fts_params.extend(base_params.iter().cloned());
             fts_params.push(((limit * 2) as i64).into());
 
             if let Ok(mut stmt) = conn.prepare(&fts_sql) {
-                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(fts_params.iter()), |r| {
-                    let item = row_to_memory(r)?;
-                    let bm25: f64 = r.get(18).unwrap_or(0.0);
-                    Ok((item, bm25))
-                }) {
+                if let Ok(rows) =
+                    stmt.query_map(rusqlite::params_from_iter(fts_params.iter()), |r| {
+                        let item = row_to_memory(r)?;
+                        let bm25: f64 = r.get(18).unwrap_or(0.0);
+                        Ok((item, bm25))
+                    })
+                {
                     for row in rows.flatten() {
                         let (item, bm25) = row;
                         // SQLite bm25 is negative (more negative = better match).
@@ -2936,7 +2941,10 @@ impl Storage {
         like_params.push(((limit * 2) as i64).into());
 
         let mut stmt = conn.prepare(&like_sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(like_params.iter()), row_to_memory)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(like_params.iter()),
+            row_to_memory,
+        )?;
         let lower_q = trimmed.to_lowercase();
         for r in rows {
             let item = r?;
@@ -3133,8 +3141,9 @@ impl Storage {
             );
         }
         if let Some(target_id) = proposal.supersedes_id.clone() {
-            let target = Self::get_memory_tx(&tx, &target_id)?
-                .ok_or_else(|| anyhow::anyhow!("Superseded target memory '{target_id}' not found"))?;
+            let target = Self::get_memory_tx(&tx, &target_id)?.ok_or_else(|| {
+                anyhow::anyhow!("Superseded target memory '{target_id}' not found")
+            })?;
             Self::verify_memory_boundary(&target, expected_project_id, allow_personal)?;
             if target.project_id != proposal.project_id || target.scope != proposal.scope {
                 anyhow::bail!("Cross-scope update proposal rejected");

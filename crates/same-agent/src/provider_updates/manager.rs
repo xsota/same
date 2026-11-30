@@ -216,7 +216,11 @@ impl ProviderUpdateManager {
         // current installation method.
         let installation = self.detector.detect(provider, &target, cwd).await;
         if !installation.installed {
-            bail!("'{}' is not installed in {}.", provider.name, target.label());
+            bail!(
+                "'{}' is not installed in {}.",
+                provider.name,
+                target.label()
+            );
         }
         let previous_version = installation.current_version.clone();
 
@@ -255,7 +259,9 @@ impl ProviderUpdateManager {
             // Restart idle pooled connections for every alias of this
             // installation while the update reservation still blocks new turns.
             for p in &affected {
-                agent_manager.restart_provider_processes(&p.id, p.kind).await;
+                agent_manager
+                    .restart_provider_processes(&p.id, p.kind)
+                    .await;
             }
             clear_path_cache();
         }
@@ -372,10 +378,7 @@ fn compute_status(
         return ProviderUpdateStatus::Incompatible;
     }
 
-    if let (Some(current), Some(latest_info)) = (
-        installation.current_version.as_deref(),
-        latest,
-    ) {
+    if let (Some(current), Some(latest_info)) = (installation.current_version.as_deref(), latest) {
         if is_newer_semver(&latest_info.version, current) {
             return if has_auto_update_cmd {
                 ProviderUpdateStatus::UpdateAvailable
@@ -427,11 +430,23 @@ mod tests {
         let info = installed("0.172.0", InstallMethod::Volta);
         let lat = latest("0.173.0");
         assert_eq!(
-            compute_status(&info, Some(&lat), &CompatibilityStatus::Compatible, true, false),
+            compute_status(
+                &info,
+                Some(&lat),
+                &CompatibilityStatus::Compatible,
+                true,
+                false
+            ),
             ProviderUpdateStatus::UpdateAvailable
         );
         assert_eq!(
-            compute_status(&info, Some(&lat), &CompatibilityStatus::Compatible, false, false),
+            compute_status(
+                &info,
+                Some(&lat),
+                &CompatibilityStatus::Compatible,
+                false,
+                false
+            ),
             ProviderUpdateStatus::ManualUpdateRequired
         );
         assert_eq!(
@@ -448,7 +463,9 @@ mod tests {
             compute_status(
                 &info,
                 Some(&lat),
-                &CompatibilityStatus::Incompatible { reason: "old".into() },
+                &CompatibilityStatus::Incompatible {
+                    reason: "old".into()
+                },
                 true,
                 false
             ),

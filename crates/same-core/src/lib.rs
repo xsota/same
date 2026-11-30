@@ -26,7 +26,6 @@ pub use mcp::{
     McpSecretBundle, McpServerAssignment, McpServerConfig, McpToolInfo, McpToolRule,
     McpTransportKind, DEFAULT_MCP_TIMEOUT_SECS,
 };
-pub use models::*;
 pub use memory::{
     build_memory_snippet, escape_like_pattern, same_memory_system_skill_md, sanitize_fts5_query,
     tool_output_contains_personal_memory, MemoryApprovalStatus, MemoryCategory,
@@ -35,6 +34,7 @@ pub use memory::{
     DEFAULT_MEMORY_INJECT_BUDGET_TOKENS, MAX_MEMORY_INJECT_BUDGET_TOKENS,
     MIN_MEMORY_INJECT_BUDGET_TOKENS,
 };
+pub use models::*;
 pub use provider_version::{
     extract_semver, is_newer_semver, CompatibilityStatus, InstallMethod, LatestVersionInfo,
     ProviderInstallationInfo, ProviderUpdateConfig, ProviderUpdateStatus, ProviderVersionState,

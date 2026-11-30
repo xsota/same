@@ -47,11 +47,7 @@ impl ProviderInstallationDetector {
         };
 
         let (mut install_method, mut install_detail) = if installed {
-            classify_install_method(
-                executable_path.as_deref(),
-                resolved_path.as_deref(),
-                spec,
-            )
+            classify_install_method(executable_path.as_deref(), resolved_path.as_deref(), spec)
         } else {
             (InstallMethod::Unknown, None)
         };
@@ -347,19 +343,13 @@ pub fn classify_install_method(
         return (InstallMethod::Mise, None);
     }
     if contains("/.bun/") || contains("/bun/bin/") {
-        return (
-            InstallMethod::Bun,
-            extract_npm_package_from_paths(&paths),
-        );
+        return (InstallMethod::Bun, extract_npm_package_from_paths(&paths));
     }
     if contains("/pnpm/") || contains("/.pnpm/") {
         return (InstallMethod::Pnpm, extract_npm_package_from_paths(&paths));
     }
     if contains("/.yarn/") || contains("/yarn/global/") || contains("/yarn/bin/") {
-        return (
-            InstallMethod::Yarn,
-            extract_npm_package_from_paths(&paths),
-        );
+        return (InstallMethod::Yarn, extract_npm_package_from_paths(&paths));
     }
     if contains("/scoop/shims/") || contains("/scoop/apps/") {
         return (InstallMethod::Scoop, None);
@@ -372,10 +362,7 @@ pub fn classify_install_method(
         || contains("/.npm-global/")
         || contains("/.nvm/versions/node/")
     {
-        return (
-            InstallMethod::Npm,
-            extract_npm_package_from_paths(&paths),
-        );
+        return (InstallMethod::Npm, extract_npm_package_from_paths(&paths));
     }
 
     if let Some((package, is_cask)) = spec.and_then(|s| s.homebrew) {
@@ -495,7 +482,9 @@ pub fn package_under_npm_root(candidate: &str, root: &str) -> Option<String> {
     let r = norm_path(root);
     let tail = c.get(r.len() + 1..)?;
     let mut segs = tail.split('/');
-    let first = segs.next().filter(|s| !s.is_empty() && !s.starts_with('.'))?;
+    let first = segs
+        .next()
+        .filter(|s| !s.is_empty() && !s.starts_with('.'))?;
     if first.starts_with('@') {
         let second = segs.next().filter(|s| !s.is_empty())?;
         Some(format!("{first}/{second}"))
@@ -558,11 +547,8 @@ mod tests {
     #[test]
     fn classifies_common_package_managers() {
         let codex_spec = resolve_spec(&provider("codex", "codex"));
-        let (m, pkg) = classify_install_method(
-            Some("/home/sota/.volta/bin/codex"),
-            None,
-            codex_spec,
-        );
+        let (m, pkg) =
+            classify_install_method(Some("/home/sota/.volta/bin/codex"), None, codex_spec);
         assert_eq!(m, InstallMethod::Volta);
         assert_eq!(pkg.as_deref(), Some("@openai/codex"));
 
@@ -579,7 +565,9 @@ mod tests {
         };
         assert_eq!(install_method(None), InstallMethod::Unknown);
         assert_eq!(
-            install_method(Some("/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js")),
+            install_method(Some(
+                "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js"
+            )),
             InstallMethod::Npm
         );
         assert_eq!(
@@ -588,15 +576,15 @@ mod tests {
                 Some("/opt/homebrew/Caskroom/codex/0.172.0/codex"),
                 codex_spec,
             ),
-            (InstallMethod::Homebrew, Some("/opt/homebrew/bin/brew".into()))
+            (
+                InstallMethod::Homebrew,
+                Some("/opt/homebrew/bin/brew".into())
+            )
         );
 
         let claude_spec = resolve_spec(&provider("claude", "claude"));
-        let (m, _) = classify_install_method(
-            Some("/home/sota/.local/bin/claude"),
-            None,
-            claude_spec,
-        );
+        let (m, _) =
+            classify_install_method(Some("/home/sota/.local/bin/claude"), None, claude_spec);
         assert_eq!(m, InstallMethod::CliSelfUpdater);
 
         let opencode_spec = resolve_spec(&provider("opencode", "opencode"));
@@ -607,11 +595,7 @@ mod tests {
         );
         assert_eq!(m, InstallMethod::CliSelfUpdater);
 
-        let (m, _) = classify_install_method(
-            Some("/usr/bin/codex"),
-            None,
-            codex_spec,
-        );
+        let (m, _) = classify_install_method(Some("/usr/bin/codex"), None, codex_spec);
         assert_eq!(m, InstallMethod::Unknown);
     }
 

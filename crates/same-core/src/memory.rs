@@ -572,17 +572,16 @@ impl MemoryContextBuilder {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
 
-        let guidance_block = if opts.native_mcp_enabled
-            && (project_id.is_some() || opts.include_personal)
-        {
-            Some(render_core_memory_guidance(
-                project_id.is_some(),
-                opts.include_personal,
-                opts.read_only,
-            ))
-        } else {
-            None
-        };
+        let guidance_block =
+            if opts.native_mcp_enabled && (project_id.is_some() || opts.include_personal) {
+                Some(render_core_memory_guidance(
+                    project_id.is_some(),
+                    opts.include_personal,
+                    opts.read_only,
+                ))
+            } else {
+                None
+            };
 
         if eligible.is_empty() {
             return match guidance_block {
@@ -644,7 +643,10 @@ impl MemoryContextBuilder {
             let full_entry = if content_trimmed.is_empty() {
                 entry_header.clone()
             } else {
-                format!("{entry_header}  {}\n", content_trimmed.replace('\n', "\n  "))
+                format!(
+                    "{entry_header}  {}\n",
+                    content_trimmed.replace('\n', "\n  ")
+                )
             };
             let entry_tokens = ContextManager::estimate_tokens(&full_entry);
 
@@ -704,7 +706,13 @@ impl MemoryContextBuilder {
 /// that never fails on special syntax characters (`"`, `*`, `-`, `(`, `)`, `:`, `^`, `AND`, `OR`, `NOT`).
 pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | ':' | '^' | '*'))
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | ':' | '^' | '*'
+                )
+        })
         .map(|t| t.trim_matches('"').trim())
         .filter(|t| !t.is_empty())
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))

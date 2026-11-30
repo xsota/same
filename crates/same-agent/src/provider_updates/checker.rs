@@ -77,7 +77,10 @@ impl ProviderVersionChecker {
 
         let mut last_err = None;
         for source in spec.version_sources {
-            match self.fetch_from_source(source, channel, spec.release_notes_url).await {
+            match self
+                .fetch_from_source(source, channel, spec.release_notes_url)
+                .await
+            {
                 Ok(info) => {
                     self.store_cache(&cache_key, info.clone());
                     return Ok(Some(info));

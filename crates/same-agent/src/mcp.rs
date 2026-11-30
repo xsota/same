@@ -559,14 +559,22 @@ mod tests {
         let codex = mock_codex_provider("[]");
         let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
 
-        let plan_claude_a =
-            prepare_mcp_delivery(&ctx_a, &claude, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
-                .await
-                .unwrap();
+        let plan_claude_a = prepare_mcp_delivery(
+            &ctx_a,
+            &claude,
+            "s1",
+            Path::new("/tmp"),
+            false,
+            &ExecTarget::Host,
+        )
+        .await
+        .unwrap();
         assert_eq!(plan_claude_a.active_server_count, 0);
         assert!(plan_claude_a.native_tools_enabled);
         assert!(plan_claude_a.profile_id.is_some());
-        assert!(plan_claude_a.claude_args.contains(&"--mcp-config".to_string()));
+        assert!(plan_claude_a
+            .claude_args
+            .contains(&"--mcp-config".to_string()));
         assert!(
             !plan_claude_a
                 .claude_args
@@ -578,38 +586,62 @@ mod tests {
             "writable native-only Claude session must use a non-conflicting gateway key"
         );
 
-        let plan_claude_ro =
-            prepare_mcp_delivery(&ctx_a, &claude, "s1", Path::new("/tmp"), true, &ExecTarget::Host)
-                .await
-                .unwrap();
+        let plan_claude_ro = prepare_mcp_delivery(
+            &ctx_a,
+            &claude,
+            "s1",
+            Path::new("/tmp"),
+            true,
+            &ExecTarget::Host,
+        )
+        .await
+        .unwrap();
         assert!(plan_claude_ro
             .claude_args
             .contains(&"--strict-mcp-config".to_string()));
 
-        let plan_codex_a =
-            prepare_mcp_delivery(&ctx_a, &codex, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
-                .await
-                .unwrap();
+        let plan_codex_a = prepare_mcp_delivery(
+            &ctx_a,
+            &codex,
+            "s1",
+            Path::new("/tmp"),
+            false,
+            &ExecTarget::Host,
+        )
+        .await
+        .unwrap();
         assert!(plan_codex_a.native_tools_enabled);
         assert!(plan_codex_a
             .codex_args
             .iter()
             .any(|a| a.starts_with("mcp_servers.same_mcp_gateway=")));
 
-        let plan_acp_a =
-            prepare_mcp_delivery(&ctx_a, &acp, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
-                .await
-                .unwrap();
+        let plan_acp_a = prepare_mcp_delivery(
+            &ctx_a,
+            &acp,
+            "s1",
+            Path::new("/tmp"),
+            false,
+            &ExecTarget::Host,
+        )
+        .await
+        .unwrap();
         assert!(plan_acp_a.native_tools_enabled);
         assert_eq!(plan_acp_a.acp_mcp_servers.len(), 1);
         assert_eq!(plan_acp_a.acp_mcp_servers[0].name, "same");
 
         // Switching project MUST produce a different mcp_hash & profile_id so pooled
         // provider processes never reuse Project A's MCP policy for Project B.
-        let plan_acp_b =
-            prepare_mcp_delivery(&ctx_b, &acp, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
-                .await
-                .unwrap();
+        let plan_acp_b = prepare_mcp_delivery(
+            &ctx_b,
+            &acp,
+            "s1",
+            Path::new("/tmp"),
+            false,
+            &ExecTarget::Host,
+        )
+        .await
+        .unwrap();
         assert_ne!(plan_acp_a.mcp_hash, plan_acp_b.mcp_hash);
         assert_ne!(plan_acp_a.profile_id, plan_acp_b.profile_id);
     }

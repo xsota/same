@@ -54,10 +54,18 @@ fn project_isolation_across_search_get_propose_approve_and_injection() -> Result
     storage.insert_memory(&personal)?;
 
     // 1. Scoped get enforces project boundary and personal opt-in.
-    assert!(storage.get_memory_scoped(&m1.id, Some(&p1), false)?.is_some());
-    assert!(storage.get_memory_scoped(&m2.id, Some(&p1), false)?.is_none());
-    assert!(storage.get_memory_scoped(&personal.id, Some(&p1), false)?.is_none());
-    assert!(storage.get_memory_scoped(&personal.id, Some(&p1), true)?.is_some());
+    assert!(storage
+        .get_memory_scoped(&m1.id, Some(&p1), false)?
+        .is_some());
+    assert!(storage
+        .get_memory_scoped(&m2.id, Some(&p1), false)?
+        .is_none());
+    assert!(storage
+        .get_memory_scoped(&personal.id, Some(&p1), false)?
+        .is_none());
+    assert!(storage
+        .get_memory_scoped(&personal.id, Some(&p1), true)?
+        .is_some());
 
     // 2. Search enforces project boundary and personal opt-in.
     let hits_p1 = storage.search_memories(&MemorySearchQuery {
@@ -66,7 +74,10 @@ fn project_isolation_across_search_get_propose_approve_and_injection() -> Result
         query: "PostgreSQL".into(),
         ..Default::default()
     })?;
-    assert!(hits_p1.is_empty(), "Project B memory leaked into Project A search");
+    assert!(
+        hits_p1.is_empty(),
+        "Project B memory leaked into Project A search"
+    );
 
     let hits_personal_off = storage.search_memories(&MemorySearchQuery {
         project_id: Some(p1.clone()),
@@ -191,7 +202,10 @@ fn provenance_approval_separation_and_revision_conflict_prevention() -> Result<(
 
     let approved_v2 = storage.approve_memory_proposal(&upd_a.id, Some(&p1), false, None)?;
     assert_eq!(approved_v2.revision, 2);
-    assert_eq!(approved_v2.supersedes_id.as_deref(), Some(approved_v1.id.as_str()));
+    assert_eq!(
+        approved_v2.supersedes_id.as_deref(),
+        Some(approved_v1.id.as_str())
+    );
     assert_eq!(approved_v2.source_kind, MemorySourceKind::AiInferred);
     assert_eq!(approved_v2.approval_status, MemoryApprovalStatus::Approved);
 
@@ -326,7 +340,8 @@ fn memory_injection_enforces_token_budget_and_redacts_secrets() {
         Some(p1.clone()),
         MemoryCategory::Rule,
         "API key rule".into(),
-        "Never commit sk-1234567890abcdef1234567890abcdef or ghp_abcdefghijklmnopqrstuvwxyz123456".into(),
+        "Never commit sk-1234567890abcdef1234567890abcdef or ghp_abcdefghijklmnopqrstuvwxyz123456"
+            .into(),
         vec![],
         None,
         true,
@@ -357,7 +372,10 @@ fn memory_injection_enforces_token_budget_and_redacts_secrets() {
         },
     );
     let rendered = payload.rendered_prompt.expect("rendered");
-    assert!(payload.truncated_count > 0, "expected truncation under tight budget");
+    assert!(
+        payload.truncated_count > 0,
+        "expected truncation under tight budget"
+    );
     assert!(
         payload.token_estimate <= 400,
         "expected token_estimate <= 400, got {}",
@@ -597,5 +615,7 @@ fn detects_nested_escaped_personal_memory_tool_outputs() {
     assert!(same_core::tool_output_contains_personal_memory(&nested));
 
     let project_only = r#"{"memory":{"id":"m2","scope":"project","title":"Public"}}"#;
-    assert!(!same_core::tool_output_contains_personal_memory(project_only));
+    assert!(!same_core::tool_output_contains_personal_memory(
+        project_only
+    ));
 }

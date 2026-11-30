@@ -1,6 +1,8 @@
 use super::{NoteKind, SameAppView, SettingsSection, UiAsyncMsg};
 use crate::i18n::t;
-use crate::theme::{accent, accent_foreground, accent_text, status_amber, status_green, status_red};
+use crate::theme::{
+    accent, accent_foreground, accent_text, status_amber, status_green, status_red,
+};
 use chrono::{DateTime, Local, Utc};
 use gpui::{
     div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, FontWeight, InteractiveElement,
@@ -278,9 +280,7 @@ impl SameAppView {
             self.note(
                 NoteKind::Warning,
                 match self.config.language {
-                    Language::Ja => format!(
-                        "実行中セッションがあるためスキップしました: {names}"
-                    ),
+                    Language::Ja => format!("実行中セッションがあるためスキップしました: {names}"),
                     Language::En => format!("Skipped busy provider(s): {names}"),
                 },
             );
@@ -296,7 +296,9 @@ impl SameAppView {
         if generation != self.provider_updates.generation {
             return;
         }
-        self.provider_updates.checking_ids.remove(&state.provider_id);
+        self.provider_updates
+            .checking_ids
+            .remove(&state.provider_id);
         let pid = state.provider_id.clone();
         // Do not overwrite an active Updating state.
         if self.provider_updates.updating_ids.contains(&pid) {
@@ -355,20 +357,19 @@ impl SameAppView {
 
         // Re-check the aliases sharing this installation (always, regardless of
         // the automatic-check setting) so their cards never stay "Updating".
-        let refresh_ids: Vec<String> = if context_generation
-            != self.provider_updates.context_generation
-        {
-            // The execution context (project/WSL mode) changed while this update
-            // was running: discard its environment-specific results and refresh
-            // every affected provider for the current target instead.
-            affected_ids.clone()
-        } else {
-            affected_ids
-                .iter()
-                .filter(|id| **id != provider_id)
-                .cloned()
-                .collect()
-        };
+        let refresh_ids: Vec<String> =
+            if context_generation != self.provider_updates.context_generation {
+                // The execution context (project/WSL mode) changed while this update
+                // was running: discard its environment-specific results and refresh
+                // every affected provider for the current target instead.
+                affected_ids.clone()
+            } else {
+                affected_ids
+                    .iter()
+                    .filter(|id| **id != provider_id)
+                    .cloned()
+                    .collect()
+            };
         for id in &refresh_ids {
             if let Some(p) = self.config.find_provider(id).cloned() {
                 if let Some(st) = self.provider_updates.states.get_mut(id) {
@@ -560,16 +561,11 @@ impl SameAppView {
                             .h_flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t(
-                                        lang,
-                                        "CLI バージョン管理・アップデート",
-                                        "CLI Version & Updates",
-                                    )),
-                            )
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t(
+                                lang,
+                                "CLI バージョン管理・アップデート",
+                                "CLI Version & Updates",
+                            )))
                             .when(self.provider_update_available_count() > 0, |el| {
                                 let n = self.provider_update_available_count();
                                 el.child(
@@ -674,12 +670,15 @@ impl SameAppView {
                                         .ghost()
                                         .when(active, |b| b.primary())
                                         .label(t(lang, ja, en))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.config.provider_updates.check_interval_minutes =
-                                                mins;
-                                            this.save_config();
-                                            cx.notify();
-                                        }))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.config
+                                                    .provider_updates
+                                                    .check_interval_minutes = mins;
+                                                this.save_config();
+                                                cx.notify();
+                                            }),
+                                        )
                                     }),
                                 )
                             }),
@@ -710,7 +709,9 @@ impl SameAppView {
         let status = if is_updating {
             ProviderUpdateStatus::Updating
         } else {
-            state.map(|s| s.status).unwrap_or(ProviderUpdateStatus::Checking)
+            state
+                .map(|s| s.status)
+                .unwrap_or(ProviderUpdateStatus::Checking)
         };
 
         let (badge_bg, badge_fg, badge_text) = match status {
@@ -1027,5 +1028,7 @@ impl SameAppView {
 }
 
 fn format_checked_at(dt: DateTime<Utc>) -> String {
-    dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()
+    dt.with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
 }

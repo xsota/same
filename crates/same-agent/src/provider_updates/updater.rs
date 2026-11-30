@@ -44,7 +44,12 @@ impl ProviderUpdater {
 
         let output = tokio::time::timeout(UPDATE_TIMEOUT, cmd.output())
             .await
-            .map_err(|_| anyhow!("Update command timed out after {}s", UPDATE_TIMEOUT.as_secs()))?
+            .map_err(|_| {
+                anyhow!(
+                    "Update command timed out after {}s",
+                    UPDATE_TIMEOUT.as_secs()
+                )
+            })?
             .with_context(|| format!("Failed to execute update command '{}'", spec.display))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();

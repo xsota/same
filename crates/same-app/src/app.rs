@@ -3742,29 +3742,29 @@ impl SameAppView {
                     }
                     return (false, false);
                 };
-                let completed_memory_tool =
-                    if let Some(existing) = draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
-                    {
-                        if !tool_call.title.is_empty() {
-                            existing.title = tool_call.title;
-                        }
-                        if tool_call.kind.is_some() {
-                            existing.kind = tool_call.kind;
-                        }
-                        existing.status = tool_call.status;
-                        if tool_call.input.is_some() {
-                            existing.input = tool_call.input;
-                        }
-                        if tool_call.output.is_some() {
-                            existing.output = tool_call.output;
-                        }
-                        existing.status == ToolCallStatus::Completed
-                            && (existing.title.contains("memory_propose")
-                                || existing.title.contains("memory_update_propose"))
-                    } else {
-                        draft.tool_calls.push(tool_call);
-                        incoming_completed_memory_tool
-                    };
+                let completed_memory_tool = if let Some(existing) =
+                    draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
+                {
+                    if !tool_call.title.is_empty() {
+                        existing.title = tool_call.title;
+                    }
+                    if tool_call.kind.is_some() {
+                        existing.kind = tool_call.kind;
+                    }
+                    existing.status = tool_call.status;
+                    if tool_call.input.is_some() {
+                        existing.input = tool_call.input;
+                    }
+                    if tool_call.output.is_some() {
+                        existing.output = tool_call.output;
+                    }
+                    existing.status == ToolCallStatus::Completed
+                        && (existing.title.contains("memory_propose")
+                            || existing.title.contains("memory_update_propose"))
+                } else {
+                    draft.tool_calls.push(tool_call);
+                    incoming_completed_memory_tool
+                };
                 let mut changed = false;
                 if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
@@ -4530,7 +4530,10 @@ impl SameAppView {
         // Build Project/Global Memory context prefix (strictly scoped to the active project,
         // secret-redacted, framed as untrusted reference data, plus mandatory memory usage guidance).
         let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
-        let global_mem_enabled = self.config.memory.is_global_enabled_for_project(&project.id);
+        let global_mem_enabled = self
+            .config
+            .memory
+            .is_global_enabled_for_project(&project.id);
         let memory_prefix: Option<String> = if proj_mem_enabled || global_mem_enabled {
             let proj_memories = if proj_mem_enabled {
                 self.storage

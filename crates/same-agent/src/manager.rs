@@ -464,13 +464,8 @@ impl AgentManager {
                         let mut guard = acp.lock().await;
                         // Check `active` *after* acquiring `acp` lock so a newly
                         // admitted turn cannot race with idle eviction.
-                        let active_set: HashSet<String> = active
-                            .lock()
-                            .unwrap()
-                            .sessions
-                            .keys()
-                            .cloned()
-                            .collect();
+                        let active_set: HashSet<String> =
+                            active.lock().unwrap().sessions.keys().cloned().collect();
                         let stale_ids: Vec<String> = guard
                             .iter()
                             .filter(|(sid, handle)| {
@@ -555,7 +550,10 @@ impl AgentManager {
     /// share one CLI installation) for an update, under the same lock used for
     /// prompt admission. Fails if any of them has a running session or is
     /// already being updated.
-    pub fn try_begin_provider_update(&self, provider_ids: &[String]) -> Result<ProviderUpdateGuard> {
+    pub fn try_begin_provider_update(
+        &self,
+        provider_ids: &[String],
+    ) -> Result<ProviderUpdateGuard> {
         let mut ids = provider_ids.to_vec();
         ids.sort();
         ids.dedup();

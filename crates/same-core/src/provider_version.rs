@@ -156,7 +156,9 @@ pub struct LatestVersionInfo {
 #[serde(rename_all = "snake_case")]
 pub enum CompatibilityStatus {
     Compatible,
-    Incompatible { reason: String },
+    Incompatible {
+        reason: String,
+    },
     #[default]
     Unknown,
 }
@@ -251,10 +253,7 @@ pub struct SemVer {
 
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw
-            .trim()
-            .trim_start_matches('v')
-            .trim_start_matches('V');
+        let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
         let without_build = trimmed.split('+').next()?;
         let (core, pre) = match without_build.split_once('-') {
             Some((c, p)) => (c, Some(p)),
@@ -298,8 +297,8 @@ impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| {
-                match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
                     (true, true) => Ordering::Equal,
                     (true, false) => Ordering::Greater,
                     (false, true) => Ordering::Less,
@@ -317,8 +316,8 @@ impl Ord for SemVer {
                         }
                         self.prerelease.len().cmp(&other.prerelease.len())
                     }
-                }
-            })
+                },
+            )
     }
 }
 

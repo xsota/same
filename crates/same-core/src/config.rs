@@ -227,10 +227,7 @@ impl Default for MemoryConfig {
 
 impl MemoryConfig {
     pub fn project_config(&self, project_id: &str) -> ProjectMemoryConfig {
-        self.projects
-            .get(project_id)
-            .cloned()
-            .unwrap_or_default()
+        self.projects.get(project_id).cloned().unwrap_or_default()
     }
 
     pub fn project_config_mut(&mut self, project_id: &str) -> &mut ProjectMemoryConfig {

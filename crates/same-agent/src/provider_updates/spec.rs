@@ -23,7 +23,10 @@ pub struct UpdateCommandSpec {
 }
 
 impl UpdateCommandSpec {
-    pub fn new(program: impl Into<String>, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn new(
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         let program = program.into();
         let args: Vec<String> = args.into_iter().map(Into::into).collect();
         let display = if args.is_empty() {
@@ -166,8 +169,7 @@ pub fn installation_key(command: &str) -> String {
 pub fn resolve_spec(provider: &ProviderConfig) -> Option<&'static ProviderUpdateSpec> {
     let cmd = normalized_command_name(&provider.command);
     BUILTIN_SPECS.iter().find(|spec| {
-        spec.canonical_id == provider.id
-            || spec.command_names.iter().any(|name| *name == cmd)
+        spec.canonical_id == provider.id || spec.command_names.iter().any(|name| *name == cmd)
     })
 }
 
@@ -270,7 +272,11 @@ mod tests {
         let codex = sample_provider("codex", "codex", ProviderKind::CodexCli);
         assert_eq!(resolve_spec(&codex).unwrap().canonical_id, "codex");
 
-        let custom_claude = sample_provider("my-claude", "/usr/local/bin/claude", ProviderKind::ClaudeCli);
+        let custom_claude = sample_provider(
+            "my-claude",
+            "/usr/local/bin/claude",
+            ProviderKind::ClaudeCli,
+        );
         assert_eq!(resolve_spec(&custom_claude).unwrap().canonical_id, "claude");
 
         let unknown = sample_provider("custom-acp", "my-agent", ProviderKind::Acp);
@@ -281,8 +287,7 @@ mod tests {
     fn update_command_respects_install_method() {
         let codex = sample_provider("codex", "codex", ProviderKind::CodexCli);
         let spec = resolve_spec(&codex);
-        let volta_cmd =
-            resolve_update_command(&codex, spec, &InstallMethod::Volta, None).unwrap();
+        let volta_cmd = resolve_update_command(&codex, spec, &InstallMethod::Volta, None).unwrap();
         assert_eq!(volta_cmd.display, "volta install @openai/codex@latest");
 
         let npm_cmd = resolve_update_command(&codex, spec, &InstallMethod::Npm, None).unwrap();

@@ -63,7 +63,8 @@ impl NativeMcpPolicy {
         if !self.enabled {
             return false;
         }
-        let can_read = self.allow_memory_read && (self.project_id.is_some() || self.allow_personal_read);
+        let can_read =
+            self.allow_memory_read && (self.project_id.is_some() || self.allow_personal_read);
         let can_propose = self.allow_memory_propose && !read_only && self.project_id.is_some();
         can_read || can_propose
     }
@@ -72,11 +73,7 @@ impl NativeMcpPolicy {
 pub fn is_native_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "memory_list"
-            | "memory_search"
-            | "memory_get"
-            | "memory_propose"
-            | "memory_update_propose"
+        "memory_list" | "memory_search" | "memory_get" | "memory_propose" | "memory_update_propose"
     )
 }
 
@@ -515,9 +512,7 @@ fn execute_native_tool_blocking(
                     )
                 }
                 Ok(_) => {
-                    let msg = format!(
-                        "Memory '{memory_id}' not found in the active project scope"
-                    );
+                    let msg = format!("Memory '{memory_id}' not found in the active project scope");
                     (err_text(&msg), "denied", Some(msg))
                 }
                 Err(err) => {
@@ -529,8 +524,8 @@ fn execute_native_tool_blocking(
 
         "memory_propose" => {
             if read_only || !policy.allow_memory_propose {
-                let msg = "memory_propose is disabled in Read Only mode or by session policy"
-                    .to_string();
+                let msg =
+                    "memory_propose is disabled in Read Only mode or by session policy".to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
             let Some(project_id) = policy.project_id.clone() else {
@@ -573,10 +568,7 @@ fn execute_native_tool_blocking(
                         .collect()
                 })
                 .unwrap_or_default();
-            let pinned = args
-                .get("pinned")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
 
             // Redact secrets proactively before storing proposals as well.
             let clean_title = ContextManager::sanitize_text(title);
