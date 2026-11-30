@@ -5,6 +5,7 @@ pub mod mcp;
 pub mod memory;
 pub mod models;
 pub mod paths;
+pub mod provider_version;
 pub mod skills;
 pub mod storage;
 pub mod worktree;
@@ -33,6 +34,13 @@ pub use memory::{
     MemorySearchHit, MemorySearchQuery, MemorySourceKind, MemoryStatus,
     DEFAULT_MEMORY_INJECT_BUDGET_TOKENS, MAX_MEMORY_INJECT_BUDGET_TOKENS,
     MIN_MEMORY_INJECT_BUDGET_TOKENS,
+};
+pub use provider_version::{
+    extract_semver, is_newer_semver, CompatibilityStatus, InstallMethod, LatestVersionInfo,
+    ProviderInstallationInfo, ProviderUpdateConfig, ProviderUpdateStatus, ProviderVersionState,
+    ReleaseChannel, SemVer, DEFAULT_PROVIDER_CACHE_TTL_MINUTES,
+    DEFAULT_PROVIDER_CHECK_INTERVAL_MINUTES, MAX_PROVIDER_CHECK_INTERVAL_MINUTES,
+    MIN_PROVIDER_CHECK_INTERVAL_MINUTES,
 };
 pub use skills::{
     EffectiveSkillState, ExternalSkill, ImportCandidate, ImportConflictPolicy, ImportPreview,

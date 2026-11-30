@@ -1,4 +1,5 @@
 use crate::models::{ApprovalMode, HandoffMode, ProviderConfig, ProviderKind, WorkdirMode};
+use crate::provider_version::ProviderUpdateConfig;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -173,6 +174,9 @@ pub struct AppConfig {
     /// Project / Personal Memory & SAME Native MCP settings.
     #[serde(default)]
     pub memory: MemoryConfig,
+    /// Provider CLI version check and update settings (separate from SAME self-updater).
+    #[serde(default)]
+    pub provider_updates: ProviderUpdateConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +341,7 @@ impl Default for AppConfig {
             default_handoff_mode: HandoffMode::default(),
             default_workdir_mode: WorkdirMode::default(),
             memory: MemoryConfig::default(),
+            provider_updates: ProviderUpdateConfig::default(),
         }
     }
 }
