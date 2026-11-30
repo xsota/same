@@ -100,25 +100,16 @@ impl ProviderInstallationDetector {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutableIdentity {
     target: ExecTarget,
-    launcher: String,
-    resolved: String,
+    paths: Vec<String>,
 }
 
 impl ExecutableIdentity {
-    pub(crate) fn new(target: ExecTarget, launcher: String, resolved: String) -> Self {
-        Self {
-            target,
-            launcher,
-            resolved,
-        }
+    pub(crate) fn new(target: ExecTarget, paths: Vec<String>) -> Self {
+        Self { target, paths }
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.target == other.target
-            && (self.launcher == other.launcher
-                || self.resolved == other.resolved
-                || self.launcher == other.resolved
-                || self.resolved == other.launcher)
+        self.target == other.target && self.paths.iter().any(|path| other.paths.contains(path))
     }
 }
 
@@ -142,10 +133,76 @@ pub(crate) async fn executable_identity(
         }
         _ => path,
     };
-    let resolved = resolve_symlink_path(&launcher, target, cwd, &provider.env)
-        .await
-        .unwrap_or_else(|| launcher.clone());
-    Some(ExecutableIdentity::new(target.clone(), launcher, resolved))
+    let mut paths = match target {
+        ExecTarget::Host => {
+            let mut paths = Vec::new();
+            let mut current = Path::new(&launcher).to_path_buf();
+            for _ in 0..40 {
+                if let Some((parent, name)) = current.parent().zip(current.file_name()) {
+                    if let Ok(parent) = std::fs::canonicalize(parent) {
+                        paths.push(parent.join(name).to_string_lossy().into_owned());
+                    }
+                }
+                let Ok(link) = std::fs::read_link(&current) else {
+                    break;
+                };
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                current = parent.join(link);
+            }
+            paths
+        }
+        ExecTarget::Wsl { .. } => wsl_symlink_paths(&launcher, target, cwd, &provider.env).await,
+    };
+    paths.push(launcher);
+    if cfg!(windows) && matches!(target, ExecTarget::Host) {
+        for path in &mut paths {
+            path.make_ascii_lowercase();
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Some(ExecutableIdentity::new(target.clone(), paths))
+}
+
+async fn wsl_symlink_paths(
+    launcher: &str,
+    target: &ExecTarget,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let script = r#"
+        path=$1
+        count=0
+        while [ "$count" -lt 40 ]; do
+            parent=${path%/*}
+            name=${path##*/}
+            parent=$(readlink -f -- "${parent:-/}") || break
+            path="${parent%/}/$name"
+            printf '%s\0' "$path"
+            link=$(readlink -- "$path") || break
+            case "$link" in
+                /*) path=$link ;;
+                *) path="${parent%/}/$link" ;;
+            esac
+            count=$((count + 1))
+        done
+    "#;
+    let args = ["-c", script, "sh", launcher].map(str::to_owned);
+    let mut cmd = build_command(target, "sh", &args, cwd, env).await;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Locates all matching executables on PATH in the target environment.
@@ -570,6 +627,40 @@ mod tests {
             models: vec![],
             description: String::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executable_identity_retains_retargeted_shared_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("opencode");
+        let alias = dir.path().join("custom-cli");
+        for name in ["v1", "v2"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        symlink("v1", &launcher).unwrap();
+        symlink("opencode", &alias).unwrap();
+        let before = executable_identity(
+            &provider("alias", alias.to_str().unwrap()),
+            &ExecTarget::Host,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+
+        std::fs::remove_file(&launcher).unwrap();
+        symlink("v2", &launcher).unwrap();
+        let after = executable_identity(
+            &provider("opencode", launcher.to_str().unwrap()),
+            &ExecTarget::Host,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+
+        assert!(before.matches(&after));
     }
 
     #[test]

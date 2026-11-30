@@ -2921,8 +2921,7 @@ mod tests {
         let manager = AgentManager::new(EventBus::new(16), tokio::runtime::Handle::current());
         let executable = ExecutableIdentity::new(
             ExecTarget::Host,
-            "/shared/tools/cli".into(),
-            "/versions/v1/cli".into(),
+            vec!["/shared/tools/cli".into(), "/versions/v1/cli".into()],
         );
         {
             let mut state = manager.active_state.lock().unwrap();
@@ -2942,8 +2941,7 @@ mod tests {
                 &providers,
                 Some(ExecutableIdentity::new(
                     ExecTarget::Host,
-                    "/shared/tools/cli".into(),
-                    "/versions/v2/cli".into(),
+                    vec!["/shared/tools/cli".into(), "/versions/v2/cli".into()],
                 ))
             )
             .is_err());
@@ -2952,8 +2950,7 @@ mod tests {
                 &providers,
                 Some(ExecutableIdentity::new(
                     ExecTarget::Host,
-                    "/other/tools/cli".into(),
-                    "/other/tools/cli".into(),
+                    vec!["/other/tools/cli".into(), "/other/tools/cli".into()],
                 ))
             )
             .is_ok());
