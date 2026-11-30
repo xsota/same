@@ -449,6 +449,14 @@ impl Storage {
                 ",
             )?;
         }
+        // Ensure cascading deletes (e.g. deleting a project) also clean up `memories_fts`.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_memories_after_delete
+             AFTER DELETE ON memories
+             BEGIN
+                 DELETE FROM memories_fts WHERE memory_id = OLD.id;
+             END;",
+        )?;
         Ok(())
     }
 
@@ -3031,6 +3039,12 @@ impl Storage {
         }
 
         let now = Utc::now();
+        if proposal.supersedes_id.is_none() && proposal.base_revision.is_some() {
+            anyhow::bail!(
+                "Revision conflict: target memory for update proposal '{}' was deleted",
+                proposal.id
+            );
+        }
         if let Some(target_id) = proposal.supersedes_id.clone() {
             let target = Self::get_memory_tx(&tx, &target_id)?
                 .ok_or_else(|| anyhow::anyhow!("Superseded target memory '{target_id}' not found"))?;

@@ -565,13 +565,21 @@ impl MemoryContextBuilder {
             None => "</same_memory_context>\n\n".to_string(),
         };
 
+        const OMISSION_NOTE_RESERVE_TOKENS: usize = 32;
         let mut used_tokens =
             ContextManager::estimate_tokens(header) + ContextManager::estimate_tokens(&footer);
         let mut body = String::new();
         let mut included_ids = Vec::new();
         let mut truncated_count = 0usize;
+        let total_eligible = eligible.len();
 
-        for item in eligible {
+        for (idx, item) in eligible.into_iter().enumerate() {
+            let has_more_after = idx + 1 < total_eligible;
+            let effective_budget = if has_more_after || truncated_count > 0 {
+                budget.saturating_sub(OMISSION_NOTE_RESERVE_TOKENS)
+            } else {
+                budget
+            };
             let clean = item.sanitized();
             let scope_tag = clean.scope.as_str();
             let pin_tag = if clean.pinned { " pinned" } else { "" };
@@ -594,19 +602,19 @@ impl MemoryContextBuilder {
             };
             let entry_tokens = ContextManager::estimate_tokens(&full_entry);
 
-            if used_tokens + entry_tokens <= budget {
+            if used_tokens + entry_tokens <= effective_budget {
                 body.push_str(&full_entry);
                 used_tokens += entry_tokens;
                 included_ids.push(item.id.clone());
-            } else if used_tokens < budget {
-                let remaining = budget.saturating_sub(used_tokens);
+            } else if used_tokens < effective_budget {
+                let remaining = effective_budget.saturating_sub(used_tokens);
                 let header_tokens = ContextManager::estimate_tokens(&entry_header);
                 if remaining > header_tokens + 20 && !content_trimmed.is_empty() {
                     let approx_chars = (remaining - header_tokens).saturating_mul(2).min(400);
                     let excerpt = truncate_chars(content_trimmed, approx_chars);
                     let partial = format!("{entry_header}  {}\n", excerpt.replace('\n', "\n  "));
                     let partial_tokens = ContextManager::estimate_tokens(&partial);
-                    if used_tokens + partial_tokens <= budget {
+                    if used_tokens + partial_tokens <= effective_budget {
                         body.push_str(&partial);
                         used_tokens += partial_tokens;
                         included_ids.push(item.id.clone());
@@ -622,7 +630,9 @@ impl MemoryContextBuilder {
             let note = format!(
                 "[... {truncated_count} additional memory item(s) omitted due to token budget; use `memory_search` or `memory_list` for more.]\n"
             );
-            body.push_str(&note);
+            if used_tokens + ContextManager::estimate_tokens(&note) <= budget {
+                body.push_str(&note);
+            }
         }
 
         let rendered = if included_ids.is_empty() {
@@ -676,19 +686,36 @@ pub fn escape_like_pattern(raw: &str) -> String {
 }
 
 /// Builds a short excerpt around the first matching query term (or the start of content).
+/// Uses Unicode-safe character mapping so lowercasing expansions (e.g. `İ` -> `i\u{307}`)
+/// can never cause invalid byte-offset panics.
 pub fn build_memory_snippet(content: &str, query: &str, max_chars: usize) -> String {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let clean = ContextManager::sanitize_text(trimmed);
-    let lower_content = clean.to_lowercase();
     let lower_query = query.trim().to_lowercase();
     if !lower_query.is_empty() {
-        if let Some(byte_idx) = lower_content.find(&lower_query) {
-            let char_idx = clean[..byte_idx].chars().count();
+        let chars: Vec<char> = clean.chars().collect();
+        let mut lowered = String::with_capacity(clean.len());
+        let mut byte_to_orig_char: Vec<(usize, usize)> = Vec::with_capacity(chars.len());
+        for (orig_idx, &ch) in chars.iter().enumerate() {
+            for lc in ch.to_lowercase() {
+                byte_to_orig_char.push((lowered.len(), orig_idx));
+                lowered.push(lc);
+            }
+        }
+        if let Some(byte_idx) = lowered.find(&lower_query) {
+            let char_idx = byte_to_orig_char
+                .binary_search_by_key(&byte_idx, |&(b, _)| b)
+                .map(|pos| byte_to_orig_char[pos].1)
+                .unwrap_or_else(|pos| {
+                    byte_to_orig_char
+                        .get(pos.saturating_sub(1))
+                        .map(|&(_, c)| c)
+                        .unwrap_or(0)
+                });
             let start = char_idx.saturating_sub(40);
-            let chars: Vec<char> = clean.chars().collect();
             let end = (start + max_chars).min(chars.len());
             let mut snippet: String = chars[start..end].iter().collect();
             if start > 0 {

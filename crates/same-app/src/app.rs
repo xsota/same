@@ -3678,7 +3678,14 @@ impl SameAppView {
                 session_id,
                 tool_call,
             } => {
+                let completed_memory_tool = tool_call.status == ToolCallStatus::Completed
+                    && (tool_call.title.contains("memory_propose")
+                        || tool_call.title.contains("memory_update_propose"));
                 let Some(draft) = self.live_drafts.get_mut(&session_id) else {
+                    if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
+                        self.refresh_memory_state(cx);
+                        return (true, false);
+                    }
                     return (false, false);
                 };
                 if let Some(existing) = draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id) {
@@ -3698,11 +3705,16 @@ impl SameAppView {
                 } else {
                     draft.tool_calls.push(tool_call);
                 }
+                let mut changed = false;
+                if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
+                    self.refresh_memory_state(cx);
+                    changed = true;
+                }
                 if self.is_selected_session(&session_id) {
                     self.mark_feed_tail_dirty();
                     return (true, false);
                 }
-                return (false, false);
+                return (changed, false);
             }
             SameEvent::ApprovalRequested { request } => {
                 // A request that arrives after the run was stopped can't be
@@ -3825,6 +3837,9 @@ impl SameAppView {
             SameEvent::SessionCompleted { session_id, .. } => {
                 self.finalize_live_draft(&session_id, SessionStatus::Completed, None, cx);
                 self.refresh_quota_after_turn(&session_id);
+                if self.is_viewing_section(SettingsSection::Memory) {
+                    self.refresh_memory_state(cx);
+                }
             }
             SameEvent::SessionCancelled { session_id } => {
                 self.finalize_live_draft(&session_id, SessionStatus::Cancelled, None, cx);

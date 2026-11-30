@@ -283,11 +283,14 @@ pub async fn prepare_mcp_delivery(
                 }
             }
         });
-        vec![
-            "--mcp-config".to_string(),
-            claude_cfg.to_string(),
-            "--strict-mcp-config".to_string(),
-        ]
+        let mut args = vec!["--mcp-config".to_string(), claude_cfg.to_string()];
+        // Preserve Claude Code's own configured MCP servers when only adding
+        // SAME Native Memory in writable mode; keep strict lockdown in Read Only
+        // mode or when SAME manages external MCP servers.
+        if read_only || active_server_count > 0 {
+            args.push("--strict-mcp-config".to_string());
+        }
+        args
     } else {
         Vec::new()
     };
@@ -563,7 +566,20 @@ mod tests {
         assert!(plan_claude_a.native_tools_enabled);
         assert!(plan_claude_a.profile_id.is_some());
         assert!(plan_claude_a.claude_args.contains(&"--mcp-config".to_string()));
-        assert!(plan_claude_a.claude_args.contains(&"--strict-mcp-config".to_string()));
+        assert!(
+            !plan_claude_a
+                .claude_args
+                .contains(&"--strict-mcp-config".to_string()),
+            "writable native-only Claude session must preserve Claude's own MCP servers"
+        );
+
+        let plan_claude_ro =
+            prepare_mcp_delivery(&ctx_a, &claude, "s1", Path::new("/tmp"), true, &ExecTarget::Host)
+                .await
+                .unwrap();
+        assert!(plan_claude_ro
+            .claude_args
+            .contains(&"--strict-mcp-config".to_string()));
 
         let plan_codex_a =
             prepare_mcp_delivery(&ctx_a, &codex, "s1", Path::new("/tmp"), false, &ExecTarget::Host)

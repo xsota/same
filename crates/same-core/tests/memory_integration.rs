@@ -358,8 +358,82 @@ fn memory_injection_enforces_token_budget_and_redacts_secrets() {
     );
     let rendered = payload.rendered_prompt.expect("rendered");
     assert!(payload.truncated_count > 0, "expected truncation under tight budget");
+    assert!(
+        payload.token_estimate <= 400,
+        "expected token_estimate <= 400, got {}",
+        payload.token_estimate
+    );
     assert!(rendered.contains("omitted due to token budget"));
     assert!(!rendered.contains("sk-1234567890abcdef1234567890abcdef"));
     assert!(!rendered.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
     assert!(rendered.contains("Read Only"));
+}
+
+#[test]
+fn unicode_lowercase_expansion_snippet_does_not_panic() {
+    // Turkish dotted capital 'İ' (U+0130, 2 UTF-8 bytes) lowercases to "i\u{307}" (3 bytes),
+    // shifting byte offsets relative to the original string.
+    let snippet = same_core::build_memory_snippet("İé — Unicode test", "é", 40);
+    assert!(snippet.contains("é"), "unexpected snippet: {snippet}");
+}
+
+#[test]
+fn deleted_target_rejects_pending_update_proposal_and_project_delete_cleans_fts() -> Result<()> {
+    let (storage, p1, _p2) = setup_two_projects()?;
+
+    let orig = MemoryItem::new_user_active(
+        MemoryScope::Project,
+        Some(p1.clone()),
+        MemoryCategory::Spec,
+        "Target to delete".into(),
+        "Original spec content.".into(),
+        vec!["spec".into()],
+        None,
+        false,
+    );
+    storage.insert_memory(&orig)?;
+
+    let upd = storage.propose_memory_update(
+        &p1,
+        &orig.id,
+        1,
+        MemoryCategory::Spec,
+        "Updated spec".into(),
+        "Proposed update content.".into(),
+        vec!["spec".into()],
+        None,
+        false,
+    )?;
+
+    // Delete the target memory -> ON DELETE SET NULL clears upd.supersedes_id,
+    // while upd.base_revision remains Some(1). Approving MUST fail!
+    storage.delete_memory(&orig.id, Some(&p1), false)?;
+    let err = storage
+        .approve_memory_proposal(&upd.id, Some(&p1), false, None)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("was deleted"),
+        "expected deleted-target conflict, got: {err}"
+    );
+
+    // Deleting the project cascades to memories AND cleans up memories_fts via trigger.
+    let m_extra = MemoryItem::new_user_active(
+        MemoryScope::Project,
+        Some(p1.clone()),
+        MemoryCategory::Lesson,
+        "UniqueFtsCleanupToken".into(),
+        "Body with UniqueFtsCleanupToken".into(),
+        vec![],
+        None,
+        false,
+    );
+    storage.insert_memory(&m_extra)?;
+    storage.delete_project(&p1)?;
+    let hits = storage.search_memories(&MemorySearchQuery {
+        project_id: Some(p1.clone()),
+        query: "UniqueFtsCleanupToken".into(),
+        ..Default::default()
+    })?;
+    assert!(hits.is_empty());
+    Ok(())
 }
