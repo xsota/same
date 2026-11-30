@@ -2967,37 +2967,16 @@ impl Storage {
 
         let mut hits: Vec<MemorySearchHit> = scored
             .into_values()
-            .filter_map(|(item, mut score)| {
-                if query.match_redacted_only {
-                    // Prevent credential-probing oracle: ensure at least one search term
-                    // matches the redacted representation (not just raw secret text).
-                    let clean = item.sanitized();
-                    let hay_title = clean.title.to_lowercase();
-                    let hay_content = clean.content.to_lowercase();
-                    let hay_tags = clean.tags.join(" ").to_lowercase();
-                    let matches_redacted = hay_title.contains(&lower_q)
-                        || hay_content.contains(&lower_q)
-                        || hay_tags.contains(&lower_q)
-                        || trimmed.split_whitespace().any(|tok| {
-                            let lt = tok.trim_matches('"').to_lowercase();
-                            !lt.is_empty()
-                                && (hay_title.contains(&lt)
-                                    || hay_content.contains(&lt)
-                                    || hay_tags.contains(&lt))
-                        });
-                    if !matches_redacted {
-                        return None;
-                    }
-                }
+            .map(|(item, mut score)| {
                 if item.pinned {
                     score += 1.0;
                 }
                 let snippet = build_memory_snippet(&item.content, trimmed, 200);
-                Some(MemorySearchHit {
+                MemorySearchHit {
                     item,
                     score,
                     snippet,
-                })
+                }
             })
             .collect();
         hits.sort_by(|a, b| {

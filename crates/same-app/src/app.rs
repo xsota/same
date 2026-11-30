@@ -4525,12 +4525,43 @@ impl SameAppView {
 
         // Respect any persisted Fresh history cutoff so pre-Fresh messages are
         // never disclosed on retries or later native-session fallbacks.
-        let handoff_messages: &[Message] = match session.handoff_cutoff_message_id.as_deref() {
+        let raw_handoff_messages: &[Message] = match session.handoff_cutoff_message_id.as_deref() {
             Some(cutoff_id) => match prior_messages.iter().position(|m| m.id == cutoff_id) {
                 Some(pos) => &prior_messages[pos + 1..],
                 None => &prior_messages,
             },
             None => &prior_messages,
+        };
+        // If Global Memory is disabled for this project, strip any prior Personal Memory
+        // tool outputs before building a provider handoff so opted-out Global Memory
+        // never crosses into a new provider session.
+        let filtered_handoff_messages: Vec<Message>;
+        let handoff_messages: &[Message] = if !global_mem_enabled {
+            filtered_handoff_messages = raw_handoff_messages
+                .iter()
+                .map(|m| {
+                    if m.tool_calls.is_empty() {
+                        return m.clone();
+                    }
+                    let mut cloned = m.clone();
+                    for tc in &mut cloned.tool_calls {
+                        let mentions_personal = tc.output.as_deref().is_some_and(|out| {
+                            out.contains("\"scope\": \"personal\"")
+                                || out.contains("\"scope\":\"personal\"")
+                        });
+                        if mentions_personal {
+                            tc.output = Some(
+                                "[Global Memory tool output omitted: Global Memory is disabled for this project]"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    cloned
+                })
+                .collect();
+            &filtered_handoff_messages
+        } else {
+            raw_handoff_messages
         };
 
         if !handoff_messages.is_empty() && !consume_fresh {

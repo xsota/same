@@ -463,7 +463,27 @@ fn provider_search_does_not_leak_redacted_secrets_and_pin_bumps_revision() -> Re
     })?;
     assert!(secret_hits.is_empty(), "raw secret leaked via search hit");
 
-    // Non-secret terms in the same memory remain searchable.
+    // Non-secret terms in the same memory remain searchable, including FTS5 diacritic folding.
+    let cafe = MemoryItem::new_user_active(
+        MemoryScope::Project,
+        Some(p1.clone()),
+        MemoryCategory::Reference,
+        "Café architecture".into(),
+        "Notes from the café session.".into(),
+        vec![],
+        None,
+        false,
+    );
+    storage.insert_memory(&cafe)?;
+    let cafe_hits = storage.search_memories(&MemorySearchQuery {
+        project_id: Some(p1.clone()),
+        query: "cafe".into(),
+        match_redacted_only: true,
+        ..Default::default()
+    })?;
+    assert_eq!(cafe_hits.len(), 1);
+    assert_eq!(cafe_hits[0].item.id, cafe.id);
+
     let normal_hits = storage.search_memories(&MemorySearchQuery {
         project_id: Some(p1.clone()),
         query: "Auth".into(),

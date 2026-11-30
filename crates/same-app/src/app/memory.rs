@@ -1193,12 +1193,24 @@ impl SameAppView {
                                         })),
                                 )
                             })
-                            .child(
+                            .child({
+                                let del_key = format!("mem:{id_delete}");
+                                let armed =
+                                    self.confirm_delete.as_deref() == Some(del_key.as_str());
                                 Button::new("mem-detail-delete")
                                     .xsmall()
-                                    .ghost()
-                                    .label(t(lang, "削除", "Delete"))
+                                    .when(armed, |b| b.danger())
+                                    .when(!armed, |b| b.ghost())
+                                    .label(if armed {
+                                        t(lang, "本当に削除？", "Confirm?")
+                                    } else {
+                                        t(lang, "削除", "Delete")
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.confirm_or_arm_delete(del_key.clone(), cx) {
+                                            cx.notify();
+                                            return;
+                                        }
                                         let pid = this.memory_viewing_project_id();
                                         if let Err(err) = this.storage.delete_memory(
                                             &id_delete,
@@ -1209,8 +1221,8 @@ impl SameAppView {
                                         }
                                         this.refresh_memory_state(cx);
                                         cx.notify();
-                                    })),
-                            ),
+                                    }))
+                            }),
                     ),
             )
             .child(
