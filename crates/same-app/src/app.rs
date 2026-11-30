@@ -430,8 +430,10 @@ enum UiAsyncMsg {
         manual: bool,
     },
     ProviderUpdated {
-        generation: u64,
+        context_generation: u64,
         provider_id: String,
+        /// All provider IDs sharing the updated CLI installation (incl. `provider_id`).
+        affected_ids: Vec<String>,
         result: Result<same_agent::ProviderUpdateOutcome, String>,
     },
     ConnectResult {
@@ -2535,7 +2537,7 @@ impl SameAppView {
         self.trigger_external_skill_discovery();
         // Another project may run its agents somewhere else (e.g. WSL).
         self.refresh_provider_checks();
-        self.check_provider_updates(false);
+        self.on_provider_context_changed();
     }
 
     fn create_project_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2899,7 +2901,7 @@ impl SameAppView {
             }
         }
         self.refresh_provider_checks();
-        self.check_provider_updates(false);
+        self.on_provider_context_changed();
     }
 
     fn test_provider_connection(&self, provider: ProviderConfig) {
@@ -3352,11 +3354,12 @@ impl SameAppView {
                 self.handle_provider_version_checked(generation, state, manual);
             }
             UiAsyncMsg::ProviderUpdated {
-                generation,
+                context_generation,
                 provider_id,
+                affected_ids,
                 result,
             } => {
-                self.handle_provider_updated(generation, provider_id, result);
+                self.handle_provider_updated(context_generation, provider_id, affected_ids, result);
             }
             UiAsyncMsg::ProviderCheck(generation, res) => {
                 if generation == self.check_generation {
@@ -4337,8 +4340,12 @@ impl SameAppView {
             );
             return;
         }
-        // Preflight duplicate-run and concurrency limit before mutating the composer or DB.
-        if let Err(err) = self.agent_manager.can_start_prompt(&session.id) {
+        // Preflight provider-update reservation, duplicate-run and concurrency
+        // limit before mutating the composer or DB.
+        if let Err(err) = self
+            .agent_manager
+            .can_start_prompt(&session.id, &provider.id)
+        {
             self.note(NoteKind::Warning, format!("{err:#}"));
             return;
         }

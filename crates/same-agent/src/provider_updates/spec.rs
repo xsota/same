@@ -155,6 +155,13 @@ pub fn normalized_command_name(command: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Identity used to group provider configurations that run the same CLI
+/// installation (e.g. the built-in `opencode` provider and a custom ACP alias
+/// that also launches `opencode`). Conservative: groups by executable name.
+pub fn installation_key(command: &str) -> String {
+    normalized_command_name(command.trim())
+}
+
 /// Resolves the built-in [`ProviderUpdateSpec`] for a [`ProviderConfig`], if known.
 pub fn resolve_spec(provider: &ProviderConfig) -> Option<&'static ProviderUpdateSpec> {
     let cmd = normalized_command_name(&provider.command);

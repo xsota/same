@@ -372,16 +372,19 @@ struct ActiveSessionState {
 }
 
 /// Exclusive reservation held while a provider CLI is being updated and its
-/// idle processes restarted. Prevents new turns on that provider until dropped.
+/// idle processes restarted. Prevents new turns on every reserved provider ID
+/// (all aliases sharing the same CLI installation) until dropped.
 pub struct ProviderUpdateGuard {
     active_state: Arc<std::sync::Mutex<ActiveSessionState>>,
-    provider_id: String,
+    provider_ids: Vec<String>,
 }
 
 impl Drop for ProviderUpdateGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.active_state.lock() {
-            guard.updating_providers.remove(&self.provider_id);
+            for id in &self.provider_ids {
+                guard.updating_providers.remove(id);
+            }
         }
     }
 }
@@ -539,27 +542,44 @@ impl AgentManager {
             .any(|pid| pid == provider_id)
     }
 
-    /// Atomically reserves `provider_id` for a CLI update under the same lock
-    /// used for prompt admission. Fails if any session is currently running on
-    /// `provider_id` or another update for it is already in progress.
-    pub fn try_begin_provider_update(&self, provider_id: &str) -> Result<ProviderUpdateGuard> {
+    /// Whether `provider_id` is currently reserved by a CLI update.
+    pub fn is_provider_updating(&self, provider_id: &str) -> bool {
+        self.active_state
+            .lock()
+            .unwrap()
+            .updating_providers
+            .contains(provider_id)
+    }
+
+    /// Atomically reserves every provider ID in `provider_ids` (all aliases that
+    /// share one CLI installation) for an update, under the same lock used for
+    /// prompt admission. Fails if any of them has a running session or is
+    /// already being updated.
+    pub fn try_begin_provider_update(&self, provider_ids: &[String]) -> Result<ProviderUpdateGuard> {
+        let mut ids = provider_ids.to_vec();
+        ids.sort();
+        ids.dedup();
         let mut state = self.active_state.lock().unwrap();
         let active_count = state
             .sessions
             .values()
-            .filter(|pid| pid.as_str() == provider_id)
+            .filter(|pid| ids.contains(pid))
             .count();
         if active_count > 0 {
             anyhow::bail!(
-                "Cannot update provider '{provider_id}' while {active_count} active session(s) are running. Wait for them to finish or stop them first."
+                "Cannot update provider(s) '{}' while {active_count} active session(s) are running. Wait for them to finish or stop them first.",
+                ids.join(", ")
             );
         }
-        if !state.updating_providers.insert(provider_id.to_string()) {
-            anyhow::bail!("An update for provider '{provider_id}' is already in progress.");
+        if let Some(busy) = ids.iter().find(|id| state.updating_providers.contains(*id)) {
+            anyhow::bail!("An update for provider '{busy}' is already in progress.");
+        }
+        for id in &ids {
+            state.updating_providers.insert(id.clone());
         }
         Ok(ProviderUpdateGuard {
             active_state: self.active_state.clone(),
-            provider_id: provider_id.to_string(),
+            provider_ids: ids,
         })
     }
 
@@ -606,10 +626,16 @@ impl AgentManager {
         }
     }
 
-    /// Checks whether a new prompt turn can be started for `session_id` without
-    /// mutating state (duplicate-run and concurrency-limit preflight).
-    pub fn can_start_prompt(&self, session_id: &str) -> Result<()> {
+    /// Checks whether a new prompt turn can be started for `session_id` on
+    /// `provider_id` without mutating state (provider-update reservation,
+    /// duplicate-run, and concurrency-limit preflight).
+    pub fn can_start_prompt(&self, session_id: &str, provider_id: &str) -> Result<()> {
         let state = self.active_state.lock().unwrap();
+        if state.updating_providers.contains(provider_id) {
+            anyhow::bail!(
+                "Provider '{provider_id}' is currently being updated. Please wait until the update finishes."
+            );
+        }
         if state.sessions.contains_key(session_id) {
             anyhow::bail!("Session '{session_id}' is already running");
         }

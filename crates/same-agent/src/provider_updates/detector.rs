@@ -57,18 +57,25 @@ impl ProviderInstallationDetector {
         };
 
         // Only treat an npm-looking path as globally updatable via `npm install -g`
-        // when it actually lives under the active `npm prefix -g` in this target.
-        // This prevents project-local `node_modules/.bin` or another nvm prefix
-        // from updating the wrong installation.
+        // when the executable (or its symlink target) is owned by the active npm
+        // global installation in this target. Project-local `node_modules/.bin`,
+        // another nvm prefix, or ambiguous shims fall back to manual guidance.
         if install_method == InstallMethod::Npm {
-            let prefix = npm_global_prefix(target, cwd, &provider.env).await;
-            let matches_prefix = prefix.as_deref().is_some_and(|pref| {
-                path_under_prefix(executable_path.as_deref(), pref)
-                    || path_under_prefix(resolved_path.as_deref(), pref)
-            });
-            if !matches_prefix {
-                install_method = InstallMethod::Unknown;
-                install_detail = None;
+            match verify_npm_global_package(
+                target,
+                cwd,
+                &provider.env,
+                executable_path.as_deref(),
+                resolved_path.as_deref(),
+                spec.and_then(|s| s.npm_package),
+            )
+            .await
+            {
+                Some(pkg) => install_detail = Some(pkg),
+                None => {
+                    install_method = InstallMethod::Unknown;
+                    install_detail = None;
+                }
             }
         }
 
@@ -98,10 +105,24 @@ async fn locate_executables(
         return Vec::new();
     }
 
-    // If the user configured an explicit path (contains `/` or `\`), check it directly.
+    // If the user configured an explicit path (contains `/` or `\`), check it
+    // directly. Host-relative paths are resolved against the launch `cwd` so
+    // detection inspects the same file the version probe and agent run. (WSL
+    // commands already run with `--cd cwd`.)
     if command.contains('/') || command.contains('\\') {
-        if executable_exists(command, target, cwd, &provider.env).await {
-            return vec![command.to_string()];
+        let explicit = match target {
+            ExecTarget::Host => {
+                let p = Path::new(command);
+                if p.is_absolute() {
+                    command.to_string()
+                } else {
+                    cwd.join(p).to_string_lossy().to_string()
+                }
+            }
+            ExecTarget::Wsl { .. } => command.to_string(),
+        };
+        if executable_exists(&explicit, target, cwd, &provider.env).await {
+            return vec![explicit];
         }
         return Vec::new();
     }
@@ -327,21 +348,15 @@ pub fn classify_install_method(
     (InstallMethod::Unknown, None)
 }
 
-/// Queries `npm prefix -g` in `target` to verify which global prefix `npm`
-/// manages on the active PATH.
-async fn npm_global_prefix(
+/// Runs `npm <args>` in `target` and returns trimmed stdout on success.
+async fn npm_query(
     target: &ExecTarget,
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    args: &[&str],
 ) -> Option<String> {
-    let mut cmd = build_command(
-        target,
-        "npm",
-        &["prefix".to_string(), "-g".to_string()],
-        cwd,
-        env,
-    )
-    .await;
+    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let mut cmd = build_command(target, "npm", &owned, cwd, env).await;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -353,8 +368,52 @@ async fn npm_global_prefix(
     if !out.status.success() {
         return None;
     }
-    let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!prefix.is_empty()).then_some(prefix)
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Confirms that the executable belongs to a package installed in the active
+/// npm global `node_modules` (`npm root -g`) and returns that package name.
+///
+/// - Unix: the global bin symlink resolves into `<npm root -g>/<pkg>/...`.
+/// - Native Windows: npm writes `.cmd` / `.ps1` shims directly into
+///   `npm prefix -g`; accepted only if the expected package directory exists
+///   under `npm root -g`.
+async fn verify_npm_global_package(
+    target: &ExecTarget,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    executable_path: Option<&str>,
+    resolved_path: Option<&str>,
+    spec_package: Option<&str>,
+) -> Option<String> {
+    let root = npm_query(target, cwd, env, &["root", "-g"]).await?;
+    for candidate in [resolved_path, executable_path].into_iter().flatten() {
+        if let Some(pkg) = package_under_npm_root(candidate, &root) {
+            return Some(pkg);
+        }
+    }
+
+    if matches!(target, ExecTarget::Host) && cfg!(windows) {
+        let prefix = npm_query(target, cwd, env, &["prefix", "-g"]).await?;
+        let pkg = spec_package?;
+        let exe = executable_path?;
+        let parent = Path::new(exe).parent()?.to_string_lossy().to_string();
+        if norm_path(&parent) == norm_path(&prefix) && Path::new(&root).join(pkg).exists() {
+            return Some(pkg.to_string());
+        }
+    }
+    None
+}
+
+fn norm_path(s: &str) -> String {
+    let unified = s.replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    if cfg!(windows) || trimmed.get(1..2) == Some(":") {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Checks whether `candidate` resides under `prefix` using normalized path
@@ -363,21 +422,31 @@ pub fn path_under_prefix(candidate: Option<&str>, prefix: &str) -> bool {
     let Some(candidate) = candidate else {
         return false;
     };
-    let norm = |s: &str| {
-        let unified = s.replace('\\', "/");
-        let trimmed = unified.trim_end_matches('/');
-        if cfg!(windows) || trimmed.get(1..2) == Some(":") {
-            trimmed.to_ascii_lowercase()
-        } else {
-            trimmed.to_string()
-        }
-    };
-    let c = norm(candidate);
-    let p = norm(prefix);
+    let c = norm_path(candidate);
+    let p = norm_path(prefix);
     if p.is_empty() {
         return false;
     }
     c == p || (c.starts_with(&p) && c.as_bytes().get(p.len()) == Some(&b'/'))
+}
+
+/// Returns the npm package name owning `candidate` when it lives inside the
+/// global `node_modules` directory `root` (supports `@scope/name`).
+pub fn package_under_npm_root(candidate: &str, root: &str) -> Option<String> {
+    if !path_under_prefix(Some(candidate), root) {
+        return None;
+    }
+    let c = norm_path(candidate);
+    let r = norm_path(root);
+    let tail = c.get(r.len() + 1..)?;
+    let mut segs = tail.split('/');
+    let first = segs.next().filter(|s| !s.is_empty() && !s.starts_with('.'))?;
+    if first.starts_with('@') {
+        let second = segs.next().filter(|s| !s.is_empty())?;
+        Some(format!("{first}/{second}"))
+    } else {
+        Some(first.to_string())
+    }
 }
 
 /// Extracts an npm package name (including `@scope/name`) from a `node_modules` path.
@@ -386,6 +455,10 @@ fn extract_npm_package_from_paths(paths: &[String]) -> Option<String> {
         if let Some((_, tail)) = p.rsplit_once("/node_modules/") {
             let mut segs = tail.split('/');
             let first = segs.next()?;
+            if first.starts_with('.') {
+                // `.bin` shims do not identify the owning package.
+                continue;
+            }
             if first.starts_with('@') {
                 let second = segs.next()?;
                 return Some(format!("{first}/{second}"));
@@ -491,5 +564,45 @@ mod tests {
             Some("/home/u/project/node_modules/.bin/codex"),
             "/usr/local"
         ));
+    }
+
+    #[test]
+    fn resolves_package_only_inside_global_npm_root() {
+        let root = "/home/alice/.nvm/versions/node/v22/lib/node_modules";
+        assert_eq!(
+            package_under_npm_root(
+                "/home/alice/.nvm/versions/node/v22/lib/node_modules/@openai/codex/bin/codex.js",
+                root
+            )
+            .as_deref(),
+            Some("@openai/codex")
+        );
+        assert_eq!(
+            package_under_npm_root(
+                "/home/alice/.nvm/versions/node/v22/lib/node_modules/opencode-ai/bin/opencode",
+                root
+            )
+            .as_deref(),
+            Some("opencode-ai")
+        );
+        // A project-local install under the user's home (which may equal
+        // `npm prefix -g`) is not owned by the global root.
+        assert_eq!(
+            package_under_npm_root("/home/alice/work/project/node_modules/.bin/codex", root),
+            None
+        );
+        assert_eq!(
+            package_under_npm_root(
+                "/home/alice/.nvm/versions/node/v22/lib/node_modules/.bin/codex",
+                root
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn bin_shims_do_not_become_package_names() {
+        let paths = vec!["/home/alice/work/project/node_modules/.bin/codex".to_string()];
+        assert_eq!(extract_npm_package_from_paths(&paths), None);
     }
 }

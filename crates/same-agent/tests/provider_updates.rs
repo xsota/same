@@ -94,7 +94,7 @@ async fn manager_reports_not_installed_and_blocks_update_when_missing() {
     assert_eq!(state.status, ProviderUpdateStatus::NotInstalled);
 
     let err = mgr
-        .update_provider(&provider, &agent_mgr, ExecPreference::Host, Path::new("."), 30)
+        .update_provider(&provider, &[], &agent_mgr, ExecPreference::Host, Path::new("."), 30)
         .await
         .expect_err("updating a missing CLI must fail safely");
     assert!(err.to_string().contains("not installed"));
@@ -146,24 +146,37 @@ async fn detector_handles_explicit_path_and_extracts_version() {
 async fn provider_update_reservation_blocks_concurrent_prompts_and_updates() {
     let events = EventBus::new(16);
     let agent_mgr = AgentManager::new(events, tokio::runtime::Handle::current());
+    // Reserve the built-in provider and an alias sharing the same CLI.
+    let ids = vec!["opencode".to_string(), "my-opencode".to_string()];
     let guard = agent_mgr
-        .try_begin_provider_update("codex")
-        .expect("should reserve idle provider");
+        .try_begin_provider_update(&ids)
+        .expect("should reserve idle providers");
 
-    // Duplicate update reservation for the same provider must fail.
-    assert!(agent_mgr.try_begin_provider_update("codex").is_err());
+    // Duplicate/overlapping update reservations must fail.
+    assert!(agent_mgr
+        .try_begin_provider_update(&["my-opencode".to_string()])
+        .is_err());
 
-    // Starting a prompt on the reserved provider must be rejected while the guard is held.
+    // The non-mutating preflight rejects prompts on any reserved alias, so the
+    // UI never clears the composer for a prompt that cannot start.
+    assert!(agent_mgr.is_provider_updating("my-opencode"));
+    let pre = agent_mgr
+        .can_start_prompt("sess-0", "my-opencode")
+        .expect_err("preflight must reject prompts during provider update");
+    assert!(pre.to_string().contains("currently being updated"));
+    assert!(agent_mgr.can_start_prompt("sess-0", "claude").is_ok());
+
+    // Starting a prompt on a reserved alias must be rejected atomically too.
     let req = same_agent::PromptRequest {
         session_id: "sess-1".into(),
         external_session_id: None,
         provider: ProviderConfig {
-            id: "codex".into(),
-            name: "Codex".into(),
-            kind: ProviderKind::CodexCli,
+            id: "my-opencode".into(),
+            name: "My OpenCode".into(),
+            kind: ProviderKind::Acp,
             enabled: true,
-            command: "codex".into(),
-            args: vec![],
+            command: "opencode".into(),
+            args: vec!["acp".into()],
             env: BTreeMap::new(),
             default_model: None,
             models: vec![],
@@ -188,8 +201,10 @@ async fn provider_update_reservation_blocks_concurrent_prompts_and_updates() {
     assert!(err.to_string().contains("currently being updated"));
 
     drop(guard);
-    // Reservation is cleanly released on drop.
+    // Reservation is cleanly released on drop for every alias.
+    assert!(!agent_mgr.is_provider_updating("opencode"));
+    assert!(!agent_mgr.is_provider_updating("my-opencode"));
     let _guard2 = agent_mgr
-        .try_begin_provider_update("codex")
+        .try_begin_provider_update(&ids)
         .expect("should reserve again after release");
 }

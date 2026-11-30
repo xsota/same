@@ -8,6 +8,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
+use same_agent::provider_updates::installation_key;
 use same_agent::{ProviderUpdateManager, ProviderUpdateOutcome};
 use same_core::{
     CompatibilityStatus, Language, ProviderConfig, ProviderUpdateStatus, ProviderVersionState,
@@ -32,7 +33,12 @@ pub struct ProviderUpdatesUiState {
     pub checking_ids: HashSet<String>,
     pub updating_ids: HashSet<String>,
     pub expanded_logs: HashSet<String>,
+    /// Bumped by every version-check request (manual, periodic, context change).
     pub generation: u64,
+    /// Bumped only when the execution context (project / exec mode) changes,
+    /// so update results from another environment are discarded without being
+    /// affected by unrelated version-check requests.
+    pub context_generation: u64,
     pub last_auto_check_at: Option<DateTime<Utc>>,
 }
 
@@ -45,6 +51,7 @@ impl ProviderUpdatesUiState {
             updating_ids: HashSet::new(),
             expanded_logs: HashSet::new(),
             generation: 0,
+            context_generation: 0,
             last_auto_check_at: None,
         }
     }
@@ -84,6 +91,53 @@ impl SameAppView {
             .collect()
     }
 
+    /// Called when the project or execution mode changes: invalidates in-flight
+    /// update results for the previous environment and re-checks (subject to
+    /// the automatic-check setting).
+    pub(super) fn on_provider_context_changed(&mut self) {
+        self.provider_updates.context_generation =
+            self.provider_updates.context_generation.wrapping_add(1);
+        self.check_provider_updates(false);
+    }
+
+    /// Other configured providers that run the same CLI installation as `provider`.
+    fn provider_aliases(&self, provider: &ProviderConfig) -> Vec<ProviderConfig> {
+        let key = installation_key(&provider.command);
+        self.config
+            .providers
+            .iter()
+            .filter(|p| p.id != provider.id && installation_key(&p.command) == key)
+            .cloned()
+            .collect()
+    }
+
+    fn spawn_provider_version_check(&mut self, provider: ProviderConfig, manual: bool) {
+        let generation = self.provider_updates.generation;
+        self.provider_updates
+            .checking_ids
+            .insert(provider.id.clone());
+        self.provider_updates
+            .states
+            .entry(provider.id.clone())
+            .or_insert_with(|| ProviderVersionState::checking(provider.id.clone()));
+
+        let pref = self.exec_pref();
+        let cwd = self.exec_cwd();
+        let cache_ttl = self.config.provider_updates.effective_cache_ttl_minutes();
+        let manager = self.provider_updates.manager.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let state = manager
+                .check_provider(&provider, pref, &cwd, cache_ttl, manual)
+                .await;
+            let _ = tx.send(UiAsyncMsg::ProviderVersionChecked {
+                generation,
+                state,
+                manual,
+            });
+        });
+    }
+
     /// Starts an asynchronous version check across all configured providers.
     pub(super) fn check_provider_updates(&mut self, manual: bool) {
         self.provider_updates.generation = self.provider_updates.generation.wrapping_add(1);
@@ -93,40 +147,15 @@ impl SameAppView {
         if !manual && !self.config.provider_updates.auto_check_enabled {
             return;
         }
-        let generation = self.provider_updates.generation;
         if !manual {
             self.provider_updates.last_auto_check_at = Some(Utc::now());
         }
-
-        let pref = self.exec_pref();
-        let cwd = self.exec_cwd();
-        let cache_ttl = self.config.provider_updates.effective_cache_ttl_minutes();
 
         for provider in self.config.providers.clone() {
             if self.provider_updates.updating_ids.contains(&provider.id) {
                 continue;
             }
-            self.provider_updates
-                .checking_ids
-                .insert(provider.id.clone());
-            self.provider_updates
-                .states
-                .entry(provider.id.clone())
-                .or_insert_with(|| ProviderVersionState::checking(provider.id.clone()));
-
-            let manager = self.provider_updates.manager.clone();
-            let tx = self.ui_tx.clone();
-            let cwd = cwd.clone();
-            self.rt.spawn(async move {
-                let state = manager
-                    .check_provider(&provider, pref, &cwd, cache_ttl, manual)
-                    .await;
-                let _ = tx.send(UiAsyncMsg::ProviderVersionChecked {
-                    generation,
-                    state,
-                    manual,
-                });
-            });
+            self.spawn_provider_version_check(provider, manual);
         }
     }
 
@@ -153,34 +182,41 @@ impl SameAppView {
     /// and duplicate-update guards.
     pub(super) fn update_provider_cli(&mut self, provider: ProviderConfig) {
         let lang = self.config.language;
-        if self.provider_updates.updating_ids.contains(&provider.id) {
+        let aliases = self.provider_aliases(&provider);
+        let mut affected_ids: Vec<String> = vec![provider.id.clone()];
+        affected_ids.extend(aliases.iter().map(|a| a.id.clone()));
+        if affected_ids
+            .iter()
+            .any(|id| self.provider_updates.updating_ids.contains(id))
+        {
             return;
         }
-        let active_sessions = self
-            .agent_manager
-            .active_sessions_for_provider(&provider.id);
-        if !active_sessions.is_empty() {
+        let active_count: usize = affected_ids
+            .iter()
+            .map(|id| self.agent_manager.active_sessions_for_provider(id).len())
+            .sum();
+        if active_count > 0 {
             self.note(
                 NoteKind::Warning,
                 match lang {
                     Language::Ja => format!(
                         "{} は {} 件の実行中セッションで使用中のためアップデートできません。完了または停止後に再試行してください。",
                         provider.name,
-                        active_sessions.len()
+                        active_count
                     ),
                     Language::En => format!(
                         "Cannot update {} while {} active session(s) are running. Wait for them to finish or stop them first.",
                         provider.name,
-                        active_sessions.len()
+                        active_count
                     ),
                 },
             );
             return;
         }
 
-        self.provider_updates
-            .updating_ids
-            .insert(provider.id.clone());
+        for id in &affected_ids {
+            self.provider_updates.updating_ids.insert(id.clone());
+        }
         if let Some(st) = self.provider_updates.states.get_mut(&provider.id) {
             st.status = ProviderUpdateStatus::Updating;
             st.last_update_error = None;
@@ -193,16 +229,17 @@ impl SameAppView {
         let cwd = self.exec_cwd();
         let cache_ttl = self.config.provider_updates.effective_cache_ttl_minutes();
         let pid = provider.id.clone();
-        let generation = self.provider_updates.generation;
+        let context_generation = self.provider_updates.context_generation;
 
         self.rt.spawn(async move {
             let result = update_mgr
-                .update_provider(&provider, &agent_mgr, pref, &cwd, cache_ttl)
+                .update_provider(&provider, &aliases, &agent_mgr, pref, &cwd, cache_ttl)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiAsyncMsg::ProviderUpdated {
-                generation,
+                context_generation,
                 provider_id: pid,
+                affected_ids,
                 result,
             });
         });
@@ -293,25 +330,50 @@ impl SameAppView {
 
     pub(super) fn handle_provider_updated(
         &mut self,
-        generation: u64,
+        context_generation: u64,
         provider_id: String,
+        affected_ids: Vec<String>,
         result: Result<ProviderUpdateOutcome, String>,
     ) {
+        for id in &affected_ids {
+            self.provider_updates.updating_ids.remove(id);
+        }
         self.provider_updates.updating_ids.remove(&provider_id);
         let lang = self.config.language;
         let pname = self.provider_name(&provider_id);
 
-        // If the execution context (project/WSL mode) changed while this update
-        // was running, discard its environment-specific check/models/state and
-        // refresh the current target instead of overwriting it.
-        if generation != self.provider_updates.generation {
-            self.check_provider_updates(false);
+        // Re-check the aliases sharing this installation (always, regardless of
+        // the automatic-check setting) so their cards never stay "Updating".
+        let refresh_ids: Vec<String> = if context_generation
+            != self.provider_updates.context_generation
+        {
+            // The execution context (project/WSL mode) changed while this update
+            // was running: discard its environment-specific results and refresh
+            // every affected provider for the current target instead.
+            affected_ids.clone()
+        } else {
+            affected_ids
+                .iter()
+                .filter(|id| **id != provider_id)
+                .cloned()
+                .collect()
+        };
+        for id in &refresh_ids {
+            if let Some(p) = self.config.find_provider(id).cloned() {
+                if let Some(st) = self.provider_updates.states.get_mut(id) {
+                    st.status = ProviderUpdateStatus::Checking;
+                }
+                self.spawn_provider_version_check(p, false);
+            }
+        }
+        if context_generation != self.provider_updates.context_generation {
             return;
         }
 
         match result {
             Ok(outcome) => {
                 let succeeded = outcome.state.status != ProviderUpdateStatus::UpdateFailed;
+                let verified = outcome.verified;
                 let ver_label = outcome
                     .state
                     .installation
@@ -334,7 +396,7 @@ impl SameAppView {
                     self.models_discovered
                         .insert((provider_id.clone(), outcome.target_label));
                 }
-                if !succeeded {
+                if !succeeded || !verified {
                     self.provider_updates
                         .expanded_logs
                         .insert(provider_id.clone());
@@ -343,7 +405,21 @@ impl SameAppView {
                 self.provider_updates
                     .states
                     .insert(provider_id.clone(), outcome.state);
-                if succeeded {
+                if succeeded && !verified {
+                    self.pending_notes.push((
+                        NoteKind::Warning,
+                        match lang {
+                            Language::Ja => format!(
+                                "{pname} のアップデート結果を確認できませんでした: {}",
+                                err_msg.unwrap_or_default()
+                            ),
+                            Language::En => format!(
+                                "Could not verify the {pname} update: {}",
+                                err_msg.unwrap_or_default()
+                            ),
+                        },
+                    ));
+                } else if succeeded {
                     self.pending_notes.push((
                         NoteKind::Success,
                         match lang {
