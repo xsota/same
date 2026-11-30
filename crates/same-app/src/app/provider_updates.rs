@@ -396,12 +396,16 @@ impl SameAppView {
                     self.provider_checks.insert(provider_id.clone(), check);
                 }
                 if let Some(found) = outcome.discovered {
-                    if !found.models.is_empty() {
-                        self.agent_models
-                            .insert(provider_id.clone(), found.models.clone());
-                        if let Some(def) = found.default_model {
-                            self.agent_default_model.insert(provider_id.clone(), def);
+                    match found.default_model {
+                        Some(model) => {
+                            self.agent_default_model.insert(provider_id.clone(), model);
                         }
+                        None => {
+                            self.agent_default_model.remove(&provider_id);
+                        }
+                    }
+                    if !found.models.is_empty() {
+                        self.agent_models.insert(provider_id.clone(), found.models);
                         self.save_models_cache();
                     }
                     self.models_discovered
@@ -757,7 +761,7 @@ impl SameAppView {
             ProviderUpdateStatus::CompatibilityUnknown => (
                 theme.background,
                 theme.muted_foreground,
-                t(lang, "互換性未確認", "Compatibility unknown"),
+                t(lang, "最新バージョン不明", "Latest version unknown"),
             ),
             ProviderUpdateStatus::CheckFailed => (
                 status_amber().into(),

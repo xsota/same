@@ -48,7 +48,7 @@ pub struct ProviderUpdateSpec {
     /// Ordered upstream sources to try for latest stable version lookup.
     pub version_sources: &'static [UpstreamVersionSource],
     pub release_notes_url: Option<&'static str>,
-    /// npm-compatible package name (used for npm / pnpm / yarn / bun / Volta).
+    /// npm-compatible package name (used for npm / Volta).
     pub npm_package: Option<&'static str>,
     /// Homebrew formula or cask name (`is_cask` indicates `--cask`).
     pub homebrew: Option<(&'static str, bool)>,
@@ -199,23 +199,8 @@ pub fn resolve_update_command(
                 ["install", "-g", &format!("{pkg}@latest")],
             ))
         }
-        // Both local and global pnpm installations use a virtual store.
-        // A path classification alone cannot verify the active global package.
-        InstallMethod::Pnpm => None,
-        InstallMethod::Yarn => {
-            let pkg = npm_pkg?;
-            Some(UpdateCommandSpec::new(
-                "yarn",
-                ["global", "add", &format!("{pkg}@latest")],
-            ))
-        }
-        InstallMethod::Bun => {
-            let pkg = npm_pkg?;
-            Some(UpdateCommandSpec::new(
-                "bun",
-                ["add", "-g", &format!("{pkg}@latest")],
-            ))
-        }
+        // These layouts can represent local dependencies or global installs.
+        InstallMethod::Pnpm | InstallMethod::Yarn | InstallMethod::Bun => None,
         InstallMethod::Volta => {
             let pkg = npm_pkg?;
             Some(UpdateCommandSpec::new(
@@ -225,13 +210,14 @@ pub fn resolve_update_command(
         }
         InstallMethod::Homebrew => {
             let (name, is_cask) = spec.homebrew?;
+            let brew = install_detail?;
             if is_cask {
                 Some(UpdateCommandSpec::new(
-                    "brew",
+                    brew,
                     ["upgrade", "--cask", "--greedy", name],
                 ))
             } else {
-                Some(UpdateCommandSpec::new("brew", ["upgrade", name]))
+                Some(UpdateCommandSpec::new(brew, ["upgrade", name]))
             }
         }
         InstallMethod::Winget => {
@@ -302,22 +288,38 @@ mod tests {
         let npm_cmd = resolve_update_command(&codex, spec, &InstallMethod::Npm, None).unwrap();
         assert_eq!(npm_cmd.display, "npm install -g @openai/codex@latest");
 
-        let brew_cmd =
-            resolve_update_command(&codex, spec, &InstallMethod::Homebrew, None).unwrap();
-        assert_eq!(brew_cmd.display, "brew upgrade --cask --greedy codex");
+        let brew_cmd = resolve_update_command(
+            &codex,
+            spec,
+            &InstallMethod::Homebrew,
+            Some("/opt/homebrew/bin/brew"),
+        )
+        .unwrap();
+        assert_eq!(
+            brew_cmd.display,
+            "/opt/homebrew/bin/brew upgrade --cask --greedy codex"
+        );
 
         let claude = sample_provider("claude", "claude", ProviderKind::ClaudeCli);
         let claude_brew = resolve_update_command(
             &claude,
             resolve_spec(&claude),
             &InstallMethod::Homebrew,
-            None,
+            Some("/usr/local/bin/brew"),
         )
         .unwrap();
         assert_eq!(
             claude_brew.display,
-            "brew upgrade --cask --greedy claude-code"
+            "/usr/local/bin/brew upgrade --cask --greedy claude-code"
         );
+        for method in [
+            InstallMethod::Homebrew,
+            InstallMethod::Pnpm,
+            InstallMethod::Yarn,
+            InstallMethod::Bun,
+        ] {
+            assert!(resolve_update_command(&codex, spec, &method, None).is_none());
+        }
 
         // Unknown method must not guess or migrate package managers.
         assert!(resolve_update_command(&codex, spec, &InstallMethod::Unknown, None).is_none());

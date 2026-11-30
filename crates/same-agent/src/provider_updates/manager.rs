@@ -139,7 +139,6 @@ impl ProviderUpdateManager {
             &compatibility,
             update_cmd.is_some(),
             check_error.is_some(),
-            spec.is_some_and(|s| !s.version_sources.is_empty()),
         );
 
         let state = ProviderVersionState {
@@ -364,7 +363,6 @@ fn compute_status(
     compatibility: &CompatibilityStatus,
     has_auto_update_cmd: bool,
     had_check_error: bool,
-    has_version_source: bool,
 ) -> ProviderUpdateStatus {
     if !installation.installed {
         return ProviderUpdateStatus::NotInstalled;
@@ -390,14 +388,6 @@ fn compute_status(
 
     if had_check_error {
         return ProviderUpdateStatus::CheckFailed;
-    }
-
-    if !has_version_source {
-        return if matches!(compatibility, CompatibilityStatus::Unknown) {
-            ProviderUpdateStatus::CompatibilityUnknown
-        } else {
-            ProviderUpdateStatus::UpToDate
-        };
     }
 
     ProviderUpdateStatus::CompatibilityUnknown
@@ -437,11 +427,11 @@ mod tests {
         let info = installed("0.172.0", InstallMethod::Volta);
         let lat = latest("0.173.0");
         assert_eq!(
-            compute_status(&info, Some(&lat), &CompatibilityStatus::Compatible, true, false, true),
+            compute_status(&info, Some(&lat), &CompatibilityStatus::Compatible, true, false),
             ProviderUpdateStatus::UpdateAvailable
         );
         assert_eq!(
-            compute_status(&info, Some(&lat), &CompatibilityStatus::Compatible, false, false, true),
+            compute_status(&info, Some(&lat), &CompatibilityStatus::Compatible, false, false),
             ProviderUpdateStatus::ManualUpdateRequired
         );
         assert_eq!(
@@ -450,8 +440,7 @@ mod tests {
                 Some(&lat),
                 &CompatibilityStatus::Compatible,
                 true,
-                false,
-                true
+                false
             ),
             ProviderUpdateStatus::UpToDate
         );
@@ -461,14 +450,17 @@ mod tests {
                 Some(&lat),
                 &CompatibilityStatus::Incompatible { reason: "old".into() },
                 true,
-                false,
-                true
+                false
             ),
             ProviderUpdateStatus::Incompatible
         );
         assert_eq!(
-            compute_status(&info, None, &CompatibilityStatus::Compatible, true, true, true),
+            compute_status(&info, None, &CompatibilityStatus::Compatible, true, true),
             ProviderUpdateStatus::CheckFailed
+        );
+        assert_eq!(
+            compute_status(&info, None, &CompatibilityStatus::Compatible, true, false),
+            ProviderUpdateStatus::CompatibilityUnknown
         );
     }
 }

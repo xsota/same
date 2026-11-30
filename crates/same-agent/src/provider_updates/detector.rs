@@ -79,6 +79,14 @@ impl ProviderInstallationDetector {
             }
         }
 
+        if install_method == InstallMethod::Homebrew {
+            if let Some(brew) = install_detail.as_deref() {
+                if !executable_exists(brew, target, cwd, &provider.env).await {
+                    install_detail = None;
+                }
+            }
+        }
+
         ProviderInstallationInfo {
             installed,
             executable_path,
@@ -373,8 +381,13 @@ pub fn classify_install_method(
     if let Some((package, is_cask)) = spec.and_then(|s| s.homebrew) {
         let directory = if is_cask { "caskroom" } else { "cellar" };
         let owned_path = format!("/{directory}/{package}/");
-        if contains(&owned_path) {
-            return (InstallMethod::Homebrew, None);
+        for path in [resolved_path, executable_path].into_iter().flatten() {
+            if let Some(offset) = path.to_ascii_lowercase().find(&owned_path) {
+                let prefix = &path[..offset];
+                if prefix.starts_with('/') {
+                    return (InstallMethod::Homebrew, Some(format!("{prefix}/bin/brew")));
+                }
+            }
         }
     }
 
@@ -570,8 +583,12 @@ mod tests {
             InstallMethod::Npm
         );
         assert_eq!(
-            install_method(Some("/opt/homebrew/Caskroom/codex/0.172.0/codex")),
-            InstallMethod::Homebrew
+            classify_install_method(
+                Some("/opt/homebrew/bin/codex"),
+                Some("/opt/homebrew/Caskroom/codex/0.172.0/codex"),
+                codex_spec,
+            ),
+            (InstallMethod::Homebrew, Some("/opt/homebrew/bin/brew".into()))
         );
 
         let claude_spec = resolve_spec(&provider("claude", "claude"));
