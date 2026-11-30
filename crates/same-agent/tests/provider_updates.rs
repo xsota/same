@@ -142,6 +142,52 @@ async fn detector_handles_explicit_path_and_extracts_version() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn differently_named_symlink_shares_the_update_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("dummy-cli");
+    std::fs::write(&binary, "").unwrap();
+    let link = dir.path().join("other-name");
+    std::os::unix::fs::symlink(&binary, &link).unwrap();
+
+    let provider = ProviderConfig {
+        id: "dummy".into(),
+        name: "Dummy CLI".into(),
+        kind: ProviderKind::Acp,
+        enabled: true,
+        command: binary.to_string_lossy().into_owned(),
+        args: vec![],
+        env: BTreeMap::new(),
+        default_model: None,
+        models: vec![],
+        description: String::new(),
+    };
+    let alias = ProviderConfig {
+        id: "alias".into(),
+        command: link.to_string_lossy().into_owned(),
+        ..provider.clone()
+    };
+    let agents = AgentManager::new(EventBus::new(16), tokio::runtime::Handle::current());
+    let _guard = agents
+        .try_begin_provider_update(&[alias.id.clone()])
+        .unwrap();
+
+    let err = ProviderUpdateManager::new(None)
+        .update_provider(
+            &provider,
+            &[alias],
+            &agents,
+            ExecPreference::Host,
+            dir.path(),
+            30,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("update for provider 'alias'"));
+}
+
 #[tokio::test]
 async fn provider_update_reservation_blocks_concurrent_prompts_and_updates() {
     let events = EventBus::new(16);

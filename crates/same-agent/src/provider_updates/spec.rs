@@ -199,13 +199,9 @@ pub fn resolve_update_command(
                 ["install", "-g", &format!("{pkg}@latest")],
             ))
         }
-        InstallMethod::Pnpm => {
-            let pkg = npm_pkg?;
-            Some(UpdateCommandSpec::new(
-                "pnpm",
-                ["add", "-g", &format!("{pkg}@latest")],
-            ))
-        }
+        // Both local and global pnpm installations use a virtual store.
+        // A path classification alone cannot verify the active global package.
+        InstallMethod::Pnpm => None,
         InstallMethod::Yarn => {
             let pkg = npm_pkg?;
             Some(UpdateCommandSpec::new(

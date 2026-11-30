@@ -93,6 +93,20 @@ impl ProviderInstallationDetector {
     }
 }
 
+/// Resolves the active executable without invoking its CLI.
+pub(super) async fn executable_identity(
+    provider: &ProviderConfig,
+    target: &ExecTarget,
+    cwd: &Path,
+) -> Option<String> {
+    let path = locate_executables(provider, target, cwd)
+        .await
+        .into_iter()
+        .next()?;
+    let canonical = resolve_symlink_path(&path, target, cwd, &provider.env).await;
+    Some(canonical.unwrap_or(path))
+}
+
 /// Locates all matching executables on PATH in the target environment.
 /// The first entry is the executable SAME will actually run.
 async fn locate_executables(
@@ -223,6 +237,34 @@ async fn probe_version(
     target: &ExecTarget,
     cwd: &Path,
 ) -> Option<String> {
+    // A version flag on a launcher describes the launcher itself. Running its
+    // configured arguments can install packages or start the agent.
+    if matches!(
+        super::spec::normalized_command_name(&provider.command).as_str(),
+        "npx"
+            | "npm"
+            | "pnpm"
+            | "pnpx"
+            | "yarn"
+            | "bun"
+            | "bunx"
+            | "node"
+            | "uv"
+            | "uvx"
+            | "pipx"
+            | "python"
+            | "python3"
+            | "deno"
+            | "env"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+    ) {
+        return None;
+    }
     let mut cmd = build_command(
         target,
         &provider.command,
@@ -286,9 +328,8 @@ pub fn classify_install_method(
     if contains("/.volta/") || contains("/volta/bin/") {
         return (
             InstallMethod::Volta,
-            extract_npm_package_from_paths(&paths).or_else(|| {
-                spec.and_then(|s| s.npm_package).map(str::to_string)
-            }),
+            extract_npm_package_from_paths(&paths)
+                .or_else(|| spec.and_then(|s| s.npm_package).map(str::to_string)),
         );
     }
     if contains("/mise/installs/") || contains("/.local/share/mise/") {
@@ -307,11 +348,8 @@ pub fn classify_install_method(
             extract_npm_package_from_paths(&paths),
         );
     }
-    if contains("/pnpm/") || contains("/.local/share/pnpm/") {
-        return (
-            InstallMethod::Pnpm,
-            extract_npm_package_from_paths(&paths),
-        );
+    if contains("/pnpm/") || contains("/.pnpm/") {
+        return (InstallMethod::Pnpm, extract_npm_package_from_paths(&paths));
     }
     if contains("/.yarn/") || contains("/yarn/global/") || contains("/yarn/bin/") {
         return (

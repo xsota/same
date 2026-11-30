@@ -6,6 +6,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use same_core::{LatestVersionInfo, ReleaseChannel, SemVer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -102,22 +103,32 @@ impl ProviderVersionChecker {
     }
 
     fn store_cache(&self, key: &str, info: LatestVersionInfo) {
-        let snapshot = {
-            let Ok(mut guard) = self.cache.lock() else {
-                return;
-            };
-            guard.insert(
-                key.to_string(),
-                CachedLatest {
-                    info,
-                    fetched_at: Utc::now(),
-                },
-            );
-            guard.clone()
+        let Ok(mut guard) = self.cache.lock() else {
+            return;
         };
+        guard.insert(
+            key.to_string(),
+            CachedLatest {
+                info,
+                fetched_at: Utc::now(),
+            },
+        );
         if let Some(path) = &self.cache_path {
-            if let Ok(json) = serde_json::to_string_pretty(&DiskCache { entries: snapshot }) {
-                let _ = std::fs::write(path, json);
+            let snapshot = DiskCache {
+                entries: guard.clone(),
+            };
+            if let Err(err) = (|| -> Result<()> {
+                let mut file = tempfile::NamedTempFile::new_in(
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new(".")),
+                )?;
+                serde_json::to_writer_pretty(&mut file, &snapshot)?;
+                file.flush()?;
+                file.persist(path)?;
+                Ok(())
+            })() {
+                eprintln!("Failed to persist provider version cache: {err:#}");
             }
         }
     }
@@ -205,12 +216,7 @@ impl ProviderVersionChecker {
             .await
             .with_context(|| format!("Failed to parse GitHub release for {owner}/{repo}"))?;
 
-        let version_str = release
-            .tag_name
-            .trim()
-            .trim_start_matches('v')
-            .trim_start_matches('V');
-        let parsed = SemVer::parse(version_str).ok_or_else(|| {
+        let parsed = parse_github_tag(owner, repo, &release.tag_name).ok_or_else(|| {
             anyhow!(
                 "Invalid semver '{}' from GitHub release {owner}/{repo}",
                 release.tag_name
@@ -236,6 +242,33 @@ impl ProviderVersionChecker {
             published_at,
             is_prerelease: is_pre,
         })
+    }
+}
+
+fn parse_github_tag(owner: &str, repo: &str, tag: &str) -> Option<SemVer> {
+    let tag = tag.trim();
+    let tag = if (owner, repo) == ("openai", "codex") {
+        tag.strip_prefix("rust-").unwrap_or(tag)
+    } else {
+        tag
+    };
+    SemVer::parse(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_codex_rust_release_tags() {
+        assert_eq!(
+            parse_github_tag("openai", "codex", "rust-v0.172.0")
+                .unwrap()
+                .to_string(),
+            "0.172.0"
+        );
+        assert!(parse_github_tag("other", "repo", "rust-v0.172.0").is_none());
+        assert!(parse_github_tag("other", "repo", "v0.172.0").is_some());
     }
 }
 

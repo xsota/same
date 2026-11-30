@@ -97,6 +97,8 @@ impl SameAppView {
     pub(super) fn on_provider_context_changed(&mut self) {
         self.provider_updates.context_generation =
             self.provider_updates.context_generation.wrapping_add(1);
+        self.provider_updates.states.clear();
+        self.provider_updates.expanded_logs.clear();
         self.check_provider_updates(false);
     }
 
@@ -183,6 +185,7 @@ impl SameAppView {
     pub(super) fn update_provider_cli(&mut self, provider: ProviderConfig) {
         let lang = self.config.language;
         let aliases = self.provider_aliases(&provider);
+        let providers = self.config.providers.clone();
         let mut affected_ids: Vec<String> = vec![provider.id.clone()];
         affected_ids.extend(aliases.iter().map(|a| a.id.clone()));
         if affected_ids
@@ -233,7 +236,7 @@ impl SameAppView {
 
         self.rt.spawn(async move {
             let result = update_mgr
-                .update_provider(&provider, &aliases, &agent_mgr, pref, &cwd, cache_ttl)
+                .update_provider(&provider, &providers, &agent_mgr, pref, &cwd, cache_ttl)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiAsyncMsg::ProviderUpdated {
@@ -332,13 +335,19 @@ impl SameAppView {
         &mut self,
         context_generation: u64,
         provider_id: String,
-        affected_ids: Vec<String>,
+        mut affected_ids: Vec<String>,
         result: Result<ProviderUpdateOutcome, String>,
     ) {
         for id in &affected_ids {
             self.provider_updates.updating_ids.remove(id);
         }
-        self.provider_updates.updating_ids.remove(&provider_id);
+        if let Ok(outcome) = &result {
+            for id in &outcome.affected_ids {
+                if !affected_ids.contains(id) && !self.provider_updates.updating_ids.contains(id) {
+                    affected_ids.push(id.clone());
+                }
+            }
+        }
         let lang = self.config.language;
         let pname = self.provider_name(&provider_id);
 
@@ -451,10 +460,9 @@ impl SameAppView {
                                 "{pname} のアップデートに失敗しました: {}",
                                 err_msg.unwrap_or_default()
                             ),
-                            Language::En => format!(
-                                "Failed to update {pname}: {}",
-                                err_msg.unwrap_or_default()
-                            ),
+                            Language::En => {
+                                format!("Failed to update {pname}: {}", err_msg.unwrap_or_default())
+                            }
                         },
                     ));
                 }
@@ -785,6 +793,8 @@ impl SameAppView {
                 status,
                 ProviderUpdateStatus::UpdateAvailable
                     | ProviderUpdateStatus::UpdateFailed
+                    | ProviderUpdateStatus::CheckFailed
+                    | ProviderUpdateStatus::CompatibilityUnknown
                     | ProviderUpdateStatus::Incompatible
                     | ProviderUpdateStatus::UpToDate
             );

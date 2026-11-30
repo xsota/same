@@ -6727,6 +6727,7 @@ impl SameAppView {
                                             this.focus_settings_root = true;
                                             this.save_config();
                                             this.refresh_provider_checks();
+                                            this.on_provider_context_changed();
                                             this.invalidate_and_refresh_quotas(Some(&pid_save));
                                             cx.notify();
                                         })),

@@ -6,7 +6,7 @@ use crate::discovery::Discovered;
 use crate::manager::{AgentManager, ProviderCheckResult};
 use crate::provider_updates::checker::ProviderVersionChecker;
 use crate::provider_updates::compatibility::ProviderCompatibilityChecker;
-use crate::provider_updates::detector::ProviderInstallationDetector;
+use crate::provider_updates::detector::{executable_identity, ProviderInstallationDetector};
 use crate::provider_updates::spec::{installation_key, resolve_spec, resolve_update_command};
 use crate::provider_updates::updater::ProviderUpdater;
 use anyhow::{bail, Result};
@@ -36,6 +36,7 @@ pub struct ProviderUpdateOutcome {
     /// is confirmed to match the latest upstream release). `false` means the
     /// command succeeded but the result could not be confirmed.
     pub verified: bool,
+    pub affected_ids: Vec<String>,
 }
 
 /// Coordinates installation detection, version checking, compatibility checks,
@@ -167,19 +168,31 @@ impl ProviderUpdateManager {
     /// and active-session protection, then restarts idle provider processes and
     /// re-detects version, auth, capabilities, and models.
     ///
-    /// `aliases` are other configured providers that run the same CLI
-    /// installation; they are protected and restarted together.
+    /// Other configured providers sharing this CLI are protected and restarted together.
     pub async fn update_provider(
         &self,
         provider: &ProviderConfig,
-        aliases: &[ProviderConfig],
+        other_providers: &[ProviderConfig],
         agent_manager: &AgentManager,
         exec: ExecPreference,
         cwd: &Path,
         cache_ttl_minutes: u64,
     ) -> Result<ProviderUpdateOutcome> {
-        let mut affected: Vec<&ProviderConfig> = vec![provider];
-        affected.extend(aliases.iter().filter(|a| a.id != provider.id));
+        let target = resolve_target(exec, cwd).await;
+        let identity = executable_identity(provider, &target, cwd).await;
+        let key = installation_key(&provider.command);
+        let mut affected = vec![provider];
+        for other in other_providers
+            .iter()
+            .filter(|other| other.id != provider.id)
+        {
+            if installation_key(&other.command) == key
+                || (identity.is_some()
+                    && executable_identity(other, &target, cwd).await == identity)
+            {
+                affected.push(other);
+            }
+        }
         let affected_ids: Vec<String> = affected.iter().map(|p| p.id.clone()).collect();
 
         // Guard 1: atomically reserve every alias of this installation against
@@ -202,7 +215,6 @@ impl ProviderUpdateManager {
 
         // Re-detect installation right before updating so we always respect the
         // current installation method.
-        let target = resolve_target(exec, cwd).await;
         let installation = self.detector.detect(provider, &target, cwd).await;
         if !installation.installed {
             bail!("'{}' is not installed in {}.", provider.name, target.label());
@@ -328,6 +340,7 @@ impl ProviderUpdateManager {
             previous_version,
             version_changed,
             verified,
+            affected_ids,
         })
     }
 }

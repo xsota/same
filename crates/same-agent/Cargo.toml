@@ -16,3 +16,4 @@ same-acp.workspace = true
 same-mcp.workspace = true
 similar = "2.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"
