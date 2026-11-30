@@ -97,18 +97,55 @@ impl ProviderInstallationDetector {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExecutableIdentity {
+    target: ExecTarget,
+    launcher: String,
+    resolved: String,
+}
+
+impl ExecutableIdentity {
+    pub(crate) fn new(target: ExecTarget, launcher: String, resolved: String) -> Self {
+        Self {
+            target,
+            launcher,
+            resolved,
+        }
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.target == other.target
+            && (self.launcher == other.launcher
+                || self.resolved == other.resolved
+                || self.launcher == other.resolved
+                || self.resolved == other.launcher)
+    }
+}
+
 /// Resolves the active executable without invoking its CLI.
 pub(crate) async fn executable_identity(
     provider: &ProviderConfig,
     target: &ExecTarget,
     cwd: &Path,
-) -> Option<String> {
+) -> Option<ExecutableIdentity> {
     let path = locate_executables(provider, target, cwd)
         .await
         .into_iter()
         .next()?;
-    let canonical = resolve_symlink_path(&path, target, cwd, &provider.env).await;
-    Some(canonical.unwrap_or(path))
+    let launcher = match target {
+        ExecTarget::Wsl { .. } if !path.starts_with('/') => {
+            format!(
+                "{}/{}",
+                target.to_target_path(cwd).trim_end_matches('/'),
+                path
+            )
+        }
+        _ => path,
+    };
+    let resolved = resolve_symlink_path(&launcher, target, cwd, &provider.env)
+        .await
+        .unwrap_or_else(|| launcher.clone());
+    Some(ExecutableIdentity::new(target.clone(), launcher, resolved))
 }
 
 /// Locates all matching executables on PATH in the target environment.

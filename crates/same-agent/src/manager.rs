@@ -6,7 +6,7 @@ use crate::codex::{run_codex_turn, CodexPool, CodexTurnRequest};
 use crate::diff;
 use crate::permissions::{mode_of, Answers, AutoAllow, InputResponders, ModeStore, PermissionGate};
 use crate::process::IDLE_TIMEOUT;
-use crate::provider_updates::detector::executable_identity;
+use crate::provider_updates::detector::{executable_identity, ExecutableIdentity};
 use anyhow::{Context, Result};
 use same_acp::exec::{
     self, build_command, build_console_command, resolve_target, ConsoleScript, ExecPreference,
@@ -370,8 +370,8 @@ pub struct AgentManager {
 struct ActiveSessionState {
     sessions: HashMap<String, String>,
     updating_providers: HashSet<String>,
-    running_executables: HashMap<String, (ExecTarget, String)>,
-    updating_executables: Vec<(ExecTarget, String)>,
+    running_executables: HashMap<String, ExecutableIdentity>,
+    updating_executables: Vec<ExecutableIdentity>,
 }
 
 /// Exclusive reservation held while a provider CLI is being updated and its
@@ -380,7 +380,7 @@ struct ActiveSessionState {
 pub struct ProviderUpdateGuard {
     active_state: Arc<std::sync::Mutex<ActiveSessionState>>,
     provider_ids: Vec<String>,
-    executable: Option<(ExecTarget, String)>,
+    executable: Option<ExecutableIdentity>,
 }
 
 impl Drop for ProviderUpdateGuard {
@@ -570,7 +570,7 @@ impl AgentManager {
     pub(crate) fn reserve_provider_update(
         &self,
         provider_ids: &[String],
-        executable: Option<(ExecTarget, String)>,
+        executable: Option<ExecutableIdentity>,
     ) -> Result<ProviderUpdateGuard> {
         let mut ids = provider_ids.to_vec();
         ids.sort();
@@ -581,9 +581,12 @@ impl AgentManager {
             .iter()
             .filter(|(session, pid)| {
                 ids.contains(pid)
-                    || executable
-                        .as_ref()
-                        .is_some_and(|exe| state.running_executables.get(*session) == Some(exe))
+                    || executable.as_ref().is_some_and(|exe| {
+                        state
+                            .running_executables
+                            .get(*session)
+                            .is_some_and(|active| exe.matches(active))
+                    })
             })
             .count();
         if active_count > 0 {
@@ -596,7 +599,11 @@ impl AgentManager {
             anyhow::bail!("An update for provider '{busy}' is already in progress.");
         }
         if let Some(executable) = &executable {
-            if state.updating_executables.contains(executable) {
+            if state
+                .updating_executables
+                .iter()
+                .any(|entry| entry.matches(executable))
+            {
                 anyhow::bail!("An update for this CLI installation is already in progress.");
             }
             state.updating_executables.push(executable.clone());
@@ -1494,7 +1501,7 @@ impl AgentManager {
 
             let mut req = req;
             req.mode = effective_mode;
-            let target = tokio::select! {
+            let (target, executable) = tokio::select! {
                 _ = &mut cancel_rx => {
                     manager.cancellers.lock().await.remove(&sid);
                     manager.events.publish(SameEvent::SessionCancelled {
@@ -1506,14 +1513,16 @@ impl AgentManager {
                     });
                     return;
                 }
-                t = resolve_target(req.exec, &req.cwd) => t,
+                result = async {
+                    let target = resolve_target(req.exec, &req.cwd).await;
+                    let executable = executable_identity(&req.provider, &target, &req.cwd).await;
+                    (target, executable)
+                } => result,
             };
 
-            let executable = executable_identity(&req.provider, &target, &req.cwd).await;
-            let blocked = executable.is_some_and(|path| {
-                let executable = (target.clone(), path);
+            let blocked = executable.is_some_and(|executable| {
                 let mut state = manager.active_state.lock().unwrap();
-                if state.updating_executables.contains(&executable) {
+                if state.updating_executables.iter().any(|entry| entry.matches(&executable)) {
                     return true;
                 }
                 state.running_executables.insert(sid.clone(), executable);
@@ -2910,7 +2919,11 @@ mod tests {
     #[tokio::test]
     async fn update_reservation_blocks_running_cli_from_another_provider() {
         let manager = AgentManager::new(EventBus::new(16), tokio::runtime::Handle::current());
-        let executable = (ExecTarget::Host, "/shared/tools/cli".to_string());
+        let executable = ExecutableIdentity::new(
+            ExecTarget::Host,
+            "/shared/tools/cli".into(),
+            "/versions/v1/cli".into(),
+        );
         {
             let mut state = manager.active_state.lock().unwrap();
             state
@@ -2927,7 +2940,21 @@ mod tests {
         assert!(manager
             .reserve_provider_update(
                 &providers,
-                Some((ExecTarget::Host, "/other/tools/cli".to_string()))
+                Some(ExecutableIdentity::new(
+                    ExecTarget::Host,
+                    "/shared/tools/cli".into(),
+                    "/versions/v2/cli".into(),
+                ))
+            )
+            .is_err());
+        assert!(manager
+            .reserve_provider_update(
+                &providers,
+                Some(ExecutableIdentity::new(
+                    ExecTarget::Host,
+                    "/other/tools/cli".into(),
+                    "/other/tools/cli".into(),
+                ))
             )
             .is_ok());
     }

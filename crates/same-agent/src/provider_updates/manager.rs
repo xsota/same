@@ -185,10 +185,16 @@ impl ProviderUpdateManager {
             .iter()
             .filter(|other| other.id != provider.id)
         {
-            if installation_key(&other.command) == key
-                || (identity.is_some()
-                    && executable_identity(other, &target, cwd).await == identity)
-            {
+            let same_cli = if installation_key(&other.command) == key {
+                true
+            } else if let Some(identity) = &identity {
+                executable_identity(other, &target, cwd)
+                    .await
+                    .is_some_and(|other| identity.matches(&other))
+            } else {
+                false
+            };
+            if same_cli {
                 affected.push(other);
             }
         }
@@ -197,9 +203,7 @@ impl ProviderUpdateManager {
         // Guard 1: atomically reserve every alias of this installation against
         // new prompt turns and active sessions in `AgentManager`, holding the
         // reservation until the update command and idle restarts both finish.
-        let executable = identity.map(|path| (target.clone(), path));
-        let update_reservation =
-            agent_manager.reserve_provider_update(&affected_ids, executable)?;
+        let update_reservation = agent_manager.reserve_provider_update(&affected_ids, identity)?;
 
         // Guard 2: prevent duplicate concurrent updates of the same installation.
         let inflight_key = installation_key(&provider.command);
