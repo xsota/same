@@ -28,10 +28,11 @@ pub use mcp::{
 pub use models::*;
 pub use memory::{
     build_memory_snippet, escape_like_pattern, same_memory_system_skill_md, sanitize_fts5_query,
-    MemoryApprovalStatus, MemoryCategory, MemoryContextBuilder, MemoryInjectionOptions,
-    MemoryInjectionPayload, MemoryItem, MemoryScope, MemorySearchHit, MemorySearchQuery,
-    MemorySourceKind, MemoryStatus, DEFAULT_MEMORY_INJECT_BUDGET_TOKENS,
-    MAX_MEMORY_INJECT_BUDGET_TOKENS, MIN_MEMORY_INJECT_BUDGET_TOKENS,
+    tool_output_contains_personal_memory, MemoryApprovalStatus, MemoryCategory,
+    MemoryContextBuilder, MemoryInjectionOptions, MemoryInjectionPayload, MemoryItem, MemoryScope,
+    MemorySearchHit, MemorySearchQuery, MemorySourceKind, MemoryStatus,
+    DEFAULT_MEMORY_INJECT_BUDGET_TOKENS, MAX_MEMORY_INJECT_BUDGET_TOKENS,
+    MIN_MEMORY_INJECT_BUDGET_TOKENS,
 };
 pub use skills::{
     EffectiveSkillState, ExternalSkill, ImportCandidate, ImportConflictPolicy, ImportPreview,

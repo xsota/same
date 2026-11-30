@@ -3678,33 +3678,41 @@ impl SameAppView {
                 session_id,
                 tool_call,
             } => {
-                let completed_memory_tool = tool_call.status == ToolCallStatus::Completed
+                let incoming_completed_memory_tool = tool_call.status == ToolCallStatus::Completed
                     && (tool_call.title.contains("memory_propose")
                         || tool_call.title.contains("memory_update_propose"));
                 let Some(draft) = self.live_drafts.get_mut(&session_id) else {
-                    if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
+                    if incoming_completed_memory_tool
+                        && self.is_viewing_section(SettingsSection::Memory)
+                    {
                         self.refresh_memory_state(cx);
                         return (true, false);
                     }
                     return (false, false);
                 };
-                if let Some(existing) = draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id) {
-                    if !tool_call.title.is_empty() {
-                        existing.title = tool_call.title;
-                    }
-                    if tool_call.kind.is_some() {
-                        existing.kind = tool_call.kind;
-                    }
-                    existing.status = tool_call.status;
-                    if tool_call.input.is_some() {
-                        existing.input = tool_call.input;
-                    }
-                    if tool_call.output.is_some() {
-                        existing.output = tool_call.output;
-                    }
-                } else {
-                    draft.tool_calls.push(tool_call);
-                }
+                let completed_memory_tool =
+                    if let Some(existing) = draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
+                    {
+                        if !tool_call.title.is_empty() {
+                            existing.title = tool_call.title;
+                        }
+                        if tool_call.kind.is_some() {
+                            existing.kind = tool_call.kind;
+                        }
+                        existing.status = tool_call.status;
+                        if tool_call.input.is_some() {
+                            existing.input = tool_call.input;
+                        }
+                        if tool_call.output.is_some() {
+                            existing.output = tool_call.output;
+                        }
+                        existing.status == ToolCallStatus::Completed
+                            && (existing.title.contains("memory_propose")
+                                || existing.title.contains("memory_update_propose"))
+                    } else {
+                        draft.tool_calls.push(tool_call);
+                        incoming_completed_memory_tool
+                    };
                 let mut changed = false;
                 if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
@@ -4545,10 +4553,10 @@ impl SameAppView {
                     }
                     let mut cloned = m.clone();
                     for tc in &mut cloned.tool_calls {
-                        let mentions_personal = tc.output.as_deref().is_some_and(|out| {
-                            out.contains("\"scope\": \"personal\"")
-                                || out.contains("\"scope\":\"personal\"")
-                        });
+                        let mentions_personal = tc
+                            .output
+                            .as_deref()
+                            .is_some_and(same_core::tool_output_contains_personal_memory);
                         if mentions_personal {
                             tc.output = Some(
                                 "[Global Memory tool output omitted: Global Memory is disabled for this project]"

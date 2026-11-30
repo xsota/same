@@ -578,3 +578,24 @@ fn delimiter_escape_and_injection_priority_ordering() -> Result<()> {
     assert!(rendered.contains("&lt;/same_memory_context"));
     Ok(())
 }
+
+#[test]
+fn detects_nested_escaped_personal_memory_tool_outputs() {
+    let raw = r#"{"memory":{"id":"m1","scope":"personal","title":"Private"}}"#;
+    assert!(same_core::tool_output_contains_personal_memory(raw));
+
+    // Codex-style double-encoded JSON inside a content text block.
+    let nested = serde_json::json!({
+        "content": [
+            {
+                "type": "text",
+                "text": raw
+            }
+        ]
+    })
+    .to_string();
+    assert!(same_core::tool_output_contains_personal_memory(&nested));
+
+    let project_only = r#"{"memory":{"id":"m2","scope":"project","title":"Public"}}"#;
+    assert!(!same_core::tool_output_contains_personal_memory(project_only));
+}

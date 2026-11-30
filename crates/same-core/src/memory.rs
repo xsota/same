@@ -776,6 +776,52 @@ pub fn build_memory_snippet(content: &str, query: &str, max_chars: usize) -> Str
     truncate_chars(&clean, max_chars)
 }
 
+/// Returns true if a serialized tool output (raw JSON or nested/escaped JSON text
+/// such as Codex MCP tool wrappers) contains a Personal/Global Memory payload.
+pub fn tool_output_contains_personal_memory(output: &str) -> bool {
+    if output.contains("\"scope\": \"personal\"")
+        || output.contains("\"scope\":\"personal\"")
+        || output.contains("\\\"scope\\\": \\\"personal\\\"")
+        || output.contains("\\\"scope\\\":\\\"personal\\\"")
+    {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(output) {
+        return json_value_contains_personal_scope(&val, 0);
+    }
+    false
+}
+
+fn json_value_contains_personal_scope(val: &serde_json::Value, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            if map.get("scope").and_then(serde_json::Value::as_str) == Some("personal") {
+                return true;
+            }
+            map.values()
+                .any(|v| json_value_contains_personal_scope(v, depth + 1))
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_value_contains_personal_scope(v, depth + 1)),
+        serde_json::Value::String(s) => {
+            if s.contains("\"scope\": \"personal\"") || s.contains("\"scope\":\"personal\"") {
+                return true;
+            }
+            if s.trim_start().starts_with('{') || s.trim_start().starts_with('[') {
+                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(s) {
+                    return json_value_contains_personal_scope(&inner, depth + 1);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Neutralizes literal `<same_memory_context` / `</same_memory_context` delimiter tags
 /// inside stored memory text so an entry can never prematurely close the untrusted data block.
 fn escape_memory_context_delimiters(input: &str) -> String {
