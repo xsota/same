@@ -440,6 +440,7 @@ fn execute_native_tool_blocking(
                 category,
                 status: MemoryStatus::Active,
                 limit,
+                match_redacted_only: true,
             };
             match storage.search_memories(&search_query) {
                 Ok(hits) => {
@@ -500,15 +501,20 @@ fn execute_native_tool_blocking(
                 policy.project_id.as_deref(),
                 policy.allow_personal_read,
             ) {
-                Ok(Some(item)) => (
-                    ok_json(json!({
-                        "trust_notice": TRUST_NOTICE,
-                        "memory": memory_detail_json(&item),
-                    })),
-                    "ok",
-                    None,
-                ),
-                Ok(None) => {
+                Ok(Some(item))
+                    if item.status == MemoryStatus::Active
+                        && item.approval_status == same_core::MemoryApprovalStatus::Approved =>
+                {
+                    (
+                        ok_json(json!({
+                            "trust_notice": TRUST_NOTICE,
+                            "memory": memory_detail_json(&item),
+                        })),
+                        "ok",
+                        None,
+                    )
+                }
+                Ok(_) => {
                     let msg = format!(
                         "Memory '{memory_id}' not found in the active project scope"
                     );

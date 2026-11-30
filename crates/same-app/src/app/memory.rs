@@ -24,6 +24,7 @@ pub(super) struct MemoryUiState {
     pub(super) status_filter: MemoryStatus,
     pub(super) category_filter: Option<MemoryCategory>,
     pub(super) search_input: Entity<InputState>,
+    pub(super) last_search_query: String,
     pub(super) mode: MemoryPanelMode,
 
     // Create / Edit form
@@ -64,6 +65,7 @@ impl MemoryUiState {
             status_filter: MemoryStatus::Active,
             category_filter: None,
             search_input,
+            last_search_query: String::new(),
             mode: MemoryPanelMode::Detail,
             editing_id: None,
             editing_revision: 1,
@@ -91,37 +93,19 @@ impl SameAppView {
     }
 
     pub(super) fn refresh_memory_state_on_open(&mut self) {
-        let project_id = self.memory_viewing_project_id();
-        self.memory_ui.viewing_project_id = project_id.clone();
         self.memory_ui.mode = MemoryPanelMode::Detail;
         self.memory_ui.form_error = None;
-        self.memory_ui.pending_proposals_count = self
-            .storage
-            .count_pending_memory_proposals(project_id.as_deref())
-            .unwrap_or(0);
-        self.memory_ui.items = self
-            .storage
-            .list_memories(
-                self.memory_ui.scope_filter,
-                project_id.as_deref(),
-                Some(self.memory_ui.status_filter),
-                self.memory_ui.category_filter,
-                false,
-                200,
-            )
-            .unwrap_or_default();
-        if self
-            .memory_ui
-            .selected_id
-            .as_deref()
-            .is_none_or(|id| !self.memory_ui.items.iter().any(|m| m.id == id))
-        {
-            self.memory_ui.selected_id = self.memory_ui.items.first().map(|m| m.id.clone());
-        }
-        self.refresh_selected_memory_details();
+        let query = self.memory_ui.last_search_query.clone();
+        self.refresh_memory_state_with_query(&query);
     }
 
     pub(super) fn refresh_memory_state(&mut self, cx: &mut Context<Self>) {
+        let query_text = self.memory_ui.search_input.read(cx).value().to_string();
+        self.memory_ui.last_search_query = query_text.clone();
+        self.refresh_memory_state_with_query(&query_text);
+    }
+
+    fn refresh_memory_state_with_query(&mut self, query_text: &str) {
         let project_id = self.memory_viewing_project_id();
         self.memory_ui.viewing_project_id = project_id.clone();
         self.memory_ui.pending_proposals_count = self
@@ -129,7 +113,6 @@ impl SameAppView {
             .count_pending_memory_proposals(project_id.as_deref())
             .unwrap_or(0);
 
-        let query_text = self.memory_ui.search_input.read(cx).value().to_string();
         let trimmed = query_text.trim();
 
         let items = if !trimmed.is_empty() {
@@ -145,6 +128,7 @@ impl SameAppView {
                     category: self.memory_ui.category_filter,
                     status: self.memory_ui.status_filter,
                     limit: 100,
+                    match_redacted_only: false,
                 })
                 .map(|hits| hits.into_iter().map(|h| h.item).collect())
                 .unwrap_or_default()

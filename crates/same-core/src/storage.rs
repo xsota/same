@@ -2489,10 +2489,12 @@ impl Storage {
             "DELETE FROM memories_fts WHERE memory_id = ?1",
             params![item.id],
         )?;
-        let tags_text = item.tags.join(" ");
+        // Index redacted text so secrets stored in a memory cannot be probed via FTS5.
+        let clean = item.sanitized();
+        let tags_text = clean.tags.join(" ");
         tx.execute(
             "INSERT INTO memories_fts (memory_id, title, content, tags_text) VALUES (?1, ?2, ?3, ?4)",
-            params![item.id, item.title, item.content, tags_text],
+            params![clean.id, clean.title, clean.content, tags_text],
         )?;
         Ok(())
     }
@@ -2880,16 +2882,37 @@ impl Storage {
 
         let mut hits: Vec<MemorySearchHit> = scored
             .into_values()
-            .map(|(item, mut score)| {
+            .filter_map(|(item, mut score)| {
+                if query.match_redacted_only {
+                    // Prevent credential-probing oracle: ensure at least one search term
+                    // matches the redacted representation (not just raw secret text).
+                    let clean = item.sanitized();
+                    let hay_title = clean.title.to_lowercase();
+                    let hay_content = clean.content.to_lowercase();
+                    let hay_tags = clean.tags.join(" ").to_lowercase();
+                    let matches_redacted = hay_title.contains(&lower_q)
+                        || hay_content.contains(&lower_q)
+                        || hay_tags.contains(&lower_q)
+                        || trimmed.split_whitespace().any(|tok| {
+                            let lt = tok.trim_matches('"').to_lowercase();
+                            !lt.is_empty()
+                                && (hay_title.contains(&lt)
+                                    || hay_content.contains(&lt)
+                                    || hay_tags.contains(&lt))
+                        });
+                    if !matches_redacted {
+                        return None;
+                    }
+                }
                 if item.pinned {
                     score += 1.0;
                 }
                 let snippet = build_memory_snippet(&item.content, trimmed, 200);
-                MemorySearchHit {
+                Some(MemorySearchHit {
                     item,
                     score,
                     snippet,
-                }
+                })
             })
             .collect();
         hits.sort_by(|a, b| {
@@ -3150,10 +3173,14 @@ impl Storage {
         let item = Self::get_memory_tx(&tx, id)?
             .ok_or_else(|| anyhow::anyhow!("Memory '{id}' not found"))?;
         Self::verify_memory_boundary(&item, expected_project_id, allow_personal)?;
-        tx.execute(
-            "UPDATE memories SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, if pinned { 1 } else { 0 }, Utc::now().to_rfc3339()],
-        )?;
+        if item.pinned != pinned {
+            // Bump revision so pending update proposals based on the old pin state
+            // cannot silently revert the user's explicit pin change.
+            tx.execute(
+                "UPDATE memories SET pinned = ?2, revision = revision + 1, updated_at = ?3 WHERE id = ?1",
+                params![id, if pinned { 1 } else { 0 }, Utc::now().to_rfc3339()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

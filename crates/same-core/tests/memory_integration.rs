@@ -437,3 +437,76 @@ fn deleted_target_rejects_pending_update_proposal_and_project_delete_cleans_fts(
     assert!(hits.is_empty());
     Ok(())
 }
+
+#[test]
+fn provider_search_does_not_leak_redacted_secrets_and_pin_bumps_revision() -> Result<()> {
+    let (storage, p1, _p2) = setup_two_projects()?;
+
+    let m = MemoryItem::new_user_active(
+        MemoryScope::Project,
+        Some(p1.clone()),
+        MemoryCategory::Rule,
+        "Auth token note".into(),
+        "Token sk-1234567890abcdef1234567890abcdef should never be searchable.".into(),
+        vec!["auth".into()],
+        None,
+        false,
+    );
+    storage.insert_memory(&m)?;
+
+    // Provider-facing redacted search must NOT match raw credential fragments.
+    let secret_hits = storage.search_memories(&MemorySearchQuery {
+        project_id: Some(p1.clone()),
+        query: "sk-1234567890abcdef1234567890abcdef".into(),
+        match_redacted_only: true,
+        ..Default::default()
+    })?;
+    assert!(secret_hits.is_empty(), "raw secret leaked via search hit");
+
+    // Non-secret terms in the same memory remain searchable.
+    let normal_hits = storage.search_memories(&MemorySearchQuery {
+        project_id: Some(p1.clone()),
+        query: "Auth".into(),
+        match_redacted_only: true,
+        ..Default::default()
+    })?;
+    assert_eq!(normal_hits.len(), 1);
+
+    // Pinning bumps revision so an outstanding update proposal cannot silently revert pin state.
+    let upd = storage.propose_memory_update(
+        &p1,
+        &m.id,
+        1,
+        MemoryCategory::Rule,
+        "Auth token note v2".into(),
+        "Updated body".into(),
+        vec!["auth".into()],
+        None,
+        false,
+    )?;
+    storage.set_memory_pinned(&m.id, Some(&p1), false, true)?;
+    let err = storage
+        .approve_memory_proposal(&upd.id, Some(&p1), false, None)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Revision conflict"),
+        "expected revision conflict after pin change, got: {err}"
+    );
+
+    // Global-only guidance mentions `include_personal: true` and does NOT advertise `memory_propose`.
+    let personal_only = MemoryContextBuilder::build_injection(
+        None,
+        &[],
+        &[],
+        &MemoryInjectionOptions {
+            budget_tokens: 1500,
+            include_personal: true,
+            native_mcp_enabled: true,
+            read_only: false,
+        },
+    );
+    let rendered = personal_only.rendered_prompt.expect("guidance");
+    assert!(rendered.contains("include_personal: true"));
+    assert!(!rendered.contains("call `memory_propose`"));
+    Ok(())
+}

@@ -397,6 +397,37 @@ async fn native_mcp_memory_tools_enforce_scope_redaction_and_read_only() {
         1
     );
 
+    // memory_get MUST reject pending proposals (not active/approved yet).
+    let pending_list = storage
+        .list_memories(
+            same_core::MemoryScope::Project,
+            Some(&p1.id),
+            Some(same_core::MemoryStatus::Proposed),
+            None,
+            false,
+            10,
+        )
+        .unwrap();
+    let mut get_prop_args = Map::new();
+    get_prop_args.insert("memory_id".into(), json!(pending_list[0].id));
+    let get_prop_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_get").with_arguments(get_prop_args))
+        .await
+        .unwrap();
+    assert_eq!(get_prop_res.is_error, Some(true));
+
+    // memory_search MUST NOT match raw redacted secret tokens.
+    let mut secret_search = Map::new();
+    secret_search.insert("query".into(), json!("sk-1234567890abcdef1234567890abcdef"));
+    let secret_search_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_search").with_arguments(secret_search))
+        .await
+        .unwrap();
+    let secret_search_text = serde_json::to_string(&secret_search_res).unwrap();
+    assert!(!secret_search_text.contains("Gateway architecture"));
+
     // memory_update_propose rejects stale expected_revision.
     let mut stale_upd = Map::new();
     stale_upd.insert("target_memory_id".into(), json!(m1.id));
