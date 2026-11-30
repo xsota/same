@@ -26,6 +26,12 @@ pub struct PromptMcpContext {
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
     pub quest_id: Option<String>,
+    /// Enable SAME Native MCP built-in tools (`memory_*`).
+    pub native_mcp_enabled: bool,
+    /// Enable Project Memory access via Native MCP (when false, external project MCP servers still work).
+    pub allow_project_memory: bool,
+    /// Explicitly allow Global/Personal Memory reads via Native MCP tools.
+    pub allow_personal_memory_read: bool,
 }
 
 impl std::fmt::Debug for PromptMcpContext {
@@ -35,6 +41,12 @@ impl std::fmt::Debug for PromptMcpContext {
             .field("workspace_id", &self.workspace_id)
             .field("project_id", &self.project_id)
             .field("quest_id", &self.quest_id)
+            .field("native_mcp_enabled", &self.native_mcp_enabled)
+            .field("allow_project_memory", &self.allow_project_memory)
+            .field(
+                "allow_personal_memory_read",
+                &self.allow_personal_memory_read,
+            )
             .finish()
     }
 }
@@ -43,9 +55,10 @@ impl std::fmt::Debug for PromptMcpContext {
 #[derive(Debug, Clone, Default)]
 pub struct McpDeliveryPlan {
     pub profile_id: Option<String>,
-    /// Deterministic hash of the resolved MCP policy + read-only flag.
+    /// Deterministic hash of the resolved MCP policy + native policy + read-only flag.
     pub mcp_hash: String,
     pub active_server_count: usize,
+    pub native_tools_enabled: bool,
     /// Args to pass to Claude Code (`--mcp-config <json> --strict-mcp-config`).
     pub claude_args: Vec<String>,
     /// `-c ...` config override args to pass to `codex app-server`.
@@ -73,6 +86,7 @@ impl McpDeliveryPlan {
             profile_id: None,
             mcp_hash: "ro-lockdown".to_string(),
             active_server_count: 0,
+            native_tools_enabled: false,
             claude_args: vec![
                 "--mcp-config".to_string(),
                 r#"{"mcpServers":{}}"#.to_string(),
@@ -187,13 +201,18 @@ pub async fn prepare_mcp_delivery(
         quest_id: ctx.quest_id.clone(),
         session_id: Some(session_id.to_string()),
         read_only,
+        native_mcp_enabled: ctx.native_mcp_enabled,
+        disable_project_memory: !ctx.allow_project_memory,
+        allow_personal_memory_read: ctx.allow_personal_memory_read,
+        native_role: same_mcp::NativeMcpRole::StandardSession,
     };
     let mut policy = resolve_mcp_policy(&ctx.storage, &scope_ctx)?;
     policy.agent_target = Some(same_mcp::encode_exec_target(target));
     let mcp_hash = policy.fingerprint();
     let active_server_count = policy.servers.len();
+    let native_tools_enabled = policy.native.has_any_tools(read_only);
 
-    if active_server_count == 0 {
+    if active_server_count == 0 && !native_tools_enabled {
         // Even with zero active MCP servers, in Read Only mode we explicitly
         // lock down native MCP configs so they cannot bypass Read Only.
         let claude_args = if read_only && provider.kind == ProviderKind::ClaudeCli {
@@ -215,6 +234,7 @@ pub async fn prepare_mcp_delivery(
             profile_id: None,
             mcp_hash,
             active_server_count: 0,
+            native_tools_enabled: false,
             claude_args,
             codex_args,
             acp_mcp_servers: Vec::new(),
@@ -319,6 +339,7 @@ pub async fn prepare_mcp_delivery(
         profile_id: Some(profile_id),
         mcp_hash,
         active_server_count,
+        native_tools_enabled,
         claude_args,
         codex_args,
         acp_mcp_servers,
@@ -383,6 +404,9 @@ mod tests {
             workspace_id: None,
             project_id: None,
             quest_id: None,
+            native_mcp_enabled: false,
+            allow_project_memory: false,
+            allow_personal_memory_read: false,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -448,6 +472,9 @@ mod tests {
             workspace_id: None,
             project_id: None,
             quest_id: None,
+            native_mcp_enabled: false,
+            allow_project_memory: false,
+            allow_personal_memory_read: false,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -502,5 +529,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.session_id.as_deref(), Some("s1"));
+    }
+
+    #[tokio::test]
+    async fn native_mcp_delivers_for_claude_codex_acp_and_invalidates_on_project_switch() {
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+
+        // Zero external MCP servers, Native MCP enabled for Project A.
+        let ctx_a = PromptMcpContext {
+            storage: storage.clone(),
+            db_path: PathBuf::from("/tmp/test.db"),
+            workspace_id: Some("ws1".into()),
+            project_id: Some("proj-a".into()),
+            quest_id: None,
+            native_mcp_enabled: true,
+            allow_project_memory: true,
+            allow_personal_memory_read: false,
+        };
+        let ctx_b = PromptMcpContext {
+            project_id: Some("proj-b".into()),
+            ..ctx_a.clone()
+        };
+
+        let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
+        let codex = mock_codex_provider("[]");
+        let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
+
+        let plan_claude_a =
+            prepare_mcp_delivery(&ctx_a, &claude, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
+                .await
+                .unwrap();
+        assert_eq!(plan_claude_a.active_server_count, 0);
+        assert!(plan_claude_a.native_tools_enabled);
+        assert!(plan_claude_a.profile_id.is_some());
+        assert!(plan_claude_a.claude_args.contains(&"--mcp-config".to_string()));
+        assert!(plan_claude_a.claude_args.contains(&"--strict-mcp-config".to_string()));
+
+        let plan_codex_a =
+            prepare_mcp_delivery(&ctx_a, &codex, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
+                .await
+                .unwrap();
+        assert!(plan_codex_a.native_tools_enabled);
+        assert!(plan_codex_a
+            .codex_args
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.same_mcp_gateway=")));
+
+        let plan_acp_a =
+            prepare_mcp_delivery(&ctx_a, &acp, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
+                .await
+                .unwrap();
+        assert!(plan_acp_a.native_tools_enabled);
+        assert_eq!(plan_acp_a.acp_mcp_servers.len(), 1);
+        assert_eq!(plan_acp_a.acp_mcp_servers[0].name, "same");
+
+        // Switching project MUST produce a different mcp_hash & profile_id so pooled
+        // provider processes never reuse Project A's MCP policy for Project B.
+        let plan_acp_b =
+            prepare_mcp_delivery(&ctx_b, &acp, "s1", Path::new("/tmp"), false, &ExecTarget::Host)
+                .await
+                .unwrap();
+        assert_ne!(plan_acp_a.mcp_hash, plan_acp_b.mcp_hash);
+        assert_ne!(plan_acp_a.profile_id, plan_acp_b.profile_id);
     }
 }

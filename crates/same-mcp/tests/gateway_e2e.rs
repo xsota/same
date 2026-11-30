@@ -250,3 +250,223 @@ async fn gateway_aggregates_routes_isolates_and_enforces_read_only() {
     let _ = ro_server_handle.await;
     ro_gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn native_mcp_memory_tools_enforce_scope_redaction_and_read_only() {
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let ws = storage.ensure_default_workspace().unwrap();
+    let p1 = storage
+        .ensure_project_for_path(&ws.id, &PathBuf::from("/tmp/native-mcp-p1"))
+        .unwrap();
+    let p2 = storage
+        .ensure_project_for_path(&ws.id, &PathBuf::from("/tmp/native-mcp-p2"))
+        .unwrap();
+
+    let m1 = same_core::MemoryItem::new_user_active(
+        same_core::MemoryScope::Project,
+        Some(p1.id.clone()),
+        same_core::MemoryCategory::Decision,
+        "Gateway architecture".into(),
+        "Use rmcp with secret token sk-1234567890abcdef1234567890abcdef redacted.".into(),
+        vec!["mcp".into()],
+        None,
+        true,
+    );
+    let m2 = same_core::MemoryItem::new_user_active(
+        same_core::MemoryScope::Project,
+        Some(p2.id.clone()),
+        same_core::MemoryCategory::Decision,
+        "Project 2 secret".into(),
+        "Belongs strictly to project 2.".into(),
+        vec![],
+        None,
+        true,
+    );
+    let personal = same_core::MemoryItem::new_user_active(
+        same_core::MemoryScope::Personal,
+        None,
+        same_core::MemoryCategory::Preference,
+        "Personal note".into(),
+        "Private personal preference.".into(),
+        vec![],
+        None,
+        true,
+    );
+    storage.insert_memory(&m1).unwrap();
+    storage.insert_memory(&m2).unwrap();
+    storage.insert_memory(&personal).unwrap();
+
+    // 0 external servers, Native MCP enabled for Project 1, personal read disabled.
+    let policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            project_id: Some(p1.id.clone()),
+            session_id: Some("sess-native-1".into()),
+            read_only: false,
+            native_mcp_enabled: true,
+            allow_personal_memory_read: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(policy.servers.is_empty());
+    assert!(policy.native.has_any_tools(false));
+
+    let gateway = McpGatewayServer::new(
+        "prof-native".into(),
+        Some("sess-native-1".into()),
+        policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn({
+        let gw = gateway.clone();
+        async move {
+            let running = gw.serve(server_io).await.unwrap();
+            let _ = running.waiting().await;
+        }
+    });
+
+    let client = TestClient.serve(client_io).await.unwrap();
+    let tools = client.peer().list_all_tools().await.unwrap();
+    let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+    for expected in [
+        "memory_list",
+        "memory_search",
+        "memory_get",
+        "memory_propose",
+        "memory_update_propose",
+    ] {
+        assert!(names.contains(&expected.to_string()), "missing {expected} in {names:?}");
+    }
+
+    // memory_get returns m1 with secret redacted and trust_notice.
+    let mut get_args = Map::new();
+    get_args.insert("memory_id".into(), json!(m1.id));
+    let get_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_get").with_arguments(get_args))
+        .await
+        .unwrap();
+    assert_ne!(get_res.is_error, Some(true));
+    let get_text = serde_json::to_string(&get_res).unwrap();
+    assert!(get_text.contains("Gateway architecture"));
+    assert!(!get_text.contains("sk-1234567890abcdef1234567890abcdef"));
+    assert!(get_text.contains("trust_notice"));
+
+    // Cross-project memory_get is denied!
+    let mut foreign_args = Map::new();
+    foreign_args.insert("memory_id".into(), json!(m2.id));
+    let foreign_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_get").with_arguments(foreign_args))
+        .await
+        .unwrap();
+    assert_eq!(foreign_res.is_error, Some(true));
+
+    // Personal memory is NOT returned even when caller asks for include_personal=true.
+    let mut search_args = Map::new();
+    search_args.insert("query".into(), json!("personal"));
+    search_args.insert("include_personal".into(), json!(true));
+    let search_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_search").with_arguments(search_args))
+        .await
+        .unwrap();
+    let search_text = serde_json::to_string(&search_res).unwrap();
+    assert!(!search_text.contains("Private personal preference"));
+
+    // memory_propose queues a pending AI proposal (not active).
+    let mut prop_args = Map::new();
+    prop_args.insert("title".into(), json!("Proposed lesson"));
+    prop_args.insert("content".into(), json!("Always validate revisions."));
+    prop_args.insert("category".into(), json!("lesson"));
+    let prop_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_propose").with_arguments(prop_args))
+        .await
+        .unwrap();
+    assert_ne!(prop_res.is_error, Some(true));
+    assert_eq!(
+        storage
+            .count_pending_memory_proposals(Some(&p1.id))
+            .unwrap(),
+        1
+    );
+
+    // memory_update_propose rejects stale expected_revision.
+    let mut stale_upd = Map::new();
+    stale_upd.insert("target_memory_id".into(), json!(m1.id));
+    stale_upd.insert("expected_revision".into(), json!(99));
+    stale_upd.insert("title".into(), json!("Updated"));
+    stale_upd.insert("content".into(), json!("Updated body"));
+    let stale_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_update_propose").with_arguments(stale_upd))
+        .await
+        .unwrap();
+    assert_eq!(stale_res.is_error, Some(true));
+
+    client.cancel().await.unwrap();
+    let _ = server_handle.await;
+    gateway.shutdown().await;
+
+    // Read Only mode: read tools remain exposed, write/propose tools are hidden and denied.
+    let ro_policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            project_id: Some(p1.id.clone()),
+            session_id: Some("sess-native-ro".into()),
+            read_only: true,
+            native_mcp_enabled: true,
+            allow_personal_memory_read: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ro_gw = McpGatewayServer::new(
+        "prof-native-ro".into(),
+        Some("sess-native-ro".into()),
+        ro_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+    let (ro_c_io, ro_s_io) = tokio::io::duplex(64 * 1024);
+    let ro_handle = tokio::spawn({
+        let gw = ro_gw.clone();
+        async move {
+            let running = gw.serve(ro_s_io).await.unwrap();
+            let _ = running.waiting().await;
+        }
+    });
+    let ro_client = TestClient.serve(ro_c_io).await.unwrap();
+    let ro_names: Vec<String> = ro_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(ro_names.contains(&"memory_search".to_string()));
+    assert!(!ro_names.contains(&"memory_propose".to_string()));
+
+    let mut blocked_prop = Map::new();
+    blocked_prop.insert("title".into(), json!("Blocked"));
+    blocked_prop.insert("content".into(), json!("Should fail in RO"));
+    let blocked_res = ro_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_propose").with_arguments(blocked_prop))
+        .await
+        .unwrap();
+    assert_eq!(blocked_res.is_error, Some(true));
+
+    ro_client.cancel().await.unwrap();
+    let _ = ro_handle.await;
+    ro_gw.shutdown().await;
+}

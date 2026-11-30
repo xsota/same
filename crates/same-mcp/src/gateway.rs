@@ -5,6 +5,10 @@
 //! external MCP servers via [`UpstreamPool`].
 
 use crate::lifecycle::UpstreamPool;
+use crate::native::{
+    call_native_tool, is_native_tool_name, list_native_tools, NativeMcpPolicy, NATIVE_SERVER_ID,
+    NATIVE_SERVER_NAME,
+};
 use crate::permissions::{evaluate_tool_permission, ToolDecision};
 use crate::resolver::{decode_exec_target, ResolvedMcpPolicy};
 use crate::router::ToolRouter;
@@ -18,7 +22,7 @@ use rmcp::model::{
 use rmcp::service::{NotificationContext, Peer, RequestContext, RoleServer, ServiceExt};
 use rmcp::ServerHandler;
 use same_acp::exec::ExecTarget;
-use same_core::{McpCallLog, Storage};
+use same_core::{ContextManager, McpCallLog, Storage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +47,7 @@ struct GatewayInner {
     profile_id: String,
     session_id: Option<String>,
     read_only: bool,
+    native: NativeMcpPolicy,
     pool: UpstreamPool,
     router: RwLock<ToolRouter>,
     /// Per-server discovered raw tools so background completions merge cleanly
@@ -70,12 +75,14 @@ impl McpGatewayServer {
         list_changed_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Self {
         let read_only = policy.read_only;
+        let native = policy.native;
         let pool = UpstreamPool::new(policy.servers, cwd, agent_target, list_changed_tx);
         Self {
             inner: Arc::new(GatewayInner {
                 profile_id,
                 session_id,
                 read_only,
+                native,
                 pool,
                 router: RwLock::new(ToolRouter::new()),
                 tools_by_server: RwLock::new(HashMap::new()),
@@ -100,7 +107,7 @@ impl McpGatewayServer {
         // Preserve existing `ToolRouter` bindings across refreshes so a missing
         // server can never cause another tool to hijack an already-exposed name.
         let mut router = inner.router.write().await;
-        let mut exposed_tools = Vec::new();
+        let mut exposed_tools = list_native_tools(&inner.native, inner.read_only);
 
         for (server_id, server_name, tools) in collected {
             let Some(entry) = inner.pool.get_entry(&server_id) else {
@@ -145,9 +152,9 @@ impl McpGatewayServer {
             .collect();
 
         if entries.is_empty() {
+            let exposed = Self::rebuild_exposed_tools(&self.inner).await;
             self.inner.discovered_once.store(true, Ordering::Release);
-            let ver = self.inner.cached_tools.read().await.0;
-            return (ver, Vec::new());
+            return exposed;
         }
 
         let total = entries.len();
@@ -275,7 +282,7 @@ impl McpGatewayServer {
             tool_name: tool_name.to_string(),
             status: status.to_string(),
             duration_ms,
-            error,
+            error: error.map(|e| ContextManager::sanitize_text(&e)),
             created_at: Utc::now(),
         };
         tokio::task::spawn_blocking(move || {
@@ -310,7 +317,8 @@ impl ServerHandler for McpGatewayServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let needs_initial = !self.inner.discovered_once.load(Ordering::Acquire)
-            && !self.inner.pool.server_entries().is_empty();
+            && (!self.inner.pool.server_entries().is_empty()
+                || self.inner.native.has_any_tools(self.inner.read_only));
         let should_retry_failed = {
             let failed = self.inner.failed_servers.read().await;
             failed
@@ -366,6 +374,27 @@ impl ServerHandler for McpGatewayServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let exposed_name = request.name.to_string();
+
+        if is_native_tool_name(&exposed_name) {
+            let started = Instant::now();
+            let (result, status, err_msg) = call_native_tool(
+                &exposed_name,
+                request.arguments,
+                &self.inner.native,
+                self.inner.read_only,
+                self.inner.storage.clone(),
+            )
+            .await;
+            self.record_log(
+                NATIVE_SERVER_ID,
+                NATIVE_SERVER_NAME,
+                &exposed_name,
+                status,
+                started.elapsed().as_millis() as i64,
+                err_msg,
+            );
+            return Ok(CallToolResponse::Complete(result));
+        }
 
         // Ensure routing table is populated even if a client calls a tool before `tools/list`.
         let route = {

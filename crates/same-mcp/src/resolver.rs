@@ -1,6 +1,7 @@
 //! Scope resolution for MCP servers across SAME's hierarchy:
 //! `Global -> Workspace -> Project -> Quest -> Session`.
 
+use crate::native::{NativeMcpPolicy, NativeMcpRole};
 use crate::permissions::{ResolvedServerPolicy, ResolvedToolPolicy};
 use anyhow::Result;
 use same_core::{
@@ -18,6 +19,15 @@ pub struct McpScopeContext {
     pub quest_id: Option<String>,
     pub session_id: Option<String>,
     pub read_only: bool,
+    /// Enable SAME Native MCP built-in tools (`memory_*`, etc.).
+    pub native_mcp_enabled: bool,
+    /// When true, suppresses Project Memory access in Native MCP while keeping
+    /// `project_id` active for external project-scoped MCP servers.
+    pub disable_project_memory: bool,
+    /// Explicitly permit Personal/Global Memory reads via Native MCP tools.
+    pub allow_personal_memory_read: bool,
+    /// Session role for server-side Native MCP authorization.
+    pub native_role: NativeMcpRole,
 }
 
 /// Complete, immutable policy snapshot stored inside an `McpProfile`.
@@ -29,6 +39,8 @@ pub struct ResolvedMcpPolicy {
     /// even when a Windows `same.exe` Gateway is spawned from WSL.
     #[serde(default)]
     pub agent_target: Option<String>,
+    #[serde(default)]
+    pub native: NativeMcpPolicy,
     pub servers: Vec<ResolvedServerEntry>,
 }
 
@@ -46,6 +58,10 @@ impl ResolvedMcpPolicy {
         hasher.update(if self.read_only { b"ro:1\0" } else { b"ro:0\0" });
         if let Some(t) = &self.agent_target {
             hasher.update(t.as_bytes());
+        }
+        hasher.update(b"\0");
+        if let Ok(json) = serde_json::to_vec(&self.native) {
+            hasher.update(&json);
         }
         hasher.update(b"\0");
         for entry in &self.servers {
@@ -193,9 +209,29 @@ pub fn resolve_from_parts(
         });
     }
 
+    let native_project_id = if ctx.disable_project_memory {
+        None
+    } else {
+        ctx.project_id.clone()
+    };
+    let native = NativeMcpPolicy {
+        enabled: ctx.native_mcp_enabled,
+        project_id: native_project_id.clone(),
+        quest_id: ctx.quest_id.clone(),
+        session_id: ctx.session_id.clone(),
+        role: ctx.native_role,
+        allow_personal_read: ctx.allow_personal_memory_read,
+        allow_memory_read: ctx.native_mcp_enabled
+            && (native_project_id.is_some() || ctx.allow_personal_memory_read),
+        allow_memory_propose: ctx.native_mcp_enabled
+            && !ctx.read_only
+            && native_project_id.is_some(),
+    };
+
     ResolvedMcpPolicy {
         read_only: ctx.read_only,
         agent_target: None,
+        native,
         servers: resolved,
     }
 }
