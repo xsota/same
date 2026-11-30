@@ -2,6 +2,11 @@ use crate::mcp::{
     McpAuthType, McpCallLog, McpExecMode, McpPermissionMode, McpProfile, McpScope,
     McpServerAssignment, McpServerConfig, McpToolRule, McpTransportKind,
 };
+use crate::memory::{
+    build_memory_snippet, escape_like_pattern, sanitize_fts5_query, MemoryApprovalStatus,
+    MemoryCategory, MemoryItem, MemoryScope, MemorySearchHit, MemorySearchQuery, MemorySourceKind,
+    MemoryStatus,
+};
 use crate::models::{
     AgentRun, AgentRunStatus, ApprovalMode, ContextCheckpoint, HandoffMode, Message, MessageRole,
     Project, ProviderSession, ProviderSessionStatus, Quest, QuestStatus, Session, SessionStatus,
@@ -403,6 +408,46 @@ impl Storage {
                 }
             }
             conn.execute_batch("PRAGMA user_version = 2;")?;
+        }
+        if user_version < 3 {
+            conn.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL DEFAULT 'project',
+                    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL DEFAULT 'other',
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    source_kind TEXT NOT NULL DEFAULT 'user_explicit',
+                    source_ref TEXT,
+                    approval_status TEXT NOT NULL DEFAULT 'approved',
+                    approved_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    supersedes_id TEXT REFERENCES memories(id) ON DELETE SET NULL,
+                    base_revision INTEGER,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_memories_scope_project_status
+                    ON memories(scope, project_id, status, pinned DESC, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_memories_supersedes
+                    ON memories(supersedes_id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    memory_id UNINDEXED,
+                    title,
+                    content,
+                    tags_text
+                );
+
+                PRAGMA user_version = 3;
+                ",
+            )?;
         }
         Ok(())
     }
@@ -2427,6 +2472,762 @@ fn row_to_skill(r: &rusqlite::Row<'_>) -> rusqlite::Result<Skill> {
         content_hash: r.get(11)?,
         created_at: parse_dt(r.get::<_, String>(12)?),
         updated_at: parse_dt(r.get::<_, String>(13)?),
+    })
+}
+
+impl Storage {
+    fn sync_memory_fts(tx: &rusqlite::Transaction<'_>, item: &MemoryItem) -> Result<()> {
+        tx.execute(
+            "DELETE FROM memories_fts WHERE memory_id = ?1",
+            params![item.id],
+        )?;
+        let tags_text = item.tags.join(" ");
+        tx.execute(
+            "INSERT INTO memories_fts (memory_id, title, content, tags_text) VALUES (?1, ?2, ?3, ?4)",
+            params![item.id, item.title, item.content, tags_text],
+        )?;
+        Ok(())
+    }
+
+    fn verify_memory_boundary(
+        item: &MemoryItem,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+    ) -> Result<()> {
+        match item.scope {
+            MemoryScope::Project => {
+                if expected_project_id.is_none()
+                    || item.project_id.as_deref() != expected_project_id
+                {
+                    anyhow::bail!(
+                        "Memory '{}' does not belong to the active project scope",
+                        item.id
+                    );
+                }
+            }
+            MemoryScope::Personal => {
+                if !allow_personal {
+                    anyhow::bail!(
+                        "Personal memory '{}' is not accessible in this scope",
+                        item.id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_memory_tx(tx: &rusqlite::Transaction<'_>, item: &MemoryItem) -> Result<()> {
+        match item.scope {
+            MemoryScope::Project => {
+                if item
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    anyhow::bail!("Project memory requires a non-empty project_id");
+                }
+            }
+            MemoryScope::Personal => {
+                if item.project_id.is_some() {
+                    anyhow::bail!("Personal memory must not have a project_id");
+                }
+            }
+        }
+        let tags_json = serde_json::to_string(&item.tags)?;
+        tx.execute(
+            "INSERT INTO memories (
+                id, scope, project_id, category, title, content, tags_json,
+                source_kind, source_ref, approval_status, approved_at, status,
+                revision, supersedes_id, base_revision, pinned, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18
+             )",
+            params![
+                item.id,
+                item.scope.as_str(),
+                item.project_id,
+                item.category.as_str(),
+                item.title,
+                item.content,
+                tags_json,
+                item.source_kind.as_str(),
+                item.source_ref,
+                item.approval_status.as_str(),
+                item.approved_at.map(|t| t.to_rfc3339()),
+                item.status.as_str(),
+                item.revision,
+                item.supersedes_id,
+                item.base_revision,
+                if item.pinned { 1 } else { 0 },
+                item.created_at.to_rfc3339(),
+                item.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Self::sync_memory_fts(tx, item)?;
+        Ok(())
+    }
+
+    fn get_memory_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<MemoryItem>> {
+        tx.query_row(
+            "SELECT id, scope, project_id, category, title, content, tags_json,
+                    source_kind, source_ref, approval_status, approved_at, status,
+                    revision, supersedes_id, base_revision, pinned, created_at, updated_at
+             FROM memories WHERE id = ?1",
+            params![id],
+            row_to_memory,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn insert_memory(&self, item: &MemoryItem) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::insert_memory_tx(&tx, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_memory(&self, id: &str) -> Result<Option<MemoryItem>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, scope, project_id, category, title, content, tags_json,
+                    source_kind, source_ref, approval_status, approved_at, status,
+                    revision, supersedes_id, base_revision, pinned, created_at, updated_at
+             FROM memories WHERE id = ?1",
+            params![id],
+            row_to_memory,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Fetches a memory by ID only if it belongs to the active project (or personal scope if permitted).
+    pub fn get_memory_scoped(
+        &self,
+        id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+    ) -> Result<Option<MemoryItem>> {
+        let Some(item) = self.get_memory(id)? else {
+            return Ok(None);
+        };
+        if Self::verify_memory_boundary(&item, expected_project_id, allow_personal).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(item))
+    }
+
+    pub fn list_memories(
+        &self,
+        scope: MemoryScope,
+        project_id: Option<&str>,
+        status: Option<MemoryStatus>,
+        category: Option<MemoryCategory>,
+        pinned_only: bool,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>> {
+        if scope == MemoryScope::Project && project_id.is_none() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, scope, project_id, category, title, content, tags_json,
+                    source_kind, source_ref, approval_status, approved_at, status,
+                    revision, supersedes_id, base_revision, pinned, created_at, updated_at
+             FROM memories WHERE scope = ?1",
+        );
+        let mut bound: Vec<rusqlite::types::Value> = vec![scope.as_str().to_string().into()];
+        match scope {
+            MemoryScope::Project => {
+                sql.push_str(" AND project_id = ?");
+                bound.push(project_id.unwrap().to_string().into());
+            }
+            MemoryScope::Personal => {
+                sql.push_str(" AND project_id IS NULL");
+            }
+        }
+        if let Some(st) = status {
+            sql.push_str(" AND status = ?");
+            bound.push(st.as_str().to_string().into());
+        }
+        if let Some(cat) = category {
+            sql.push_str(" AND category = ?");
+            bound.push(cat.as_str().to_string().into());
+        }
+        if pinned_only {
+            sql.push_str(" AND pinned = 1");
+        }
+        sql.push_str(" ORDER BY pinned DESC, updated_at DESC LIMIT ?");
+        bound.push((limit.clamp(1, 500) as i64).into());
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), row_to_memory)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_project_and_personal_memories(
+        &self,
+        project_id: Option<&str>,
+        include_personal: bool,
+        status: MemoryStatus,
+        category: Option<MemoryCategory>,
+        pinned_only: bool,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>> {
+        if project_id.is_none() && !include_personal {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::new();
+        if let Some(pid) = project_id {
+            items.extend(self.list_memories(
+                MemoryScope::Project,
+                Some(pid),
+                Some(status),
+                category,
+                pinned_only,
+                limit,
+            )?);
+        }
+        if include_personal {
+            items.extend(self.list_memories(
+                MemoryScope::Personal,
+                None,
+                Some(status),
+                category,
+                pinned_only,
+                limit,
+            )?);
+        }
+        items.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        items.truncate(limit.clamp(1, 500));
+        Ok(items)
+    }
+
+    pub fn count_pending_memory_proposals(&self, project_id: Option<&str>) -> Result<usize> {
+        let Some(pid) = project_id else {
+            return Ok(0);
+        };
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories
+             WHERE scope = 'project' AND project_id = ?1
+               AND status = 'proposed' AND approval_status = 'pending'",
+            params![pid],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Hybrid FTS5 + escaped LIKE search strictly bounded to the requested project
+    /// (and optional Personal scope). Safe against FTS5 syntax errors and LIKE wildcards.
+    pub fn search_memories(&self, query: &MemorySearchQuery) -> Result<Vec<MemorySearchHit>> {
+        if query.project_id.is_none() && !query.include_personal {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.query.trim();
+        let limit = query.limit.clamp(1, 100);
+        if trimmed.is_empty() {
+            let items = self.list_project_and_personal_memories(
+                query.project_id.as_deref(),
+                query.include_personal,
+                query.status,
+                query.category,
+                false,
+                limit,
+            )?;
+            return Ok(items
+                .into_iter()
+                .map(|item| {
+                    let snippet = build_memory_snippet(&item.content, "", 200);
+                    let score = if item.pinned { 1.5 } else { 1.0 };
+                    MemorySearchHit {
+                        item,
+                        score,
+                        snippet,
+                    }
+                })
+                .collect());
+        }
+
+        let conn = self.conn.lock().unwrap();
+        let mut scope_clause = String::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
+        match (query.project_id.as_deref(), query.include_personal) {
+            (Some(pid), true) => {
+                scope_clause.push_str(
+                    "((m.scope = 'project' AND m.project_id = ?) OR (m.scope = 'personal' AND m.project_id IS NULL))",
+                );
+                base_params.push(pid.to_string().into());
+            }
+            (Some(pid), false) => {
+                scope_clause.push_str("(m.scope = 'project' AND m.project_id = ?)");
+                base_params.push(pid.to_string().into());
+            }
+            (None, true) => {
+                scope_clause.push_str("(m.scope = 'personal' AND m.project_id IS NULL)");
+            }
+            (None, false) => return Ok(Vec::new()),
+        }
+        scope_clause.push_str(" AND m.status = ?");
+        base_params.push(query.status.as_str().to_string().into());
+        if let Some(cat) = query.category {
+            scope_clause.push_str(" AND m.category = ?");
+            base_params.push(cat.as_str().to_string().into());
+        }
+
+        let mut scored: std::collections::HashMap<String, (MemoryItem, f64)> =
+            std::collections::HashMap::new();
+
+        // 1. FTS5 search (ranks tokenized / English / multi-term queries well).
+        if let Some(fts_expr) = sanitize_fts5_query(trimmed) {
+            let fts_sql = format!(
+                "SELECT m.id, m.scope, m.project_id, m.category, m.title, m.content, m.tags_json,
+                        m.source_kind, m.source_ref, m.approval_status, m.approved_at, m.status,
+                        m.revision, m.supersedes_id, m.base_revision, m.pinned, m.created_at, m.updated_at,
+                        bm25(memories_fts) AS rank
+                 FROM memories_fts f
+                 JOIN memories m ON m.id = f.memory_id
+                 WHERE memories_fts MATCH ? AND {scope_clause}
+                 ORDER BY rank ASC
+                 LIMIT ?"
+            );
+            let mut fts_params: Vec<rusqlite::types::Value> = Vec::with_capacity(base_params.len() + 2);
+            fts_params.push(fts_expr.into());
+            fts_params.extend(base_params.iter().cloned());
+            fts_params.push(((limit * 2) as i64).into());
+
+            if let Ok(mut stmt) = conn.prepare(&fts_sql) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(fts_params.iter()), |r| {
+                    let item = row_to_memory(r)?;
+                    let bm25: f64 = r.get(18).unwrap_or(0.0);
+                    Ok((item, bm25))
+                }) {
+                    for row in rows.flatten() {
+                        let (item, bm25) = row;
+                        // SQLite bm25 is negative (more negative = better match).
+                        let base_score = 10.0 + (-bm25).clamp(0.0, 20.0);
+                        scored.insert(item.id.clone(), (item, base_score));
+                    }
+                }
+            }
+        }
+
+        // 2. Escaped LIKE substring fallback (essential for Japanese / CJK and special-char substrings).
+        let escaped = escape_like_pattern(trimmed);
+        let pattern = format!("%{escaped}%");
+        let like_sql = format!(
+            "SELECT m.id, m.scope, m.project_id, m.category, m.title, m.content, m.tags_json,
+                    m.source_kind, m.source_ref, m.approval_status, m.approved_at, m.status,
+                    m.revision, m.supersedes_id, m.base_revision, m.pinned, m.created_at, m.updated_at
+             FROM memories m
+             WHERE {scope_clause}
+               AND (
+                    m.title LIKE ? ESCAPE '\\'
+                 OR m.content LIKE ? ESCAPE '\\'
+                 OR m.tags_json LIKE ? ESCAPE '\\'
+               )
+             ORDER BY m.pinned DESC, m.updated_at DESC
+             LIMIT ?"
+        );
+        let mut like_params = base_params;
+        like_params.push(pattern.clone().into());
+        like_params.push(pattern.clone().into());
+        like_params.push(pattern.into());
+        like_params.push(((limit * 2) as i64).into());
+
+        let mut stmt = conn.prepare(&like_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(like_params.iter()), row_to_memory)?;
+        let lower_q = trimmed.to_lowercase();
+        for r in rows {
+            let item = r?;
+            let mut bonus = 5.0;
+            if item.title.to_lowercase().contains(&lower_q) {
+                bonus += 8.0;
+            }
+            if item.tags.iter().any(|t| t.to_lowercase().contains(&lower_q)) {
+                bonus += 4.0;
+            }
+            if item.pinned {
+                bonus += 2.0;
+            }
+            scored
+                .entry(item.id.clone())
+                .and_modify(|(_, s)| *s += bonus)
+                .or_insert((item, bonus));
+        }
+
+        let mut hits: Vec<MemorySearchHit> = scored
+            .into_values()
+            .map(|(item, mut score)| {
+                if item.pinned {
+                    score += 1.0;
+                }
+                let snippet = build_memory_snippet(&item.content, trimmed, 200);
+                MemorySearchHit {
+                    item,
+                    score,
+                    snippet,
+                }
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.item.updated_at.cmp(&a.item.updated_at))
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Creates an AI update proposal for an existing active project memory,
+    /// enforcing project boundary and optimistic revision check (`expected_revision`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_memory_update(
+        &self,
+        project_id: &str,
+        target_memory_id: &str,
+        expected_revision: i64,
+        category: MemoryCategory,
+        title: String,
+        content: String,
+        tags: Vec<String>,
+        source_ref: Option<String>,
+        pinned: bool,
+    ) -> Result<MemoryItem> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target = Self::get_memory_tx(&tx, target_memory_id)?
+            .ok_or_else(|| anyhow::anyhow!("Target memory '{target_memory_id}' not found"))?;
+        Self::verify_memory_boundary(&target, Some(project_id), false)?;
+        if target.status != MemoryStatus::Active {
+            anyhow::bail!(
+                "Target memory '{}' is not active (status={})",
+                target.id,
+                target.status.as_str()
+            );
+        }
+        if target.revision != expected_revision {
+            anyhow::bail!(
+                "Revision conflict: target memory '{}' is at revision {}, expected {}",
+                target.id,
+                target.revision,
+                expected_revision
+            );
+        }
+        let proposal = MemoryItem::new_ai_update_proposal(
+            project_id.to_string(),
+            target.id,
+            target.revision,
+            category,
+            title,
+            content,
+            tags,
+            source_ref,
+            pinned,
+        );
+        Self::insert_memory_tx(&tx, &proposal)?;
+        tx.commit()?;
+        Ok(proposal)
+    }
+
+    /// Creates a new active revision for a user-edited memory and archives the previous revision
+    /// so change history is never lost.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revise_memory(
+        &self,
+        target_id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+        expected_revision: i64,
+        category: MemoryCategory,
+        title: String,
+        content: String,
+        tags: Vec<String>,
+        source_ref: Option<String>,
+        pinned: bool,
+    ) -> Result<MemoryItem> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target = Self::get_memory_tx(&tx, target_id)?
+            .ok_or_else(|| anyhow::anyhow!("Memory '{target_id}' not found"))?;
+        Self::verify_memory_boundary(&target, expected_project_id, allow_personal)?;
+        if target.status != MemoryStatus::Active {
+            anyhow::bail!("Only active memories can be revised");
+        }
+        if target.revision != expected_revision {
+            anyhow::bail!(
+                "Revision conflict: memory '{}' is at revision {}, expected {}",
+                target.id,
+                target.revision,
+                expected_revision
+            );
+        }
+        let now = Utc::now();
+        tx.execute(
+            "UPDATE memories SET status = 'archived', updated_at = ?2 WHERE id = ?1",
+            params![target.id, now.to_rfc3339()],
+        )?;
+        let revised = MemoryItem {
+            id: Uuid::new_v4().to_string(),
+            scope: target.scope,
+            project_id: target.project_id.clone(),
+            category,
+            title,
+            content,
+            tags,
+            source_kind: MemorySourceKind::UserExplicit,
+            source_ref,
+            approval_status: MemoryApprovalStatus::Approved,
+            approved_at: Some(now),
+            status: MemoryStatus::Active,
+            revision: target.revision + 1,
+            supersedes_id: Some(target.id),
+            base_revision: Some(target.revision),
+            pinned,
+            created_at: now,
+            updated_at: now,
+        };
+        Self::insert_memory_tx(&tx, &revised)?;
+        tx.commit()?;
+        Ok(revised)
+    }
+
+    /// Approves a pending memory proposal (add or update).
+    /// - Preserves original `source_kind` independently of `approval_status = Approved`.
+    /// - Enforces project boundary.
+    /// - For update proposals (`supersedes_id`), enforces `base_revision` concurrency check
+    ///   and archives the superseded revision so history is preserved.
+    pub fn approve_memory_proposal(
+        &self,
+        proposal_id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+        edited: Option<(MemoryCategory, String, String, Vec<String>, bool)>,
+    ) -> Result<MemoryItem> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut proposal = Self::get_memory_tx(&tx, proposal_id)?
+            .ok_or_else(|| anyhow::anyhow!("Memory proposal '{proposal_id}' not found"))?;
+        Self::verify_memory_boundary(&proposal, expected_project_id, allow_personal)?;
+        if proposal.status != MemoryStatus::Proposed
+            || proposal.approval_status != MemoryApprovalStatus::Pending
+        {
+            anyhow::bail!("Memory '{}' is not a pending proposal", proposal.id);
+        }
+
+        let now = Utc::now();
+        if let Some(target_id) = proposal.supersedes_id.clone() {
+            let target = Self::get_memory_tx(&tx, &target_id)?
+                .ok_or_else(|| anyhow::anyhow!("Superseded target memory '{target_id}' not found"))?;
+            Self::verify_memory_boundary(&target, expected_project_id, allow_personal)?;
+            if target.project_id != proposal.project_id || target.scope != proposal.scope {
+                anyhow::bail!("Cross-scope update proposal rejected");
+            }
+            if target.status != MemoryStatus::Active {
+                anyhow::bail!(
+                    "Revision conflict: target memory '{}' is no longer active (status={})",
+                    target.id,
+                    target.status.as_str()
+                );
+            }
+            if let Some(base_rev) = proposal.base_revision {
+                if target.revision != base_rev {
+                    anyhow::bail!(
+                        "Revision conflict: target memory '{}' changed from revision {} to {}",
+                        target.id,
+                        base_rev,
+                        target.revision
+                    );
+                }
+            }
+            tx.execute(
+                "UPDATE memories SET status = 'archived', updated_at = ?2 WHERE id = ?1",
+                params![target.id, now.to_rfc3339()],
+            )?;
+            proposal.revision = target.revision + 1;
+        }
+
+        if let Some((cat, title, content, tags, pinned)) = edited {
+            proposal.category = cat;
+            proposal.title = title;
+            proposal.content = content;
+            proposal.tags = tags;
+            proposal.pinned = pinned;
+        }
+        // IMPORTANT: Preserve `proposal.source_kind`! Only approval_status & status transition.
+        proposal.approval_status = MemoryApprovalStatus::Approved;
+        proposal.approved_at = Some(now);
+        proposal.status = MemoryStatus::Active;
+        proposal.updated_at = now;
+
+        let tags_json = serde_json::to_string(&proposal.tags)?;
+        tx.execute(
+            "UPDATE memories
+             SET category = ?2, title = ?3, content = ?4, tags_json = ?5,
+                 approval_status = ?6, approved_at = ?7, status = ?8,
+                 revision = ?9, pinned = ?10, updated_at = ?11
+             WHERE id = ?1",
+            params![
+                proposal.id,
+                proposal.category.as_str(),
+                proposal.title,
+                proposal.content,
+                tags_json,
+                proposal.approval_status.as_str(),
+                proposal.approved_at.map(|t| t.to_rfc3339()),
+                proposal.status.as_str(),
+                proposal.revision,
+                if proposal.pinned { 1 } else { 0 },
+                proposal.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Self::sync_memory_fts(&tx, &proposal)?;
+        tx.commit()?;
+        Ok(proposal)
+    }
+
+    pub fn reject_memory_proposal(
+        &self,
+        proposal_id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let proposal = Self::get_memory_tx(&tx, proposal_id)?
+            .ok_or_else(|| anyhow::anyhow!("Memory proposal '{proposal_id}' not found"))?;
+        Self::verify_memory_boundary(&proposal, expected_project_id, allow_personal)?;
+        if proposal.status != MemoryStatus::Proposed {
+            anyhow::bail!("Memory '{}' is not a proposal", proposal.id);
+        }
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE memories SET approval_status = 'rejected', status = 'archived', updated_at = ?2 WHERE id = ?1",
+            params![proposal.id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_memory_pinned(
+        &self,
+        id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+        pinned: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let item = Self::get_memory_tx(&tx, id)?
+            .ok_or_else(|| anyhow::anyhow!("Memory '{id}' not found"))?;
+        Self::verify_memory_boundary(&item, expected_project_id, allow_personal)?;
+        tx.execute(
+            "UPDATE memories SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, if pinned { 1 } else { 0 }, Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn archive_memory(
+        &self,
+        id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let item = Self::get_memory_tx(&tx, id)?
+            .ok_or_else(|| anyhow::anyhow!("Memory '{id}' not found"))?;
+        Self::verify_memory_boundary(&item, expected_project_id, allow_personal)?;
+        tx.execute(
+            "UPDATE memories SET status = 'archived', updated_at = ?2 WHERE id = ?1",
+            params![id, Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_memory(
+        &self,
+        id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let item = Self::get_memory_tx(&tx, id)?
+            .ok_or_else(|| anyhow::anyhow!("Memory '{id}' not found"))?;
+        Self::verify_memory_boundary(&item, expected_project_id, allow_personal)?;
+        tx.execute("DELETE FROM memories_fts WHERE memory_id = ?1", params![id])?;
+        tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Walks the `supersedes_id` lineage from newest to oldest within the allowed scope.
+    pub fn list_memory_history(
+        &self,
+        memory_id: &str,
+        expected_project_id: Option<&str>,
+        allow_personal: bool,
+    ) -> Result<Vec<MemoryItem>> {
+        let mut history = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut current_id = Some(memory_id.to_string());
+        while let Some(id) = current_id {
+            if !seen.insert(id.clone()) || history.len() >= 50 {
+                break;
+            }
+            let Some(item) = self.get_memory_scoped(&id, expected_project_id, allow_personal)?
+            else {
+                break;
+            };
+            current_id = item.supersedes_id.clone();
+            history.push(item);
+        }
+        Ok(history)
+    }
+}
+
+fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
+    let tags_json: String = r.get(6)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let approved_at_raw: Option<String> = r.get(10)?;
+    Ok(MemoryItem {
+        id: r.get(0)?,
+        scope: MemoryScope::from_str(&r.get::<_, String>(1)?),
+        project_id: r.get(2)?,
+        category: MemoryCategory::from_str(&r.get::<_, String>(3)?),
+        title: r.get(4)?,
+        content: r.get(5)?,
+        tags,
+        source_kind: MemorySourceKind::from_str(&r.get::<_, String>(7)?),
+        source_ref: r.get(8)?,
+        approval_status: MemoryApprovalStatus::from_str(&r.get::<_, String>(9)?),
+        approved_at: approved_at_raw.map(parse_dt),
+        status: MemoryStatus::from_str(&r.get::<_, String>(11)?),
+        revision: r.get(12)?,
+        supersedes_id: r.get(13)?,
+        base_revision: r.get(14)?,
+        pinned: r.get::<_, i64>(15)? != 0,
+        created_at: parse_dt(r.get::<_, String>(16)?),
+        updated_at: parse_dt(r.get::<_, String>(17)?),
     })
 }
 

@@ -164,6 +164,22 @@ pub enum SameEvent {
         scope_id: String,
     },
     McpConfigChanged,
+    MemoryCreated {
+        memory_id: String,
+        project_id: Option<String>,
+    },
+    MemoryUpdated {
+        memory_id: String,
+        project_id: Option<String>,
+    },
+    MemoryDeleted {
+        memory_id: String,
+        project_id: Option<String>,
+    },
+    MemoryProposalCreated {
+        memory_id: String,
+        project_id: Option<String>,
+    },
 }
 
 #[derive(Clone)]

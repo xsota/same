@@ -170,6 +170,76 @@ pub struct AppConfig {
     /// Default working directory isolation mode for newly created sessions.
     #[serde(default)]
     pub default_workdir_mode: WorkdirMode,
+    /// Project / Personal Memory & SAME Native MCP settings.
+    #[serde(default)]
+    pub memory: MemoryConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectMemoryConfig {
+    /// Enable Project Memory (auto-injection & Native MCP) for this project.
+    #[serde(default = "default_true")]
+    pub project_enabled: bool,
+    /// Allow this project to read/inject Global (Personal) Memory when Global Memory is enabled.
+    #[serde(default)]
+    pub use_global: bool,
+}
+
+impl Default for ProjectMemoryConfig {
+    fn default() -> Self {
+        Self {
+            project_enabled: true,
+            use_global: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    /// Master switch for Global (Personal) Memory across all projects (opt-in, default false).
+    #[serde(default)]
+    pub global_enabled: bool,
+    /// Maximum token budget for automatic memory injection.
+    #[serde(default = "default_memory_inject_budget")]
+    pub inject_budget_tokens: usize,
+    /// Per-project memory settings, keyed by `project_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectMemoryConfig>,
+}
+
+fn default_memory_inject_budget() -> usize {
+    crate::memory::DEFAULT_MEMORY_INJECT_BUDGET_TOKENS
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            global_enabled: false,
+            inject_budget_tokens: default_memory_inject_budget(),
+            projects: BTreeMap::new(),
+        }
+    }
+}
+
+impl MemoryConfig {
+    pub fn project_config(&self, project_id: &str) -> ProjectMemoryConfig {
+        self.projects
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn project_config_mut(&mut self, project_id: &str) -> &mut ProjectMemoryConfig {
+        self.projects.entry(project_id.to_string()).or_default()
+    }
+
+    pub fn is_project_enabled(&self, project_id: &str) -> bool {
+        self.project_config(project_id).project_enabled
+    }
+
+    pub fn is_global_enabled_for_project(&self, project_id: &str) -> bool {
+        self.global_enabled && self.project_config(project_id).use_global
+    }
 }
 
 fn default_true() -> bool {
@@ -266,6 +336,7 @@ impl Default for AppConfig {
             max_concurrent_sessions: None,
             default_handoff_mode: HandoffMode::default(),
             default_workdir_mode: WorkdirMode::default(),
+            memory: MemoryConfig::default(),
         }
     }
 }

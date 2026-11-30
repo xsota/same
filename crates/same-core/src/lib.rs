@@ -2,6 +2,7 @@ pub mod config;
 pub mod context;
 pub mod events;
 pub mod mcp;
+pub mod memory;
 pub mod models;
 pub mod paths;
 pub mod skills;
@@ -9,8 +10,9 @@ pub mod storage;
 pub mod worktree;
 
 pub use config::{
-    AppConfig, AppPaths, ColorTheme, ExecMode, Language, SubmitKey, ThemeMode,
-    MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
+    AppConfig, AppPaths, ColorTheme, ExecMode, Language, MemoryConfig, ProjectMemoryConfig,
+    SubmitKey, ThemeMode, MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS,
+    MIN_FONT_SIZE,
 };
 pub use context::{
     ContextManager, HandoffPayload, HandoffRequest, DEFAULT_FULL_BUDGET_TOKENS,
@@ -24,6 +26,13 @@ pub use mcp::{
     McpTransportKind, DEFAULT_MCP_TIMEOUT_SECS,
 };
 pub use models::*;
+pub use memory::{
+    build_memory_snippet, escape_like_pattern, same_memory_system_skill_md, sanitize_fts5_query,
+    MemoryApprovalStatus, MemoryCategory, MemoryContextBuilder, MemoryInjectionOptions,
+    MemoryInjectionPayload, MemoryItem, MemoryScope, MemorySearchHit, MemorySearchQuery,
+    MemorySourceKind, MemoryStatus, DEFAULT_MEMORY_INJECT_BUDGET_TOKENS,
+    MAX_MEMORY_INJECT_BUDGET_TOKENS, MIN_MEMORY_INJECT_BUDGET_TOKENS,
+};
 pub use skills::{
     EffectiveSkillState, ExternalSkill, ImportCandidate, ImportConflictPolicy, ImportPreview,
     ParsedSkillMd, RelatedFileInfo, ResolvedSkillEntry, Skill, SkillAssignment, SkillConflict,
