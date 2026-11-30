@@ -275,19 +275,20 @@ pub async fn prepare_mcp_delivery(
     ];
 
     let claude_args = if provider.kind == ProviderKind::ClaudeCli {
+        // When merging with Claude Code's own MCP servers (writable native-only mode),
+        // use a dedicated gateway key so we never displace a user-configured server named `same`.
+        let strict = read_only || active_server_count > 0;
+        let claude_server_key = if strict { "same" } else { "same_mcp_gateway" };
         let claude_cfg = json!({
             "mcpServers": {
-                "same": {
+                claude_server_key: {
                     "command": gateway_command,
                     "args": gateway_args,
                 }
             }
         });
         let mut args = vec!["--mcp-config".to_string(), claude_cfg.to_string()];
-        // Preserve Claude Code's own configured MCP servers when only adding
-        // SAME Native Memory in writable mode; keep strict lockdown in Read Only
-        // mode or when SAME manages external MCP servers.
-        if read_only || active_server_count > 0 {
+        if strict {
             args.push("--strict-mcp-config".to_string());
         }
         args
@@ -571,6 +572,10 @@ mod tests {
                 .claude_args
                 .contains(&"--strict-mcp-config".to_string()),
             "writable native-only Claude session must preserve Claude's own MCP servers"
+        );
+        assert!(
+            plan_claude_a.claude_args[1].contains("\"same_mcp_gateway\""),
+            "writable native-only Claude session must use a non-conflicting gateway key"
         );
 
         let plan_claude_ro =

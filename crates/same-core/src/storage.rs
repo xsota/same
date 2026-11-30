@@ -2685,6 +2685,61 @@ impl Storage {
         Ok(out)
     }
 
+    /// Lists active, approved memories ordered by injection priority (`pinned DESC`,
+    /// category priority `ASC`, `updated_at DESC`) before applying `LIMIT` so high-priority
+    /// entries are never displaced by newer lower-priority entries.
+    pub fn list_memories_for_injection(
+        &self,
+        scope: MemoryScope,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>> {
+        if scope == MemoryScope::Project && project_id.is_none() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let scope_cond = match scope {
+            MemoryScope::Project => "scope = 'project' AND project_id = ?1",
+            MemoryScope::Personal => "scope = 'personal' AND project_id IS NULL",
+        };
+        let sql = format!(
+            "SELECT id, scope, project_id, category, title, content, tags_json,
+                    source_kind, source_ref, approval_status, approved_at, status,
+                    revision, supersedes_id, base_revision, pinned, created_at, updated_at
+             FROM memories
+             WHERE {scope_cond}
+               AND status = 'active'
+               AND approval_status = 'approved'
+             ORDER BY pinned DESC,
+                      CASE category
+                          WHEN 'purpose' THEN 0
+                          WHEN 'rule' THEN 1
+                          WHEN 'tech_stack' THEN 2
+                          WHEN 'decision' THEN 3
+                          WHEN 'status' THEN 4
+                          WHEN 'goal' THEN 5
+                          WHEN 'spec' THEN 6
+                          WHEN 'preference' THEN 7
+                          WHEN 'lesson' THEN 8
+                          WHEN 'reference' THEN 9
+                          ELSE 10
+                      END ASC,
+                      updated_at DESC
+             LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let lim = limit.clamp(1, 500) as i64;
+        let rows = match scope {
+            MemoryScope::Project => stmt.query_map(params![project_id.unwrap(), lim], row_to_memory)?,
+            MemoryScope::Personal => stmt.query_map(params![lim], row_to_memory)?,
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn list_project_and_personal_memories(
         &self,
         project_id: Option<&str>,
@@ -2837,22 +2892,43 @@ impl Storage {
         }
 
         // 2. Escaped LIKE substring fallback (essential for Japanese / CJK and special-char substrings).
+        // When `match_redacted_only` is true, match against `memories_fts` (which stores redacted text)
+        // and compute score bonuses exclusively on redacted fields so hidden secrets cannot influence
+        // either hit inclusion or ranking scores.
         let escaped = escape_like_pattern(trimmed);
         let pattern = format!("%{escaped}%");
-        let like_sql = format!(
-            "SELECT m.id, m.scope, m.project_id, m.category, m.title, m.content, m.tags_json,
-                    m.source_kind, m.source_ref, m.approval_status, m.approved_at, m.status,
-                    m.revision, m.supersedes_id, m.base_revision, m.pinned, m.created_at, m.updated_at
-             FROM memories m
-             WHERE {scope_clause}
-               AND (
-                    m.title LIKE ? ESCAPE '\\'
-                 OR m.content LIKE ? ESCAPE '\\'
-                 OR m.tags_json LIKE ? ESCAPE '\\'
-               )
-             ORDER BY m.pinned DESC, m.updated_at DESC
-             LIMIT ?"
-        );
+        let like_sql = if query.match_redacted_only {
+            format!(
+                "SELECT m.id, m.scope, m.project_id, m.category, m.title, m.content, m.tags_json,
+                        m.source_kind, m.source_ref, m.approval_status, m.approved_at, m.status,
+                        m.revision, m.supersedes_id, m.base_revision, m.pinned, m.created_at, m.updated_at
+                 FROM memories m
+                 JOIN memories_fts f ON f.memory_id = m.id
+                 WHERE {scope_clause}
+                   AND (
+                        f.title LIKE ? ESCAPE '\\'
+                     OR f.content LIKE ? ESCAPE '\\'
+                     OR f.tags_text LIKE ? ESCAPE '\\'
+                   )
+                 ORDER BY m.pinned DESC, m.updated_at DESC
+                 LIMIT ?"
+            )
+        } else {
+            format!(
+                "SELECT m.id, m.scope, m.project_id, m.category, m.title, m.content, m.tags_json,
+                        m.source_kind, m.source_ref, m.approval_status, m.approved_at, m.status,
+                        m.revision, m.supersedes_id, m.base_revision, m.pinned, m.created_at, m.updated_at
+                 FROM memories m
+                 WHERE {scope_clause}
+                   AND (
+                        m.title LIKE ? ESCAPE '\\'
+                     OR m.content LIKE ? ESCAPE '\\'
+                     OR m.tags_json LIKE ? ESCAPE '\\'
+                   )
+                 ORDER BY m.pinned DESC, m.updated_at DESC
+                 LIMIT ?"
+            )
+        };
         let mut like_params = base_params;
         like_params.push(pattern.clone().into());
         like_params.push(pattern.clone().into());
@@ -2864,11 +2940,20 @@ impl Storage {
         let lower_q = trimmed.to_lowercase();
         for r in rows {
             let item = r?;
+            let (title_for_score, tags_for_score) = if query.match_redacted_only {
+                let clean = item.sanitized();
+                (clean.title, clean.tags)
+            } else {
+                (item.title.clone(), item.tags.clone())
+            };
             let mut bonus = 5.0;
-            if item.title.to_lowercase().contains(&lower_q) {
+            if title_for_score.to_lowercase().contains(&lower_q) {
                 bonus += 8.0;
             }
-            if item.tags.iter().any(|t| t.to_lowercase().contains(&lower_q)) {
+            if tags_for_score
+                .iter()
+                .any(|t| t.to_lowercase().contains(&lower_q))
+            {
                 bonus += 4.0;
             }
             if item.pinned {

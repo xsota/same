@@ -625,6 +625,8 @@ impl MemoryContextBuilder {
                 budget
             };
             let clean = item.sanitized();
+            let safe_title = escape_memory_context_delimiters(clean.title.trim());
+            let safe_content = escape_memory_context_delimiters(clean.content.trim());
             let scope_tag = clean.scope.as_str();
             let pin_tag = if clean.pinned { " pinned" } else { "" };
             let entry_header = format!(
@@ -636,9 +638,9 @@ impl MemoryContextBuilder {
                 clean.approval_status.as_str(),
                 clean.revision,
                 clean.id,
-                clean.title.trim(),
+                safe_title,
             );
-            let content_trimmed = clean.content.trim();
+            let content_trimmed = safe_content.as_str();
             let full_entry = if content_trimmed.is_empty() {
                 entry_header.clone()
             } else {
@@ -772,6 +774,30 @@ pub fn build_memory_snippet(content: &str, query: &str, max_chars: usize) -> Str
         }
     }
     truncate_chars(&clean, max_chars)
+}
+
+/// Neutralizes literal `<same_memory_context` / `</same_memory_context` delimiter tags
+/// inside stored memory text so an entry can never prematurely close the untrusted data block.
+fn escape_memory_context_delimiters(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if lower_bytes[i..].starts_with(b"</same_memory_context") {
+            out.push_str("&lt;/same_memory_context");
+            i += b"</same_memory_context".len();
+        } else if lower_bytes[i..].starts_with(b"<same_memory_context") {
+            out.push_str("&lt;same_memory_context");
+            i += b"<same_memory_context".len();
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

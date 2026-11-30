@@ -4470,12 +4470,9 @@ impl SameAppView {
         let memory_prefix: Option<String> = if proj_mem_enabled || global_mem_enabled {
             let proj_memories = if proj_mem_enabled {
                 self.storage
-                    .list_memories(
+                    .list_memories_for_injection(
                         same_core::MemoryScope::Project,
                         Some(&project.id),
-                        Some(same_core::MemoryStatus::Active),
-                        None,
-                        false,
                         200,
                     )
                     .unwrap_or_default()
@@ -4484,14 +4481,7 @@ impl SameAppView {
             };
             let personal_memories = if global_mem_enabled {
                 self.storage
-                    .list_memories(
-                        same_core::MemoryScope::Personal,
-                        None,
-                        Some(same_core::MemoryStatus::Active),
-                        None,
-                        false,
-                        50,
-                    )
+                    .list_memories_for_injection(same_core::MemoryScope::Personal, None, 50)
                     .unwrap_or_default()
             } else {
                 Vec::new()
