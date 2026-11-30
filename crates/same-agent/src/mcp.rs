@@ -9,6 +9,7 @@ use same_core::{McpProfile, ProviderConfig, ProviderKind, Storage};
 use same_mcp::{resolve_mcp_policy, McpScopeContext};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -276,9 +277,15 @@ pub async fn prepare_mcp_delivery(
 
     let claude_args = if provider.kind == ProviderKind::ClaudeCli {
         // When merging with Claude Code's own MCP servers (writable native-only mode),
-        // use a dedicated gateway key so we never displace a user-configured server named `same`.
+        // derive a session-specific name to avoid reserved names shared with user configs.
         let strict = read_only || active_server_count > 0;
-        let claude_server_key = if strict { "same" } else { "same_mcp_gateway" };
+        let claude_server_key = if strict {
+            "same".to_string()
+        } else {
+            let mut hasher = DefaultHasher::new();
+            profile_id.hash(&mut hasher);
+            format!("same_mcp_gateway_{:016x}", hasher.finish())
+        };
         let claude_cfg = json!({
             "mcpServers": {
                 claude_server_key: {
@@ -582,7 +589,7 @@ mod tests {
             "writable native-only Claude session must preserve Claude's own MCP servers"
         );
         assert!(
-            plan_claude_a.claude_args[1].contains("\"same_mcp_gateway\""),
+            plan_claude_a.claude_args[1].contains("\"same_mcp_gateway_"),
             "writable native-only Claude session must use a non-conflicting gateway key"
         );
 

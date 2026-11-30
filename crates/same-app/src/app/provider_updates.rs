@@ -32,10 +32,10 @@ const CHECK_INTERVAL_PRESETS: &[(u64, &str, &str)] = &[
 pub struct ProviderUpdatesUiState {
     pub manager: ProviderUpdateManager,
     pub states: HashMap<String, ProviderVersionState>,
-    pub checking_ids: HashSet<String>,
+    pub checking_ids: HashMap<String, u64>,
     pub updating_ids: HashSet<String>,
     pub expanded_logs: HashSet<String>,
-    /// Bumped by every version-check request (manual, periodic, context change).
+    /// Sequence number for version-check requests.
     pub generation: u64,
     /// Bumped only when the execution context (project / exec mode) changes,
     /// so update results from another environment are discarded without being
@@ -49,7 +49,7 @@ impl ProviderUpdatesUiState {
         Self {
             manager: ProviderUpdateManager::new(cache_path),
             states: HashMap::new(),
-            checking_ids: HashSet::new(),
+            checking_ids: HashMap::new(),
             updating_ids: HashSet::new(),
             expanded_logs: HashSet::new(),
             generation: 0,
@@ -116,10 +116,11 @@ impl SameAppView {
     }
 
     fn spawn_provider_version_check(&mut self, provider: ProviderConfig, manual: bool) {
+        self.provider_updates.generation = self.provider_updates.generation.wrapping_add(1);
         let generation = self.provider_updates.generation;
         self.provider_updates
             .checking_ids
-            .insert(provider.id.clone());
+            .insert(provider.id.clone(), generation);
         self.provider_updates
             .states
             .entry(provider.id.clone())
@@ -144,9 +145,6 @@ impl SameAppView {
 
     /// Starts an asynchronous version check across all configured providers.
     pub(super) fn check_provider_updates(&mut self, manual: bool) {
-        self.provider_updates.generation = self.provider_updates.generation.wrapping_add(1);
-        // Rebuild pending check IDs for the new generation so skipped/updating
-        // providers from an older generation can never leave the button stuck.
         self.provider_updates.checking_ids.clear();
         if !manual && !self.config.provider_updates.auto_check_enabled {
             return;
@@ -223,6 +221,7 @@ impl SameAppView {
 
         for id in &affected_ids {
             self.provider_updates.updating_ids.insert(id.clone());
+            self.provider_updates.checking_ids.remove(id);
         }
         if let Some(st) = self.provider_updates.states.get_mut(&provider.id) {
             st.status = ProviderUpdateStatus::Updating;
@@ -293,7 +292,7 @@ impl SameAppView {
         state: ProviderVersionState,
         manual: bool,
     ) {
-        if generation != self.provider_updates.generation {
+        if self.provider_updates.checking_ids.get(&state.provider_id) != Some(&generation) {
             return;
         }
         self.provider_updates
@@ -701,7 +700,7 @@ impl SameAppView {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let state = self.provider_updates.states.get(&p.id);
-        let is_checking = self.provider_updates.checking_ids.contains(&p.id);
+        let is_checking = self.provider_updates.checking_ids.contains_key(&p.id);
         let is_updating = self.provider_updates.updating_ids.contains(&p.id);
         let busy_sessions = self.agent_manager.active_sessions_for_provider(&p.id).len();
         let logs_expanded = self.provider_updates.expanded_logs.contains(&p.id);

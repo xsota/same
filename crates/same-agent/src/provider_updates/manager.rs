@@ -197,7 +197,9 @@ impl ProviderUpdateManager {
         // Guard 1: atomically reserve every alias of this installation against
         // new prompt turns and active sessions in `AgentManager`, holding the
         // reservation until the update command and idle restarts both finish.
-        let update_reservation = agent_manager.try_begin_provider_update(&affected_ids)?;
+        let executable = identity.map(|path| (target.clone(), path));
+        let update_reservation =
+            agent_manager.reserve_provider_update(&affected_ids, executable)?;
 
         // Guard 2: prevent duplicate concurrent updates of the same installation.
         let inflight_key = installation_key(&provider.command);
@@ -275,19 +277,18 @@ impl ProviderUpdateManager {
             .check_provider(provider, exec, cwd, cache_ttl_minutes, true)
             .await;
         let after_version = new_state.installation.current_version.clone();
-        let version_changed = match (previous_version.as_deref(), after_version.as_deref()) {
-            (Some(before), Some(after)) => before != after,
-            (None, Some(_)) => true,
-            _ => false,
+        let (advanced, downgraded) = match (previous_version.as_deref(), after_version.as_deref()) {
+            (Some(before), Some(after)) => (
+                is_newer_semver(after, before),
+                is_newer_semver(before, after),
+            ),
+            _ => (false, false),
         };
+        let version_changed = advanced || downgraded;
         let confirmed_latest = match (after_version.as_deref(), new_state.latest.as_ref()) {
-            (Some(cur), Some(lat)) => !is_newer_semver(&lat.version, cur),
-            _ => false,
+            (Some(cur), Some(lat)) => Some(!is_newer_semver(&lat.version, cur)),
+            _ => None,
         };
-        let still_outdated = matches!(
-            new_state.status,
-            ProviderUpdateStatus::UpdateAvailable | ProviderUpdateStatus::ManualUpdateRequired
-        );
 
         new_state.last_update_log = log_text;
         let mut verified = false;
@@ -300,7 +301,11 @@ impl ProviderUpdateManager {
                     .to_string(),
             );
             new_state.status = ProviderUpdateStatus::UpdateFailed;
-        } else if !version_changed && still_outdated {
+        } else if downgraded {
+            new_state.last_update_error =
+                Some("The active CLI version decreased after the update.".to_string());
+            new_state.status = ProviderUpdateStatus::UpdateFailed;
+        } else if confirmed_latest == Some(false) {
             let cur = after_version.as_deref().unwrap_or("unknown");
             let lat = new_state
                 .latest
@@ -311,7 +316,7 @@ impl ProviderUpdateManager {
                 "Update command exited successfully, but the active binary is still v{cur} (latest: v{lat}). Another installation on PATH may take precedence."
             ));
             new_state.status = ProviderUpdateStatus::UpdateFailed;
-        } else if version_changed || confirmed_latest {
+        } else if confirmed_latest.unwrap_or(advanced) {
             verified = true;
             new_state.last_update_error = None;
             if version_changed {
@@ -322,7 +327,7 @@ impl ProviderUpdateManager {
             // (e.g. no public feed, or the forced latest check failed).
             let cur = after_version.as_deref().unwrap_or("unknown");
             new_state.last_update_error = Some(format!(
-                "Update command completed, but the version did not change (v{cur}) and could not be verified against an upstream release."
+                "Update command completed, but the active version (v{cur}) could not be verified as newer or current."
             ));
         }
         if let Ok(mut guard) = self.states.lock() {

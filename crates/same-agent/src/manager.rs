@@ -6,6 +6,7 @@ use crate::codex::{run_codex_turn, CodexPool, CodexTurnRequest};
 use crate::diff;
 use crate::permissions::{mode_of, Answers, AutoAllow, InputResponders, ModeStore, PermissionGate};
 use crate::process::IDLE_TIMEOUT;
+use crate::provider_updates::detector::executable_identity;
 use anyhow::{Context, Result};
 use same_acp::exec::{
     self, build_command, build_console_command, resolve_target, ConsoleScript, ExecPreference,
@@ -369,6 +370,8 @@ pub struct AgentManager {
 struct ActiveSessionState {
     sessions: HashMap<String, String>,
     updating_providers: HashSet<String>,
+    running_executables: HashMap<String, (ExecTarget, String)>,
+    updating_executables: Vec<(ExecTarget, String)>,
 }
 
 /// Exclusive reservation held while a provider CLI is being updated and its
@@ -377,6 +380,7 @@ struct ActiveSessionState {
 pub struct ProviderUpdateGuard {
     active_state: Arc<std::sync::Mutex<ActiveSessionState>>,
     provider_ids: Vec<String>,
+    executable: Option<(ExecTarget, String)>,
 }
 
 impl Drop for ProviderUpdateGuard {
@@ -384,6 +388,11 @@ impl Drop for ProviderUpdateGuard {
         if let Ok(mut guard) = self.active_state.lock() {
             for id in &self.provider_ids {
                 guard.updating_providers.remove(id);
+            }
+            if let Some(executable) = &self.executable {
+                guard
+                    .updating_executables
+                    .retain(|entry| entry != executable);
             }
         }
     }
@@ -398,6 +407,7 @@ impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.active_state.lock() {
             guard.sessions.remove(&self.session_id);
+            guard.running_executables.remove(&self.session_id);
         }
     }
 }
@@ -554,14 +564,27 @@ impl AgentManager {
         &self,
         provider_ids: &[String],
     ) -> Result<ProviderUpdateGuard> {
+        self.reserve_provider_update(provider_ids, None)
+    }
+
+    pub(crate) fn reserve_provider_update(
+        &self,
+        provider_ids: &[String],
+        executable: Option<(ExecTarget, String)>,
+    ) -> Result<ProviderUpdateGuard> {
         let mut ids = provider_ids.to_vec();
         ids.sort();
         ids.dedup();
         let mut state = self.active_state.lock().unwrap();
         let active_count = state
             .sessions
-            .values()
-            .filter(|pid| ids.contains(pid))
+            .iter()
+            .filter(|(session, pid)| {
+                ids.contains(pid)
+                    || executable
+                        .as_ref()
+                        .is_some_and(|exe| state.running_executables.get(*session) == Some(exe))
+            })
             .count();
         if active_count > 0 {
             anyhow::bail!(
@@ -572,12 +595,19 @@ impl AgentManager {
         if let Some(busy) = ids.iter().find(|id| state.updating_providers.contains(*id)) {
             anyhow::bail!("An update for provider '{busy}' is already in progress.");
         }
+        if let Some(executable) = &executable {
+            if state.updating_executables.contains(executable) {
+                anyhow::bail!("An update for this CLI installation is already in progress.");
+            }
+            state.updating_executables.push(executable.clone());
+        }
         for id in &ids {
             state.updating_providers.insert(id.clone());
         }
         Ok(ProviderUpdateGuard {
             active_state: self.active_state.clone(),
             provider_ids: ids,
+            executable,
         })
     }
 
@@ -1478,6 +1508,29 @@ impl AgentManager {
                 }
                 t = resolve_target(req.exec, &req.cwd) => t,
             };
+
+            let executable = executable_identity(&req.provider, &target, &req.cwd).await;
+            let blocked = executable.is_some_and(|path| {
+                let executable = (target.clone(), path);
+                let mut state = manager.active_state.lock().unwrap();
+                if state.updating_executables.contains(&executable) {
+                    return true;
+                }
+                state.running_executables.insert(sid.clone(), executable);
+                false
+            });
+            if blocked {
+                manager.cancellers.lock().await.remove(&sid);
+                manager.events.publish(SameEvent::SessionFailed {
+                    session_id: sid.clone(),
+                    error: format!("Provider '{}' is currently being updated.", req.provider.name),
+                });
+                manager.events.publish(SameEvent::SessionStatusChanged {
+                    session_id: sid,
+                    status: SessionStatus::Failed,
+                });
+                return;
+            }
 
             if let Some(sync_cfg) = req.skill_sync.take() {
                 if !sync_cfg.explicit_skills.is_empty() {
@@ -2853,6 +2906,31 @@ fn parse_opencode_auth_status(success: bool, stdout: &str, stderr: &str) -> Prov
 mod tests {
     use super::*;
     use same_core::config::default_providers;
+
+    #[tokio::test]
+    async fn update_reservation_blocks_running_cli_from_another_provider() {
+        let manager = AgentManager::new(EventBus::new(16), tokio::runtime::Handle::current());
+        let executable = (ExecTarget::Host, "/shared/tools/cli".to_string());
+        {
+            let mut state = manager.active_state.lock().unwrap();
+            state
+                .sessions
+                .insert("session".into(), "project-alias".into());
+            state
+                .running_executables
+                .insert("session".into(), executable.clone());
+        }
+        let providers = ["built-in".to_string()];
+        assert!(manager
+            .reserve_provider_update(&providers, Some(executable))
+            .is_err());
+        assert!(manager
+            .reserve_provider_update(
+                &providers,
+                Some((ExecTarget::Host, "/other/tools/cli".to_string()))
+            )
+            .is_ok());
+    }
 
     #[tokio::test]
     async fn test_live_opencode_acp_handshake_if_installed() {

@@ -98,7 +98,7 @@ impl ProviderInstallationDetector {
 }
 
 /// Resolves the active executable without invoking its CLI.
-pub(super) async fn executable_identity(
+pub(crate) async fn executable_identity(
     provider: &ProviderConfig,
     target: &ExecTarget,
     cwd: &Path,
