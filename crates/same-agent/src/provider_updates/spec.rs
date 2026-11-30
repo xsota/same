@@ -110,12 +110,12 @@ static BUILTIN_SPECS: &[ProviderUpdateSpec] = &[
             "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
         ),
         npm_package: Some("@anthropic-ai/claude-code"),
-        homebrew: Some(("claude-code", false)),
+        homebrew: Some(("claude-code", true)),
         winget_id: Some("Anthropic.ClaudeCode"),
         scoop_app: None,
         self_update_args: Some(SELF_UPDATE_UPDATE),
         min_compatible_version: Some("1.0.0"),
-        manual_update_hint: "Run `claude update` (native install) or update via your package manager (e.g. `npm install -g @anthropic-ai/claude-code@latest`, `brew upgrade claude-code`).",
+        manual_update_hint: "Run `claude update` (native install) or update via your package manager (e.g. `npm install -g @anthropic-ai/claude-code@latest`, `brew upgrade --cask --greedy claude-code`).",
     },
     ProviderUpdateSpec {
         canonical_id: "opencode",
@@ -223,7 +223,10 @@ pub fn resolve_update_command(
         InstallMethod::Homebrew => {
             let (name, is_cask) = spec.homebrew?;
             if is_cask {
-                Some(UpdateCommandSpec::new("brew", ["upgrade", "--cask", name]))
+                Some(UpdateCommandSpec::new(
+                    "brew",
+                    ["upgrade", "--cask", "--greedy", name],
+                ))
             } else {
                 Some(UpdateCommandSpec::new("brew", ["upgrade", name]))
             }
@@ -298,7 +301,20 @@ mod tests {
 
         let brew_cmd =
             resolve_update_command(&codex, spec, &InstallMethod::Homebrew, None).unwrap();
-        assert_eq!(brew_cmd.display, "brew upgrade --cask codex");
+        assert_eq!(brew_cmd.display, "brew upgrade --cask --greedy codex");
+
+        let claude = sample_provider("claude", "claude", ProviderKind::ClaudeCli);
+        let claude_brew = resolve_update_command(
+            &claude,
+            resolve_spec(&claude),
+            &InstallMethod::Homebrew,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_brew.display,
+            "brew upgrade --cask --greedy claude-code"
+        );
 
         // Unknown method must not guess or migrate package managers.
         assert!(resolve_update_command(&codex, spec, &InstallMethod::Unknown, None).is_none());

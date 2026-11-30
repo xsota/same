@@ -141,3 +141,55 @@ async fn detector_handles_explicit_path_and_extracts_version() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn provider_update_reservation_blocks_concurrent_prompts_and_updates() {
+    let events = EventBus::new(16);
+    let agent_mgr = AgentManager::new(events, tokio::runtime::Handle::current());
+    let guard = agent_mgr
+        .try_begin_provider_update("codex")
+        .expect("should reserve idle provider");
+
+    // Duplicate update reservation for the same provider must fail.
+    assert!(agent_mgr.try_begin_provider_update("codex").is_err());
+
+    // Starting a prompt on the reserved provider must be rejected while the guard is held.
+    let req = same_agent::PromptRequest {
+        session_id: "sess-1".into(),
+        external_session_id: None,
+        provider: ProviderConfig {
+            id: "codex".into(),
+            name: "Codex".into(),
+            kind: ProviderKind::CodexCli,
+            enabled: true,
+            command: "codex".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            default_model: None,
+            models: vec![],
+            description: String::new(),
+        },
+        model: None,
+        effort: None,
+        cwd: std::env::temp_dir(),
+        prompt: "hello".into(),
+        attachments: vec![],
+        exec: ExecPreference::Host,
+        mode: same_core::ApprovalMode::Ask,
+        read_only: false,
+        fallback_handoff_prompt: None,
+        skill_delivery: None,
+        skill_sync: None,
+        mcp_context: None,
+    };
+    let err = agent_mgr
+        .try_start_prompt(req)
+        .expect_err("prompt must be blocked during provider update");
+    assert!(err.to_string().contains("currently being updated"));
+
+    drop(guard);
+    // Reservation is cleanly released on drop.
+    let _guard2 = agent_mgr
+        .try_begin_provider_update("codex")
+        .expect("should reserve again after release");
+}

@@ -144,6 +144,7 @@ pub(crate) trait Pooled: Send + 'static {
 
 struct Slot<T> {
     process: Option<T>,
+    provider_id: Option<String>,
     last_used: Instant,
 }
 
@@ -173,6 +174,10 @@ impl<T: Pooled> Lease<T> {
             return None;
         }
         self.guard.process.as_mut()
+    }
+
+    pub fn set_provider_id(&mut self, provider_id: &str) {
+        self.guard.provider_id = Some(provider_id.to_string());
     }
 
     pub fn put(&mut self, process: T) -> &mut T {
@@ -220,6 +225,7 @@ impl<T: Pooled> Pool<T> {
             .or_insert_with(|| {
                 Arc::new(Mutex::new(Slot {
                     process: None,
+                    provider_id: None,
                     last_used: Instant::now(),
                 }))
             })
@@ -249,6 +255,23 @@ impl<T: Pooled> Pool<T> {
                 continue;
             };
             if guard.process.is_some() && guard.last_used.elapsed() >= timeout {
+                if let Some(p) = guard.process.take() {
+                    shutdown_pooled(p).await;
+                }
+            }
+        }
+    }
+
+    /// Shuts down idle processes belonging to `provider_id`; busy (leased)
+    /// slots and slots belonging to other providers are left untouched.
+    pub async fn evict_idle_for_provider(&self, provider_id: &str) {
+        let slots: Vec<Arc<Mutex<Slot<T>>>> =
+            self.slots.lock().unwrap().values().cloned().collect();
+        for slot in slots {
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
+            if guard.provider_id.as_deref() == Some(provider_id) {
                 if let Some(p) = guard.process.take() {
                     shutdown_pooled(p).await;
                 }

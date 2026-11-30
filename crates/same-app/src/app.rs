@@ -430,6 +430,7 @@ enum UiAsyncMsg {
         manual: bool,
     },
     ProviderUpdated {
+        generation: u64,
         provider_id: String,
         result: Result<same_agent::ProviderUpdateOutcome, String>,
     },
@@ -3351,10 +3352,11 @@ impl SameAppView {
                 self.handle_provider_version_checked(generation, state, manual);
             }
             UiAsyncMsg::ProviderUpdated {
+                generation,
                 provider_id,
                 result,
             } => {
-                self.handle_provider_updated(provider_id, result);
+                self.handle_provider_updated(generation, provider_id, result);
             }
             UiAsyncMsg::ProviderCheck(generation, res) => {
                 if generation == self.check_generation {

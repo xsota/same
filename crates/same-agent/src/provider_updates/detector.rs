@@ -46,7 +46,7 @@ impl ProviderInstallationDetector {
             None => (None, None),
         };
 
-        let (install_method, install_detail) = if installed {
+        let (mut install_method, mut install_detail) = if installed {
             classify_install_method(
                 executable_path.as_deref(),
                 resolved_path.as_deref(),
@@ -55,6 +55,22 @@ impl ProviderInstallationDetector {
         } else {
             (InstallMethod::Unknown, None)
         };
+
+        // Only treat an npm-looking path as globally updatable via `npm install -g`
+        // when it actually lives under the active `npm prefix -g` in this target.
+        // This prevents project-local `node_modules/.bin` or another nvm prefix
+        // from updating the wrong installation.
+        if install_method == InstallMethod::Npm {
+            let prefix = npm_global_prefix(target, cwd, &provider.env).await;
+            let matches_prefix = prefix.as_deref().is_some_and(|pref| {
+                path_under_prefix(executable_path.as_deref(), pref)
+                    || path_under_prefix(resolved_path.as_deref(), pref)
+            });
+            if !matches_prefix {
+                install_method = InstallMethod::Unknown;
+                install_detail = None;
+            }
+        }
 
         ProviderInstallationInfo {
             installed,
@@ -311,6 +327,59 @@ pub fn classify_install_method(
     (InstallMethod::Unknown, None)
 }
 
+/// Queries `npm prefix -g` in `target` to verify which global prefix `npm`
+/// manages on the active PATH.
+async fn npm_global_prefix(
+    target: &ExecTarget,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut cmd = build_command(
+        target,
+        "npm",
+        &["prefix".to_string(), "-g".to_string()],
+        cwd,
+        env,
+    )
+    .await;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+/// Checks whether `candidate` resides under `prefix` using normalized path
+/// separators and a directory boundary check.
+pub fn path_under_prefix(candidate: Option<&str>, prefix: &str) -> bool {
+    let Some(candidate) = candidate else {
+        return false;
+    };
+    let norm = |s: &str| {
+        let unified = s.replace('\\', "/");
+        let trimmed = unified.trim_end_matches('/');
+        if cfg!(windows) || trimmed.get(1..2) == Some(":") {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let c = norm(candidate);
+    let p = norm(prefix);
+    if p.is_empty() {
+        return false;
+    }
+    c == p || (c.starts_with(&p) && c.as_bytes().get(p.len()) == Some(&b'/'))
+}
+
 /// Extracts an npm package name (including `@scope/name`) from a `node_modules` path.
 fn extract_npm_package_from_paths(paths: &[String]) -> Option<String> {
     for p in paths {
@@ -406,5 +475,21 @@ mod tests {
             codex_spec,
         );
         assert_eq!(m, InstallMethod::Unknown);
+    }
+
+    #[test]
+    fn checks_npm_prefix_boundaries() {
+        assert!(path_under_prefix(
+            Some("/home/u/.nvm/versions/node/v22/bin/codex"),
+            "/home/u/.nvm/versions/node/v22"
+        ));
+        assert!(!path_under_prefix(
+            Some("/home/u/.nvm/versions/node/v220/bin/codex"),
+            "/home/u/.nvm/versions/node/v22"
+        ));
+        assert!(!path_under_prefix(
+            Some("/home/u/project/node_modules/.bin/codex"),
+            "/usr/local"
+        ));
     }
 }

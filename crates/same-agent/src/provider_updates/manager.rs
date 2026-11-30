@@ -28,6 +28,10 @@ pub struct ProviderUpdateOutcome {
     pub check: Option<ProviderCheckResult>,
     pub discovered: Option<Discovered>,
     pub target_label: String,
+    pub previous_version: Option<String>,
+    /// `true` when the detected binary version actually changed (or a newer
+    /// version was verified) after running the update command.
+    pub version_changed: bool,
 }
 
 /// Coordinates installation detection, version checking, compatibility checks,
@@ -166,15 +170,10 @@ impl ProviderUpdateManager {
         cwd: &Path,
         cache_ttl_minutes: u64,
     ) -> Result<ProviderUpdateOutcome> {
-        // Guard 1: protect active sessions/subagents using this provider.
-        let active = agent_manager.active_sessions_for_provider(&provider.id);
-        if !active.is_empty() {
-            bail!(
-                "Cannot update '{}' while {} active session(s) are running. Wait for them to finish or stop them first.",
-                provider.name,
-                active.len()
-            );
-        }
+        // Guard 1: atomically reserve this provider against new prompt turns and
+        // active sessions in `AgentManager`, holding the reservation until the
+        // update command and idle process restart both finish.
+        let update_reservation = agent_manager.try_begin_provider_update(&provider.id)?;
 
         // Guard 2: prevent duplicate concurrent updates for the same provider.
         {
@@ -195,6 +194,7 @@ impl ProviderUpdateManager {
         if !installation.installed {
             bail!("'{}' is not installed in {}.", provider.name, target.label());
         }
+        let previous_version = installation.current_version.clone();
 
         let spec = resolve_spec(provider);
         let Some(cmd_spec) = resolve_update_command(
@@ -213,14 +213,6 @@ impl ProviderUpdateManager {
             );
         };
 
-        // Re-check active sessions right before spawning the updater.
-        if agent_manager.has_active_sessions_for_provider(&provider.id) {
-            bail!(
-                "Cannot update '{}' because a session started using it.",
-                provider.name
-            );
-        }
-
         let exec_res = self
             .updater
             .run_update(&cmd_spec, &target, cwd, &provider.env)
@@ -228,27 +220,67 @@ impl ProviderUpdateManager {
 
         let (succeeded, log_text, err_text) = match exec_res {
             Ok(out) => (out.success, Some(out.log), out.error),
-            Err(e) => (false, Some(format!("$ {}\nError: {e:#}\n", cmd_spec.display)), Some(format!("{e:#}"))),
+            Err(e) => (
+                false,
+                Some(format!("$ {}\nError: {e:#}\n", cmd_spec.display)),
+                Some(format!("{e:#}")),
+            ),
         };
 
         if succeeded {
-            // Restart idle pooled connections so subsequent turns pick up the new binary.
+            // Restart idle pooled connections for this provider while the
+            // update reservation still blocks new turns.
             agent_manager
                 .restart_provider_processes(&provider.id, provider.kind)
                 .await;
             clear_path_cache();
         }
 
+        // Release the prompt-blocking reservation before running read-only
+        // post-update rediscovery (check_provider / discover_models).
+        drop(update_reservation);
+
         // Re-detect installation, version, auth, capabilities, and models.
         let mut new_state = self
             .check_provider(provider, exec, cwd, cache_ttl_minutes, true)
             .await;
+        let version_changed = match (
+            previous_version.as_deref(),
+            new_state.installation.current_version.as_deref(),
+        ) {
+            (Some(before), Some(after)) => before != after,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        let still_outdated = matches!(
+            new_state.status,
+            ProviderUpdateStatus::UpdateAvailable | ProviderUpdateStatus::ManualUpdateRequired
+        );
+
         new_state.last_update_log = log_text;
-        new_state.last_update_error = err_text.clone();
-        if succeeded {
-            new_state.last_updated_at = Some(Utc::now());
-        } else {
+        if !succeeded {
+            new_state.last_update_error = err_text;
             new_state.status = ProviderUpdateStatus::UpdateFailed;
+        } else if !version_changed && still_outdated {
+            let cur = new_state
+                .installation
+                .current_version
+                .as_deref()
+                .unwrap_or("unknown");
+            let lat = new_state
+                .latest
+                .as_ref()
+                .map(|l| l.version.as_str())
+                .unwrap_or("latest");
+            new_state.last_update_error = Some(format!(
+                "Update command exited successfully, but the active binary is still v{cur} (latest: v{lat}). Another installation on PATH may take precedence."
+            ));
+            new_state.status = ProviderUpdateStatus::UpdateFailed;
+        } else {
+            new_state.last_update_error = None;
+            if version_changed {
+                new_state.last_updated_at = Some(Utc::now());
+            }
         }
         if let Ok(mut guard) = self.states.lock() {
             guard.insert(provider.id.clone(), new_state.clone());
@@ -267,6 +299,8 @@ impl ProviderUpdateManager {
             check,
             discovered,
             target_label,
+            previous_version,
+            version_changed,
         })
     }
 }

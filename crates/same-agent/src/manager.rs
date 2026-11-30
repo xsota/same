@@ -357,28 +357,44 @@ pub struct AgentManager {
     claude_pool: Arc<ClaudePool>,
     claude_controls: ClaudeControls,
     codex_pool: Arc<CodexPool>,
-    /// Currently executing SAME session IDs (prevents duplicate runs & tracks concurrency).
-    active_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
-    /// Maps currently executing SAME session IDs to their provider ID (for update protection).
-    active_provider_sessions: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Synchronized registry of currently running sessions (`session_id -> provider_id`)
+    /// and providers currently undergoing a CLI update (blocks new turns for that provider).
+    active_state: Arc<std::sync::Mutex<ActiveSessionState>>,
     /// Sessions locked to Read Only mode; live approval-mode changes cannot elevate them.
     read_only_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
     max_concurrent_sessions: Arc<AtomicUsize>,
 }
 
+#[derive(Default)]
+struct ActiveSessionState {
+    sessions: HashMap<String, String>,
+    updating_providers: HashSet<String>,
+}
+
+/// Exclusive reservation held while a provider CLI is being updated and its
+/// idle processes restarted. Prevents new turns on that provider until dropped.
+pub struct ProviderUpdateGuard {
+    active_state: Arc<std::sync::Mutex<ActiveSessionState>>,
+    provider_id: String,
+}
+
+impl Drop for ProviderUpdateGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_state.lock() {
+            guard.updating_providers.remove(&self.provider_id);
+        }
+    }
+}
+
 struct ActiveRunGuard {
-    active_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
-    active_provider_sessions: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    active_state: Arc<std::sync::Mutex<ActiveSessionState>>,
     session_id: String,
 }
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active_sessions.lock() {
-            guard.remove(&self.session_id);
-        }
-        if let Ok(mut guard) = self.active_provider_sessions.lock() {
-            guard.remove(&self.session_id);
+        if let Ok(mut guard) = self.active_state.lock() {
+            guard.sessions.remove(&self.session_id);
         }
     }
 }
@@ -416,8 +432,7 @@ impl AgentManager {
             claude_pool: Arc::new(ClaudePool::default()),
             claude_controls: ClaudeControls::default(),
             codex_pool: Arc::new(CodexPool::default()),
-            active_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            active_provider_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_state: Arc::new(std::sync::Mutex::new(ActiveSessionState::default())),
             read_only_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             // 0 = unlimited (default).
             max_concurrent_sessions: Arc::new(AtomicUsize::new(0)),
@@ -427,7 +442,7 @@ impl AgentManager {
             let claude = Arc::downgrade(&manager.claude_pool);
             let codex = Arc::downgrade(&manager.codex_pool);
             let acp = Arc::downgrade(&manager.acp_sessions);
-            let active = Arc::downgrade(&manager.active_sessions);
+            let active = Arc::downgrade(&manager.active_state);
             manager.runtime.spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
                 loop {
@@ -446,7 +461,13 @@ impl AgentManager {
                         let mut guard = acp.lock().await;
                         // Check `active` *after* acquiring `acp` lock so a newly
                         // admitted turn cannot race with idle eviction.
-                        let active_set = active.lock().unwrap().clone();
+                        let active_set: HashSet<String> = active
+                            .lock()
+                            .unwrap()
+                            .sessions
+                            .keys()
+                            .cloned()
+                            .collect();
                         let stale_ids: Vec<String> = guard
                             .iter()
                             .filter(|(sid, handle)| {
@@ -487,33 +508,64 @@ impl AgentManager {
     }
 
     pub fn active_session_count(&self) -> usize {
-        self.active_sessions.lock().unwrap().len()
+        self.active_state.lock().unwrap().sessions.len()
     }
 
     pub fn is_session_running(&self, session_id: &str) -> bool {
-        self.active_sessions.lock().unwrap().contains(session_id)
+        self.active_state
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(session_id)
     }
 
     /// Returns the IDs of currently running sessions using `provider_id`.
     pub fn active_sessions_for_provider(&self, provider_id: &str) -> Vec<String> {
-        self.active_provider_sessions
+        self.active_state
             .lock()
             .unwrap()
+            .sessions
             .iter()
             .filter_map(|(sid, pid)| (pid == provider_id).then(|| sid.clone()))
             .collect()
     }
 
     pub fn has_active_sessions_for_provider(&self, provider_id: &str) -> bool {
-        self.active_provider_sessions
+        self.active_state
             .lock()
             .unwrap()
+            .sessions
             .values()
             .any(|pid| pid == provider_id)
     }
 
+    /// Atomically reserves `provider_id` for a CLI update under the same lock
+    /// used for prompt admission. Fails if any session is currently running on
+    /// `provider_id` or another update for it is already in progress.
+    pub fn try_begin_provider_update(&self, provider_id: &str) -> Result<ProviderUpdateGuard> {
+        let mut state = self.active_state.lock().unwrap();
+        let active_count = state
+            .sessions
+            .values()
+            .filter(|pid| pid.as_str() == provider_id)
+            .count();
+        if active_count > 0 {
+            anyhow::bail!(
+                "Cannot update provider '{provider_id}' while {active_count} active session(s) are running. Wait for them to finish or stop them first."
+            );
+        }
+        if !state.updating_providers.insert(provider_id.to_string()) {
+            anyhow::bail!("An update for provider '{provider_id}' is already in progress.");
+        }
+        Ok(ProviderUpdateGuard {
+            active_state: self.active_state.clone(),
+            provider_id: provider_id.to_string(),
+        })
+    }
+
     /// Shuts down idle pooled connections belonging to `provider_id` so the
-    /// next turn spawns the updated CLI binary. Never touches active sessions.
+    /// next turn spawns the updated CLI binary. Never touches active sessions
+    /// or other providers sharing the same CLI kind.
     pub async fn restart_provider_processes(&self, provider_id: &str, kind: ProviderKind) {
         if self.has_active_sessions_for_provider(provider_id) {
             return;
@@ -522,7 +574,14 @@ impl AgentManager {
             ProviderKind::Acp => {
                 let to_close: Vec<Arc<AcpClient>> = {
                     let mut guard = self.acp_sessions.lock().await;
-                    let active_set = self.active_sessions.lock().unwrap().clone();
+                    let active_set: HashSet<String> = self
+                        .active_state
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .keys()
+                        .cloned()
+                        .collect();
                     let ids: Vec<String> = guard
                         .iter()
                         .filter(|(sid, h)| {
@@ -539,10 +598,10 @@ impl AgentManager {
                 }
             }
             ProviderKind::ClaudeCli => {
-                self.claude_pool.shutdown_all().await;
+                self.claude_pool.evict_idle_for_provider(provider_id).await;
             }
             ProviderKind::CodexCli => {
-                self.codex_pool.shutdown_all().await;
+                self.codex_pool.evict_idle_for_provider(provider_id).await;
             }
         }
     }
@@ -550,15 +609,15 @@ impl AgentManager {
     /// Checks whether a new prompt turn can be started for `session_id` without
     /// mutating state (duplicate-run and concurrency-limit preflight).
     pub fn can_start_prompt(&self, session_id: &str) -> Result<()> {
-        let active = self.active_sessions.lock().unwrap();
-        if active.contains(session_id) {
+        let state = self.active_state.lock().unwrap();
+        if state.sessions.contains_key(session_id) {
             anyhow::bail!("Session '{session_id}' is already running");
         }
         if let Some(limit) = self.max_concurrent_sessions() {
-            if active.len() >= limit {
+            if state.sessions.len() >= limit {
                 anyhow::bail!(
                     "Concurrent session limit reached ({}/{}). Wait for an active session to finish or raise the limit in settings.",
-                    active.len(),
+                    state.sessions.len(),
                     limit
                 );
             }
@@ -1312,29 +1371,32 @@ impl AgentManager {
     /// the same session or runs exceeding `max_concurrent_sessions`.
     pub fn try_start_prompt(&self, req: PromptRequest) -> Result<()> {
         {
-            let mut active = self.active_sessions.lock().unwrap();
-            if active.contains(&req.session_id) {
+            let mut state = self.active_state.lock().unwrap();
+            if state.updating_providers.contains(&req.provider.id) {
+                anyhow::bail!(
+                    "Provider '{}' is currently being updated. Please wait until the update finishes.",
+                    req.provider.name
+                );
+            }
+            if state.sessions.contains_key(&req.session_id) {
                 anyhow::bail!("Session '{}' is already running", req.session_id);
             }
             if let Some(limit) = self.max_concurrent_sessions() {
-                if active.len() >= limit {
+                if state.sessions.len() >= limit {
                     anyhow::bail!(
                         "Concurrent session limit reached ({}/{}). Wait for an active session to finish or raise the limit in settings.",
-                        active.len(),
+                        state.sessions.len(),
                         limit
                     );
                 }
             }
-            active.insert(req.session_id.clone());
-        }
-        {
-            let mut by_provider = self.active_provider_sessions.lock().unwrap();
-            by_provider.insert(req.session_id.clone(), req.provider.id.clone());
+            state
+                .sessions
+                .insert(req.session_id.clone(), req.provider.id.clone());
         }
 
         let guard = ActiveRunGuard {
-            active_sessions: self.active_sessions.clone(),
-            active_provider_sessions: self.active_provider_sessions.clone(),
+            active_state: self.active_state.clone(),
             session_id: req.session_id.clone(),
         };
 

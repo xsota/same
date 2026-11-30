@@ -87,6 +87,12 @@ impl SameAppView {
     /// Starts an asynchronous version check across all configured providers.
     pub(super) fn check_provider_updates(&mut self, manual: bool) {
         self.provider_updates.generation = self.provider_updates.generation.wrapping_add(1);
+        // Rebuild pending check IDs for the new generation so skipped/updating
+        // providers from an older generation can never leave the button stuck.
+        self.provider_updates.checking_ids.clear();
+        if !manual && !self.config.provider_updates.auto_check_enabled {
+            return;
+        }
         let generation = self.provider_updates.generation;
         if !manual {
             self.provider_updates.last_auto_check_at = Some(Utc::now());
@@ -187,6 +193,7 @@ impl SameAppView {
         let cwd = self.exec_cwd();
         let cache_ttl = self.config.provider_updates.effective_cache_ttl_minutes();
         let pid = provider.id.clone();
+        let generation = self.provider_updates.generation;
 
         self.rt.spawn(async move {
             let result = update_mgr
@@ -194,6 +201,7 @@ impl SameAppView {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiAsyncMsg::ProviderUpdated {
+                generation,
                 provider_id: pid,
                 result,
             });
@@ -285,12 +293,21 @@ impl SameAppView {
 
     pub(super) fn handle_provider_updated(
         &mut self,
+        generation: u64,
         provider_id: String,
         result: Result<ProviderUpdateOutcome, String>,
     ) {
         self.provider_updates.updating_ids.remove(&provider_id);
         let lang = self.config.language;
         let pname = self.provider_name(&provider_id);
+
+        // If the execution context (project/WSL mode) changed while this update
+        // was running, discard its environment-specific check/models/state and
+        // refresh the current target instead of overwriting it.
+        if generation != self.provider_updates.generation {
+            self.check_provider_updates(false);
+            return;
+        }
 
         match result {
             Ok(outcome) => {
@@ -301,6 +318,7 @@ impl SameAppView {
                     .current_version
                     .clone()
                     .unwrap_or_default();
+                let version_changed = outcome.version_changed;
                 if let Some(check) = outcome.check {
                     self.provider_checks.insert(provider_id.clone(), check);
                 }
@@ -330,14 +348,18 @@ impl SameAppView {
                         NoteKind::Success,
                         match lang {
                             Language::Ja => {
-                                if ver_label.is_empty() {
+                                if !version_changed && !ver_label.is_empty() {
+                                    format!("{pname} は最新の v{ver_label} です（変更なし）")
+                                } else if ver_label.is_empty() {
                                     format!("{pname} をアップデートしました")
                                 } else {
                                     format!("{pname} を v{ver_label} にアップデートしました")
                                 }
                             }
                             Language::En => {
-                                if ver_label.is_empty() {
+                                if !version_changed && !ver_label.is_empty() {
+                                    format!("{pname} is already up to date (v{ver_label})")
+                                } else if ver_label.is_empty() {
                                     format!("Updated {pname}")
                                 } else {
                                     format!("Updated {pname} to v{ver_label}")

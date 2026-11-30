@@ -209,6 +209,7 @@ pub(crate) async fn run_codex_turn(
 ) -> Result<()> {
     let fingerprint = codex_fingerprint(t.provider, t.cwd, t.target, t.mcp_args, t.mcp_hash);
     let mut lease = t.pool.lease(t.session_id).await;
+    lease.set_provider_id(&t.provider.id);
     if lease.reusable(&fingerprint).await.is_none() {
         let mut args = ArgList::new(&t.provider.args);
         args.arg("app-server");

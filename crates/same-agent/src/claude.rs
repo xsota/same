@@ -254,6 +254,7 @@ pub(crate) async fn run_claude_turn(
         t.mcp_hash,
     );
     let mut lease = t.pool.lease(t.session_id).await;
+    lease.set_provider_id(&t.provider.id);
     let mut resume = t.external_session_id.filter(|s| !s.trim().is_empty());
     let mut mode_restarted = false;
     loop {
