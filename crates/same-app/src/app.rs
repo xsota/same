@@ -1,5 +1,6 @@
 mod approvals;
 mod mcp;
+mod memory;
 mod parallel;
 mod skills;
 mod token_stats;
@@ -527,6 +528,7 @@ enum SettingsSection {
     General,
     Appearance,
     Providers,
+    Memory,
     Mcp,
     Skills,
     Usage,
@@ -560,6 +562,7 @@ impl SettingsGroup {
             SettingsGroup::App => &[SettingsSection::General, SettingsSection::Appearance],
             SettingsGroup::Connections => &[
                 SettingsSection::Providers,
+                SettingsSection::Memory,
                 SettingsSection::Mcp,
                 SettingsSection::Skills,
             ],
@@ -574,6 +577,7 @@ impl SettingsSection {
             SettingsSection::General => t(lang, "一般", "General"),
             SettingsSection::Appearance => t(lang, "外観", "Appearance"),
             SettingsSection::Providers => t(lang, "プロバイダ接続", "Providers"),
+            SettingsSection::Memory => t(lang, "メモリー", "Memory"),
             SettingsSection::Mcp => t(lang, "MCP サーバー", "MCP Servers"),
             SettingsSection::Skills => t(lang, "スキル", "Skills"),
             SettingsSection::Usage => t(lang, "使用量", "Usage"),
@@ -586,6 +590,7 @@ impl SettingsSection {
             SettingsSection::General => IconName::Settings2,
             SettingsSection::Appearance => IconName::Palette,
             SettingsSection::Providers => IconName::Bot,
+            SettingsSection::Memory => IconName::FileText,
             SettingsSection::Mcp => IconName::Globe,
             SettingsSection::Skills => IconName::BookOpen,
             SettingsSection::Usage => IconName::ChartPie,
@@ -798,6 +803,8 @@ pub struct SameAppView {
     skills_ui: skills::SkillsUiState,
     // MCP Gateway Manager
     mcp_ui: mcp::McpUiState,
+    // Project / Personal Memory Manager
+    memory_ui: memory::MemoryUiState,
     /// Virtualized rows of the font dropdown, one per `font_rows` entry.
     /// Shared by both pickers (only one is open at a time).
     font_list: ListState,
@@ -1085,6 +1092,17 @@ impl SameAppView {
             cx,
         );
         let mcp_ui = mcp::McpUiState::new(storage.clone(), events.clone(), window, cx);
+        let memory_ui = memory::MemoryUiState::new(window, cx);
+        subscriptions.push(cx.subscribe_in(
+            &memory_ui.search_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.refresh_memory_state(cx);
+                    cx.notify();
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &skills_ui.editor_input,
             window,
@@ -1243,6 +1261,7 @@ impl SameAppView {
             font_search,
             skills_ui,
             mcp_ui,
+            memory_ui,
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
             background_alerts: Vec::new(),
@@ -3886,6 +3905,12 @@ impl SameAppView {
             | SameEvent::McpConfigChanged => {
                 self.refresh_mcp_state();
             }
+            SameEvent::MemoryCreated { .. }
+            | SameEvent::MemoryUpdated { .. }
+            | SameEvent::MemoryDeleted { .. }
+            | SameEvent::MemoryProposalCreated { .. } => {
+                self.refresh_memory_state(cx);
+            }
         }
         (true, false)
     }
@@ -4423,9 +4448,75 @@ impl SameAppView {
             }
         }
 
+        // Build Project/Global Memory context prefix (strictly scoped to the active project,
+        // secret-redacted, framed as untrusted reference data, plus mandatory memory usage guidance).
+        let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+        let global_mem_enabled = self.config.memory.is_global_enabled_for_project(&project.id);
+        let memory_prefix: Option<String> = if proj_mem_enabled || global_mem_enabled {
+            let proj_memories = if proj_mem_enabled {
+                self.storage
+                    .list_memories(
+                        same_core::MemoryScope::Project,
+                        Some(&project.id),
+                        Some(same_core::MemoryStatus::Active),
+                        None,
+                        false,
+                        200,
+                    )
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let personal_memories = if global_mem_enabled {
+                self.storage
+                    .list_memories(
+                        same_core::MemoryScope::Personal,
+                        None,
+                        Some(same_core::MemoryStatus::Active),
+                        None,
+                        false,
+                        50,
+                    )
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let payload = same_core::MemoryContextBuilder::build_injection(
+                if proj_mem_enabled {
+                    Some(project.id.as_str())
+                } else {
+                    None
+                },
+                &proj_memories,
+                &personal_memories,
+                &same_core::MemoryInjectionOptions {
+                    budget_tokens: self.config.memory.inject_budget_tokens,
+                    include_personal: global_mem_enabled,
+                    native_mcp_enabled: proj_mem_enabled || global_mem_enabled,
+                    read_only,
+                },
+            );
+            payload.rendered_prompt
+        } else {
+            None
+        };
+
+        // Inject memory prefix on brand-new provider sessions (or explicit Fresh handoff).
+        if (external_session_id.is_none() || consume_fresh) && memory_prefix.is_some() {
+            if let Some(ref mem_prefix) = memory_prefix {
+                base_prompt = format!("{mem_prefix}{base_prompt}");
+            }
+        }
+
         // Build Context Handoff (delta sync on resume, or Smart/Full handoff on new provider session).
         let mut full_prompt = base_prompt.clone();
-        let mut fallback_handoff_prompt: Option<String> = None;
+        let mut fallback_handoff_prompt: Option<String> = if external_session_id.is_some() {
+            memory_prefix
+                .as_ref()
+                .map(|mem_prefix| format!("{mem_prefix}{base_prompt}"))
+        } else {
+            None
+        };
 
         // Respect any persisted Fresh history cutoff so pre-Fresh messages are
         // never disclosed on retries or later native-session fallbacks.
@@ -4485,7 +4576,11 @@ impl SameAppView {
                     to_provider_id: &provider.id,
                 });
                 if let Some(fb_prefix) = fb_payload.rendered_prompt {
-                    fallback_handoff_prompt = Some(format!("{fb_prefix}{base_prompt}"));
+                    let combined = match memory_prefix.as_deref() {
+                        Some(mp) => format!("{mp}{fb_prefix}{base_prompt}"),
+                        None => format!("{fb_prefix}{base_prompt}"),
+                    };
+                    fallback_handoff_prompt = Some(combined);
                 }
             } else {
                 let payload = ContextManager::build_handoff_payload(&HandoffRequest {
@@ -4605,6 +4700,9 @@ impl SameAppView {
                 workspace_id: self.current_project().map(|p| p.workspace_id.clone()),
                 project_id: self.selected_project_id.clone(),
                 quest_id: session.quest_id.clone(),
+                native_mcp_enabled: proj_mem_enabled || global_mem_enabled,
+                allow_project_memory: proj_mem_enabled,
+                allow_personal_memory_read: global_mem_enabled,
             }),
         });
         if let Err(err) = start_res {
@@ -4868,6 +4966,9 @@ impl SameAppView {
         match section {
             SettingsSection::Providers => {
                 self.refresh_provider_checks();
+            }
+            SettingsSection::Memory => {
+                self.refresh_memory_state_on_open();
             }
             SettingsSection::Mcp => {
                 self.refresh_mcp_state();
@@ -6875,6 +6976,7 @@ impl SameAppView {
             }));
 
         let content: AnyElement = match current {
+            SettingsSection::Memory => self.render_memory_view(cx).into_any_element(),
             SettingsSection::Mcp => self.render_mcp_view(cx).into_any_element(),
             SettingsSection::Skills => self.render_skills_view(cx).into_any_element(),
             SettingsSection::Usage => self.render_usage_view(cx).into_any_element(),
@@ -6887,7 +6989,10 @@ impl SameAppView {
                     SettingsSection::Appearance => self.render_appearance_settings(cx),
                     SettingsSection::Providers => self.render_providers_settings(cx),
                     SettingsSection::About => self.render_about_settings(cx),
-                    SettingsSection::Mcp | SettingsSection::Skills | SettingsSection::Usage => {
+                    SettingsSection::Memory
+                    | SettingsSection::Mcp
+                    | SettingsSection::Skills
+                    | SettingsSection::Usage => {
                         unreachable!()
                     }
                 };
@@ -11100,6 +11205,12 @@ impl Render for SameAppView {
                         {
                             this.mcp_ui.mode = mcp::McpPanelMode::Detail;
                             this.mcp_ui.form_error = None;
+                            window.focus(&this.focus_handle, cx);
+                        } else if this.settings_section == SettingsSection::Memory
+                            && this.memory_ui.mode != memory::MemoryPanelMode::Detail
+                        {
+                            this.memory_ui.mode = memory::MemoryPanelMode::Detail;
+                            this.memory_ui.form_error = None;
                             window.focus(&this.focus_handle, cx);
                         } else {
                             this.close_settings(window, cx);
