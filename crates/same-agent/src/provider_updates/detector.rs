@@ -137,11 +137,14 @@ pub(crate) async fn executable_identity(
         ExecTarget::Host => {
             let mut paths = Vec::new();
             let mut current = Path::new(&launcher).to_path_buf();
-            for _ in 0..40 {
+            for hop in 0..=40 {
                 if let Some((parent, name)) = current.parent().zip(current.file_name()) {
                     if let Ok(parent) = std::fs::canonicalize(parent) {
                         paths.push(parent.join(name).to_string_lossy().into_owned());
                     }
+                }
+                if hop == 40 {
+                    break;
                 }
                 let Ok(link) = std::fs::read_link(&current) else {
                     break;
@@ -156,11 +159,6 @@ pub(crate) async fn executable_identity(
         ExecTarget::Wsl { .. } => wsl_symlink_paths(&launcher, target, cwd, &provider.env).await,
     };
     paths.push(launcher);
-    if cfg!(windows) && matches!(target, ExecTarget::Host) {
-        for path in &mut paths {
-            path.make_ascii_lowercase();
-        }
-    }
     paths.sort_unstable();
     paths.dedup();
     Some(ExecutableIdentity::new(target.clone(), paths))
@@ -175,12 +173,13 @@ async fn wsl_symlink_paths(
     let script = r#"
         path=$1
         count=0
-        while [ "$count" -lt 40 ]; do
+        while [ "$count" -le 40 ]; do
             parent=${path%/*}
             name=${path##*/}
             parent=$(readlink -f -- "${parent:-/}") || break
             path="${parent%/}/$name"
             printf '%s\0' "$path"
+            [ "$count" -eq 40 ] && break
             link=$(readlink -- "$path") || break
             case "$link" in
                 /*) path=$link ;;
@@ -661,6 +660,39 @@ mod tests {
         .unwrap();
 
         assert!(before.matches(&after));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executable_identity_includes_final_target_at_symlink_limit() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let direct = dir.path().join("cli-40");
+        std::fs::write(&direct, "").unwrap();
+        for hop in 0..40 {
+            symlink(
+                format!("cli-{}", hop + 1),
+                dir.path().join(format!("cli-{hop}")),
+            )
+            .unwrap();
+        }
+        let first = dir.path().join("cli-0");
+        let first = executable_identity(
+            &provider("alias", first.to_str().unwrap()),
+            &ExecTarget::Host,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let direct = executable_identity(
+            &provider("direct", direct.to_str().unwrap()),
+            &ExecTarget::Host,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(first.matches(&direct));
     }
 
     #[test]
