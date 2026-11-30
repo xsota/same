@@ -154,7 +154,9 @@ impl SameAppView {
         }
 
         for provider in self.config.providers.clone() {
-            if self.provider_updates.updating_ids.contains(&provider.id) {
+            if (!manual && !provider.enabled)
+                || self.provider_updates.updating_ids.contains(&provider.id)
+            {
                 continue;
             }
             self.spawn_provider_version_check(provider, manual);
@@ -703,8 +705,6 @@ impl SameAppView {
 
         let status = if is_updating {
             ProviderUpdateStatus::Updating
-        } else if is_checking && state.is_none() {
-            ProviderUpdateStatus::Checking
         } else {
             state.map(|s| s.status).unwrap_or(ProviderUpdateStatus::Checking)
         };
@@ -713,7 +713,11 @@ impl SameAppView {
             ProviderUpdateStatus::Checking => (
                 theme.background,
                 theme.muted_foreground,
-                t(lang, "確認中…", "Checking…"),
+                if is_checking {
+                    t(lang, "確認中…", "Checking…")
+                } else {
+                    t(lang, "未確認", "Unchecked")
+                },
             ),
             ProviderUpdateStatus::UpToDate => (
                 status_green().into(),

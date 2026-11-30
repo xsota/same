@@ -41,7 +41,7 @@ impl ProviderInstallationDetector {
         let (current_version, raw_version_output) = match version_probe {
             Some(raw) => {
                 let parsed = extract_semver(&raw).map(|v| v.to_string());
-                (parsed, Some(raw))
+                (parsed, Some(raw.chars().take(512).collect()))
             }
             None => (None, None),
         };
@@ -285,11 +285,14 @@ async fn probe_version(
     if !out.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let combined = if !stdout.is_empty() { stdout } else { stderr };
-    let first_line = combined.lines().next().unwrap_or("").trim().to_string();
-    (!first_line.is_empty()).then_some(first_line)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut lines = stdout.lines().chain(stderr.lines()).map(str::trim);
+    lines
+        .clone()
+        .find(|line| extract_semver(line).is_some())
+        .or_else(|| lines.find(|line| !line.is_empty()))
+        .map(str::to_owned)
 }
 
 fn dedup_paths(stdout: &str) -> Vec<String> {
@@ -335,13 +338,6 @@ pub fn classify_install_method(
     if contains("/mise/installs/") || contains("/.local/share/mise/") {
         return (InstallMethod::Mise, None);
     }
-    if contains("/opt/homebrew/")
-        || contains("/usr/local/cellar/")
-        || contains("/home/linuxbrew/")
-        || contains("/homebrew/")
-    {
-        return (InstallMethod::Homebrew, None);
-    }
     if contains("/.bun/") || contains("/bun/bin/") {
         return (
             InstallMethod::Bun,
@@ -372,6 +368,14 @@ pub fn classify_install_method(
             InstallMethod::Npm,
             extract_npm_package_from_paths(&paths),
         );
+    }
+
+    if let Some((package, is_cask)) = spec.and_then(|s| s.homebrew) {
+        let directory = if is_cask { "caskroom" } else { "cellar" };
+        let owned_path = format!("/{directory}/{package}/");
+        if contains(&owned_path) {
+            return (InstallMethod::Homebrew, None);
+        }
     }
 
     // Native / standalone CLI installations that support built-in self-update.
@@ -557,12 +561,18 @@ mod tests {
         assert_eq!(m, InstallMethod::Npm);
         assert_eq!(pkg.as_deref(), Some("@openai/codex"));
 
-        let (m, _) = classify_install_method(
-            Some("/opt/homebrew/bin/codex"),
-            None,
-            codex_spec,
+        let install_method = |resolved| {
+            classify_install_method(Some("/opt/homebrew/bin/codex"), resolved, codex_spec).0
+        };
+        assert_eq!(install_method(None), InstallMethod::Unknown);
+        assert_eq!(
+            install_method(Some("/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js")),
+            InstallMethod::Npm
         );
-        assert_eq!(m, InstallMethod::Homebrew);
+        assert_eq!(
+            install_method(Some("/opt/homebrew/Caskroom/codex/0.172.0/codex")),
+            InstallMethod::Homebrew
+        );
 
         let claude_spec = resolve_spec(&provider("claude", "claude"));
         let (m, _) = classify_install_method(

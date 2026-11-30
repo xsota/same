@@ -112,7 +112,7 @@ async fn detector_handles_explicit_path_and_extracts_version() {
     let dir = std::env::temp_dir().join(format!("same-prov-test-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let bin = dir.join("dummy-cli");
-    std::fs::write(&bin, "#!/bin/sh\necho 'dummy-cli v3.14.15'\n").unwrap();
+    std::fs::write(&bin, "#!/bin/sh\necho 'startup notice'\necho 'dummy-cli v3.14.15'\n").unwrap();
     let mut perms = std::fs::metadata(&bin).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).unwrap();
