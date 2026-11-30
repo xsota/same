@@ -7,6 +7,7 @@ pub mod manager;
 pub mod mcp;
 pub mod permissions;
 pub mod process;
+pub mod provider_updates;
 pub mod quota;
 pub mod skills;
 pub mod stats;
@@ -17,6 +18,11 @@ pub use manager::{
     SetupOutcome,
 };
 pub use mcp::{prepare_mcp_delivery, McpDeliveryPlan, PromptMcpContext};
+pub use provider_updates::{
+    ProviderCompatibilityChecker, ProviderInstallationDetector, ProviderUpdateExecution,
+    ProviderUpdateManager, ProviderUpdateOutcome, ProviderUpdateSpec, ProviderUpdater,
+    ProviderVersionChecker, UpdateCommandSpec,
+};
 pub use same_acp::exec::{self, ExecPreference, ExecTarget};
 pub use skills::{
     discover_external_skills, generate_skill_draft, provider_skill_method, GeneratedSkillDraft,

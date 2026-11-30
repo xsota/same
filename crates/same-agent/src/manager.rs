@@ -359,6 +359,8 @@ pub struct AgentManager {
     codex_pool: Arc<CodexPool>,
     /// Currently executing SAME session IDs (prevents duplicate runs & tracks concurrency).
     active_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Maps currently executing SAME session IDs to their provider ID (for update protection).
+    active_provider_sessions: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Sessions locked to Read Only mode; live approval-mode changes cannot elevate them.
     read_only_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
     max_concurrent_sessions: Arc<AtomicUsize>,
@@ -366,12 +368,16 @@ pub struct AgentManager {
 
 struct ActiveRunGuard {
     active_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
+    active_provider_sessions: Arc<std::sync::Mutex<HashMap<String, String>>>,
     session_id: String,
 }
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.active_sessions.lock() {
+            guard.remove(&self.session_id);
+        }
+        if let Ok(mut guard) = self.active_provider_sessions.lock() {
             guard.remove(&self.session_id);
         }
     }
@@ -411,6 +417,7 @@ impl AgentManager {
             claude_controls: ClaudeControls::default(),
             codex_pool: Arc::new(CodexPool::default()),
             active_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            active_provider_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             read_only_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             // 0 = unlimited (default).
             max_concurrent_sessions: Arc::new(AtomicUsize::new(0)),
@@ -485,6 +492,59 @@ impl AgentManager {
 
     pub fn is_session_running(&self, session_id: &str) -> bool {
         self.active_sessions.lock().unwrap().contains(session_id)
+    }
+
+    /// Returns the IDs of currently running sessions using `provider_id`.
+    pub fn active_sessions_for_provider(&self, provider_id: &str) -> Vec<String> {
+        self.active_provider_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(sid, pid)| (pid == provider_id).then(|| sid.clone()))
+            .collect()
+    }
+
+    pub fn has_active_sessions_for_provider(&self, provider_id: &str) -> bool {
+        self.active_provider_sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|pid| pid == provider_id)
+    }
+
+    /// Shuts down idle pooled connections belonging to `provider_id` so the
+    /// next turn spawns the updated CLI binary. Never touches active sessions.
+    pub async fn restart_provider_processes(&self, provider_id: &str, kind: ProviderKind) {
+        if self.has_active_sessions_for_provider(provider_id) {
+            return;
+        }
+        match kind {
+            ProviderKind::Acp => {
+                let to_close: Vec<Arc<AcpClient>> = {
+                    let mut guard = self.acp_sessions.lock().await;
+                    let active_set = self.active_sessions.lock().unwrap().clone();
+                    let ids: Vec<String> = guard
+                        .iter()
+                        .filter(|(sid, h)| {
+                            h.provider_id == provider_id && !active_set.contains(*sid)
+                        })
+                        .map(|(sid, _)| sid.clone())
+                        .collect();
+                    ids.into_iter()
+                        .filter_map(|sid| guard.remove(&sid).map(|h| h.client))
+                        .collect()
+                };
+                for client in to_close {
+                    client.shutdown().await;
+                }
+            }
+            ProviderKind::ClaudeCli => {
+                self.claude_pool.shutdown_all().await;
+            }
+            ProviderKind::CodexCli => {
+                self.codex_pool.shutdown_all().await;
+            }
+        }
     }
 
     /// Checks whether a new prompt turn can be started for `session_id` without
@@ -1267,9 +1327,14 @@ impl AgentManager {
             }
             active.insert(req.session_id.clone());
         }
+        {
+            let mut by_provider = self.active_provider_sessions.lock().unwrap();
+            by_provider.insert(req.session_id.clone(), req.provider.id.clone());
+        }
 
         let guard = ActiveRunGuard {
             active_sessions: self.active_sessions.clone(),
+            active_provider_sessions: self.active_provider_sessions.clone(),
             session_id: req.session_id.clone(),
         };
 

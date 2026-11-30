@@ -6020,6 +6020,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "directories",
+ "reqwest 0.12.28",
  "same-acp",
  "same-core",
  "same-mcp",
