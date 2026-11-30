@@ -2,6 +2,7 @@ mod approvals;
 mod mcp;
 mod memory;
 mod parallel;
+mod provider_updates;
 mod skills;
 mod token_stats;
 mod usage;
@@ -423,6 +424,15 @@ enum UiAsyncMsg {
     Event(SameEvent),
     /// A provider check, tagged with the check generation it belongs to.
     ProviderCheck(u64, ProviderCheckResult),
+    ProviderVersionChecked {
+        generation: u64,
+        state: same_core::ProviderVersionState,
+        manual: bool,
+    },
+    ProviderUpdated {
+        provider_id: String,
+        result: Result<same_agent::ProviderUpdateOutcome, String>,
+    },
     ConnectResult {
         provider_id: String,
         ok: bool,
@@ -696,6 +706,7 @@ pub struct SameAppView {
     /// The model an agent says a session is using, by session id.
     agent_current_model: HashMap<String, String>,
     provider_checks: HashMap<String, ProviderCheckResult>,
+    provider_updates: provider_updates::ProviderUpdatesUiState,
     /// Bumped whenever checks are restarted (e.g. on project switch), so
     /// results for another project's environment are dropped.
     check_generation: u64,
@@ -1135,6 +1146,7 @@ impl SameAppView {
             },
         ));
 
+        let provider_version_cache = paths.data_dir.join("provider_version_cache.json");
         let mut app = Self {
             rt,
             paths,
@@ -1181,6 +1193,9 @@ impl SameAppView {
             agent_default_model: HashMap::new(),
             agent_current_model: HashMap::new(),
             provider_checks: HashMap::new(),
+            provider_updates: provider_updates::ProviderUpdatesUiState::new(Some(
+                provider_version_cache,
+            )),
             check_generation: 0,
             connect_results: HashMap::new(),
             login_results: HashMap::new(),
@@ -1298,7 +1313,24 @@ impl SameAppView {
         app.reload_skills_state();
         app.trigger_external_skill_discovery();
         app.refresh_provider_checks();
+        if app.config.provider_updates.auto_check_enabled {
+            app.check_provider_updates(false);
+        }
         app.check_for_updates(false);
+        // Periodic background check for provider CLI updates (non-blocking, cached).
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(provider_updates::PROVIDER_UPDATE_TICK)
+                .await;
+            let alive = this.update(cx, |view, cx| {
+                view.tick_provider_updates();
+                cx.notify();
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
         // Keeps the usage limits (title bar rings, dashboard) current.
         app.refresh_quotas(Duration::ZERO, None);
         cx.spawn(async move |this, cx| loop {
@@ -2502,6 +2534,7 @@ impl SameAppView {
         self.trigger_external_skill_discovery();
         // Another project may run its agents somewhere else (e.g. WSL).
         self.refresh_provider_checks();
+        self.check_provider_updates(false);
     }
 
     fn create_project_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2865,6 +2898,7 @@ impl SameAppView {
             }
         }
         self.refresh_provider_checks();
+        self.check_provider_updates(false);
     }
 
     fn test_provider_connection(&self, provider: ProviderConfig) {
@@ -3308,6 +3342,19 @@ impl SameAppView {
                         ));
                     }
                 }
+            }
+            UiAsyncMsg::ProviderVersionChecked {
+                generation,
+                state,
+                manual,
+            } => {
+                self.handle_provider_version_checked(generation, state, manual);
+            }
+            UiAsyncMsg::ProviderUpdated {
+                provider_id,
+                result,
+            } => {
+                self.handle_provider_updated(provider_id, result);
             }
             UiAsyncMsg::ProviderCheck(generation, res) => {
                 if generation == self.check_generation {
@@ -5502,6 +5549,10 @@ impl SameAppView {
                             .gap_1p5()
                             .child(updater::display_version())
                             .when_some(
+                                self.render_sidebar_provider_update_badge(cx),
+                                |el, badge| el.child(badge),
+                            )
+                            .when_some(
                                 match &self.update_state {
                                     UpdateState::Available(info) => {
                                         Some(format!("↑ v{}", info.version))
@@ -6123,6 +6174,8 @@ impl SameAppView {
                         .into_any_element(),
                 ),
             ))
+            // Provider CLI version management & batch update toolbar
+            .child(self.render_provider_update_toolbar(cx))
             // Provider cards
             .children(self.config.providers.iter().enumerate().map(|(idx, p)| {
                 self.render_provider_card(idx, p, cx)
@@ -6487,6 +6540,8 @@ impl SameAppView {
                             .child(cap)
                     })),
             )
+            // Version, installation method, update controls & logs
+            .child(self.render_provider_version_panel(p, cx))
             // Login output if any
             .when_some(login_res.cloned(), |el, msg| {
                 let in_app_active = self
