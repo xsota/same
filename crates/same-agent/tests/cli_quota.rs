@@ -1,4 +1,4 @@
-//! Reads the usage limits from the real `claude` and `codex` CLIs. They need
+//! Reads the usage limits from the real `claude`, `codex`, and `agy` CLIs. They need
 //! logged-in CLIs (with a plan, not an API key), so they are ignored by
 //! default: `cargo test -p same-agent --test cli_quota -- --ignored`
 //! (no tokens are spent: no turn is run).
@@ -44,6 +44,23 @@ async fn codex_quota() {
     assert_plan_limits(fetch("codex").await);
 }
 
+#[tokio::test]
+#[ignore]
+async fn antigravity_quota() {
+    let report = fetch("antigravity").await;
+    let QuotaReport::Available(snap) = report else {
+        panic!("expected Antigravity quotas, got {report:?}");
+    };
+    assert!(!snap.windows.is_empty());
+    for window in snap.windows {
+        assert!(matches!(
+            window.kind,
+            same_core::QuotaWindowKind::Model { .. }
+        ));
+        assert!((0.0..=100.0).contains(&window.used_percent));
+    }
+}
+
 /// Token statistics from the real local history (Claude Code, Codex) and
 /// `opencode stats`: `cargo test -p same-agent --test cli_quota -- --ignored stats`
 async fn stats(id: &str, days: u32) -> same_core::TokenStats {
@@ -82,6 +99,21 @@ async fn stats_claude() {
 #[ignore]
 async fn stats_codex() {
     stats("codex", 30).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn stats_antigravity() {
+    let stats = stats("antigravity", 30).await;
+    assert!(stats.total.total() > 0, "expected recent transcript usage");
+    assert_eq!(
+        stats
+            .models
+            .iter()
+            .map(|(_, counts)| counts.total())
+            .sum::<u64>(),
+        stats.total.total()
+    );
 }
 
 #[tokio::test]

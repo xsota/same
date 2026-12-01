@@ -16,10 +16,8 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme};
-use same_core::{
-    Language, ProviderConfig, ProviderKind, QuotaReport, QuotaSnapshot, QuotaWindow,
-    QuotaWindowKind,
-};
+use same_agent::quota::reports_quota;
+use same_core::{Language, ProviderConfig, QuotaReport, QuotaSnapshot, QuotaWindow, QuotaWindowKind};
 use std::time::Duration;
 
 /// While the dashboard is open, limits older than this are fetched again.
@@ -57,14 +55,6 @@ pub(super) struct ProviderQuotaSummary {
     pub remaining_percent: f64,
     /// Reset time of the most constrained active window, if reported.
     pub resets_at: Option<DateTime<Utc>>,
-}
-
-/// Providers whose CLI can be asked for its limits.
-fn reports_quota(provider: &ProviderConfig) -> bool {
-    matches!(
-        provider.kind,
-        ProviderKind::ClaudeCli | ProviderKind::CodexCli
-    )
 }
 
 impl SameAppView {

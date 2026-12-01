@@ -46,6 +46,8 @@ fn series_color(source: StatsSource, mode: ThemeMode) -> Hsla {
         (StatsSource::Claude, ThemeMode::Light) => 0x257de0,
         (StatsSource::Codex, ThemeMode::Light) => 0xf47230,
         (StatsSource::OpenCode, ThemeMode::Light) => 0x00b894,
+        (StatsSource::Antigravity, ThemeMode::Dark) => 0xa78bfa,
+        (StatsSource::Antigravity, ThemeMode::Light) => 0x7c3aed,
     };
     rgb(hex).into()
 }
@@ -715,13 +717,13 @@ impl SameAppView {
 /// `codex-acp` with the same home) are not double-counted.
 fn stats_store_key(p: &ProviderConfig, source: StatsSource) -> (u8, String, String) {
     let (tag, dir_var) = match source {
-        StatsSource::Claude => (0u8, "CLAUDE_CONFIG_DIR"),
-        StatsSource::Codex => (1u8, "CODEX_HOME"),
-        StatsSource::OpenCode => (2u8, "XDG_DATA_HOME"),
+        StatsSource::Claude => (0u8, Some("CLAUDE_CONFIG_DIR")),
+        StatsSource::Codex => (1u8, Some("CODEX_HOME")),
+        StatsSource::OpenCode => (2u8, Some("XDG_DATA_HOME")),
+        StatsSource::Antigravity => (3u8, None),
     };
-    let dir = p
-        .env
-        .get(dir_var)
+    let dir = dir_var
+        .and_then(|name| p.env.get(name))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();

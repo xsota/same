@@ -8,10 +8,12 @@
 //! - Codex: `~/.codex/sessions/**/*.jsonl` (or `$CODEX_HOME`): the per-response
 //!   `token_usage_record` lines (deduplicated by response id), or, in older
 //!   files without them, the growth of `token_count` totals.
+//! - Antigravity: per-step usage from saved CLI transcripts.
 //! - OpenCode: its own `opencode stats --json`, which also reports a cost.
 //!
 //! Everything else is unavailable. Only files are read; no service is asked.
 
+use crate::quota::is_antigravity;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Utc};
 use same_acp::exec::{build_command, ExecTarget};
@@ -31,6 +33,7 @@ pub enum StatsSource {
     Claude,
     Codex,
     OpenCode,
+    Antigravity,
 }
 
 /// The history `provider` keeps, if SAME can read it.
@@ -38,6 +41,7 @@ pub fn stats_source(provider: &ProviderConfig) -> Option<StatsSource> {
     match provider.kind {
         ProviderKind::ClaudeCli => Some(StatsSource::Claude),
         ProviderKind::CodexCli => Some(StatsSource::Codex),
+        ProviderKind::Acp if is_antigravity(provider) => Some(StatsSource::Antigravity),
         ProviderKind::Acp => {
             let name = Path::new(&provider.command)
                 .file_stem()
@@ -79,12 +83,17 @@ pub async fn fetch_stats(
     let fut = async {
         match source {
             StatsSource::Claude => {
-                let root = data_dir(provider, target, cwd, "CLAUDE_CONFIG_DIR", ".claude").await?;
+                let root =
+                    data_dir(provider, target, cwd, Some("CLAUDE_CONFIG_DIR"), ".claude").await?;
                 scan_blocking(move || scan_claude(&root.join("projects"), first, today)).await
             }
             StatsSource::Codex => {
-                let root = data_dir(provider, target, cwd, "CODEX_HOME", ".codex").await?;
+                let root = data_dir(provider, target, cwd, Some("CODEX_HOME"), ".codex").await?;
                 scan_blocking(move || scan_codex(&root, first, today)).await
+            }
+            StatsSource::Antigravity => {
+                let root = data_dir(provider, target, cwd, None, ".gemini/antigravity-cli").await?;
+                scan_blocking(move || scan_antigravity(&root.join("brain"), first, today)).await
             }
             StatsSource::OpenCode => opencode_stats(provider, target, cwd, first, today).await,
         }
@@ -110,19 +119,22 @@ async fn data_dir(
     provider: &ProviderConfig,
     target: &ExecTarget,
     cwd: &Path,
-    env_var: &str,
+    env_var: Option<&str>,
     default: &str,
 ) -> Result<PathBuf> {
     match target {
         ExecTarget::Host => {
-            if let Some(dir) = provider
-                .env
-                .get(env_var)
-                .cloned()
-                .or_else(|| std::env::var(env_var).ok())
+            if let Some(dir) = env_var
+                .and_then(|name| {
+                    provider
+                        .env
+                        .get(name)
+                        .cloned()
+                        .or_else(|| std::env::var(name).ok())
+                })
                 .filter(|d| !d.is_empty())
             {
-                let raw = if env_var == "CLAUDE_CONFIG_DIR" {
+                let raw = if env_var == Some("CLAUDE_CONFIG_DIR") {
                     first_dir(&dir)
                 } else {
                     dir.trim()
@@ -145,7 +157,10 @@ async fn data_dir(
             Ok(home.join(default))
         }
         ExecTarget::Wsl { .. } => {
-            let script = format!(r#"printf '%s\n%s' "$HOME" "${{{env_var}:-}}""#);
+            let script = match env_var {
+                Some(name) => format!(r#"printf '%s\n%s' "$HOME" "${{{name}:-}}""#),
+                None => r#"printf '%s\n' "$HOME""#.to_string(),
+            };
             let mut cmd = build_command(
                 target,
                 "sh",
@@ -161,7 +176,7 @@ async fn data_dir(
             let home = lines.next().unwrap_or("").trim().to_string();
             let custom = lines.next().unwrap_or("").trim().to_string();
             let linux = if !custom.is_empty() {
-                if env_var == "CLAUDE_CONFIG_DIR" {
+                if env_var == Some("CLAUDE_CONFIG_DIR") {
                     first_dir(&custom).to_string()
                 } else {
                     custom
@@ -264,9 +279,9 @@ fn local_midnight(day: NaiveDate) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// The local date of an RFC 3339 `timestamp` field, if it is in the period.
-fn day_of(val: &Value, first: NaiveDate, today: NaiveDate) -> Option<NaiveDate> {
-    let ts = val.get("timestamp")?.as_str()?;
+/// The local date of an RFC 3339 timestamp, if it is in the period.
+fn day_of(val: &Value, field: &str, first: NaiveDate, today: NaiveDate) -> Option<NaiveDate> {
+    let ts = val.get(field)?.as_str()?;
     let day = DateTime::parse_from_rfc3339(ts)
         .ok()?
         .with_timezone(&Local)
@@ -301,6 +316,56 @@ fn scan_claude(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option
     Ok(Some(tally.finish(first, today, None)))
 }
 
+fn scan_antigravity(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option<TokenStats>> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let mut tally = Tally::default();
+    let mut found = false;
+    let since = local_midnight(first);
+    for entry in std::fs::read_dir(root)?.flatten() {
+        let path = entry.path().join(".system_generated/logs/transcript.jsonl");
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        found = true;
+        if file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time < since)
+        {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(day) = day_of(&val, "created_at", first, today) else {
+                continue;
+            };
+            // Antigravity records uncached input and cache reads separately.
+            let counts = TokenCounts {
+                input: u(&val, "input_tokens"),
+                output: u(&val, "output_tokens"),
+                cache_read: u(&val, "cache_read_tokens"),
+                cache_write: 0,
+            };
+            if counts.is_zero() {
+                continue;
+            }
+            if let Some(step) = val["step_index"].as_u64() {
+                if !seen.insert(step) {
+                    continue;
+                }
+            }
+            let model = val["model"].as_str().unwrap_or("");
+            tally.add(day, model, &counts);
+        }
+    }
+    Ok(found.then(|| tally.finish(first, today, None)))
+}
+
 fn claude_line(
     val: &Value,
     first: NaiveDate,
@@ -321,7 +386,7 @@ fn claude_line(
     if model == "<synthetic>" {
         return;
     }
-    let Some(day) = day_of(val, first, today) else {
+    let Some(day) = day_of(val, "timestamp", first, today) else {
         return;
     };
     let msg_id = msg.get("id").and_then(Value::as_str);
@@ -419,7 +484,7 @@ fn codex_file(
                         continue;
                     }
                 }
-                if let Some(day) = day_of(val, first, today) {
+                if let Some(day) = day_of(val, "timestamp", first, today) {
                     tally.add(day, &model, &codex_counts(usage));
                 }
             }
@@ -443,7 +508,7 @@ fn codex_file(
                         .unwrap_or_default(),
                 };
                 prev_total = Some(total);
-                if let Some(day) = day_of(val, first, today) {
+                if let Some(day) = day_of(val, "timestamp", first, today) {
                     tally.add(day, &model, &delta);
                 }
             }
@@ -695,6 +760,41 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_counts_distinct_steps_in_each_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let step = |day, index| {
+            json!({
+                "created_at": ts(day), "step_index": index, "model": "Gemini",
+                "input_tokens": 5, "output_tokens": 2, "cache_read_tokens": 50
+            })
+        };
+        for (conversation, lines) in [
+            ("first", vec![step(6, 1), step(6, 1), step(4, 2)]),
+            ("second", vec![step(5, 1)]),
+        ] {
+            let dir = root
+                .path()
+                .join(conversation)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            let transcript = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(dir.join("transcript.jsonl"), transcript).unwrap();
+        }
+
+        let stats = scan_antigravity(root.path(), d(5), d(6)).unwrap().unwrap();
+        assert_eq!(stats.total.input, 10);
+        assert_eq!(stats.total.output, 4);
+        assert_eq!(stats.total.cache_read, 100);
+        assert_eq!(stats.days[0].1.total(), 57);
+        assert_eq!(stats.days[1].1.total(), 57);
+        assert_eq!(stats.models, vec![("Gemini".to_string(), stats.total)]);
+    }
+
+    #[test]
     fn sources_by_kind_and_command() {
         let p = |kind, command: &str| ProviderConfig {
             kind,
@@ -709,6 +809,9 @@ mod tests {
             stats_source(&p(ProviderKind::Acp, "/usr/bin/opencode")),
             Some(StatsSource::OpenCode)
         );
-        assert_eq!(stats_source(&p(ProviderKind::Acp, "agy")), None);
+        assert_eq!(
+            stats_source(&p(ProviderKind::Acp, r"C:\Antigravity\agy.exe")),
+            Some(StatsSource::Antigravity)
+        );
     }
 }

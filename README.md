@@ -54,11 +54,12 @@ On Windows, agents run where the project lives. A project folder inside WSL (`\\
 
 ## Usage Dashboard
 
-The title bar shows a ring per Claude Code / Codex provider, filled to the limit closest to running out (amber at 80%, red at 95%). Hover a ring for its limits and reset times; click it for the **Usage** screen (click again to go back), which shows a bar per limit (5-hour, weekly, and any per-model limit), the share used and left, and the time until it resets.
+The title bar shows a ring per Claude Code, Codex, or Antigravity provider, filled to the limit closest to running out (amber at 80%, red at 95%). Hover a ring for its limits and reset times; click it for the **Usage** screen (click again to go back), which shows a bar per limit (5-hour, weekly, and any per-model limit), the share used and left, and the time until it resets.
 
 - Claude Code: the `get_usage` control request of `claude -p --input-format stream-json`.
 - Codex: `account/rateLimits/read` on `codex app-server`.
-- ACP agents: shown as unavailable (ACP has no way to ask). Logins without plan limits (e.g. API keys) are shown as unavailable too; SAME never estimates a number.
+- Antigravity: the model group quotas from `agy --print /usage --output-format json`.
+- Other ACP agents are shown as unavailable. Logins without plan limits (e.g. API keys) are shown as unavailable too; SAME never estimates a number.
 
 No turn is run, so no tokens are spent. Limits are fetched at launch, every 10 minutes (every 5 while the Usage screen is open), after a turn of that provider ends (if older than a minute), and with **Refresh**. They belong to the CLI's login where the current project's agents run (Windows or WSL). Each fetch starts the CLI once, so its startup hooks (e.g. Claude Code `SessionStart` hooks) run too.
 
@@ -69,8 +70,7 @@ Below the limits, **Token usage** totals the tokens each CLI used today, over 7 
 - Claude Code: `~/.claude/projects/**/*.jsonl` (or `$CLAUDE_CONFIG_DIR`), deduplicated by message and request id.
 - Codex: `~/.codex/sessions/**/*.jsonl` (or `$CODEX_HOME`), deduplicated by response id.
 - OpenCode: `opencode stats --json`, which also reports a cost (shown as is; SAME estimates no cost).
-
-Antigravity keeps no history SAME can read.
+- Antigravity: saved CLI transcripts at `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, deduplicated by step within each conversation. Totals cover conversations with saved transcripts.
 
 ## Picking the Agent and Model
 

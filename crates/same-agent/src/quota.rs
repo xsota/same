@@ -4,25 +4,40 @@
 //! - Claude Code: the stream-json `get_usage` control request (with
 //!   `skip_behaviors`, so the CLI does not scan local transcripts).
 //! - Codex: `account/rateLimits/read` on `codex app-server`.
-//! - ACP agents: no standard way to ask, so always unavailable.
+//! - Antigravity: the structured output of the CLI's `/usage` command.
 //!
 //! Only what the provider reports is returned; nothing is estimated.
 
 use crate::discovery::json_lines_exchange;
-use anyhow::{anyhow, Result};
+use crate::provider_updates::spec::normalized_command_name;
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use same_acp::exec::ExecTarget;
+use same_acp::exec::{build_command, ExecTarget};
 use same_core::{
     ProviderConfig, ProviderKind, QuotaReport, QuotaSnapshot, QuotaWindow, QuotaWindowKind,
 };
 use serde_json::{json, Value};
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
 
 const FIVE_HOURS: u32 = 5 * 60;
 const SEVEN_DAYS: u32 = 7 * 24 * 60;
+
+pub(crate) fn is_antigravity(provider: &ProviderConfig) -> bool {
+    provider.kind == ProviderKind::Acp
+        && (provider.id == "antigravity" || normalized_command_name(&provider.command) == "agy")
+}
+
+/// Whether SAME has a quota adapter for this provider.
+pub fn reports_quota(provider: &ProviderConfig) -> bool {
+    matches!(
+        provider.kind,
+        ProviderKind::ClaudeCli | ProviderKind::CodexCli
+    ) || is_antigravity(provider)
+}
 
 /// Returns `provider`'s quota when run in `target`. An `Err` is a failure to
 /// ask (the agent did not start or answer); a provider that cannot report
@@ -34,6 +49,9 @@ pub async fn fetch_quota(
 ) -> Result<QuotaReport> {
     let fut = async {
         match provider.kind {
+            ProviderKind::Acp if is_antigravity(provider) => {
+                fetch_antigravity(provider, target, cwd).await
+            }
             ProviderKind::Acp => Ok(QuotaReport::Unavailable(
                 "ACP agents do not report usage limits".to_string(),
             )),
@@ -44,6 +62,88 @@ pub async fn fetch_quota(
     tokio::time::timeout(QUOTA_TIMEOUT, fut)
         .await
         .map_err(|_| anyhow!("timed out"))?
+}
+
+async fn fetch_antigravity(
+    provider: &ProviderConfig,
+    target: &ExecTarget,
+    cwd: &Path,
+) -> Result<QuotaReport> {
+    // The configured arguments launch ACP. The slash command runs in print mode.
+    let args = ["--print", "/usage", "--output-format", "json"].map(str::to_string);
+    let output = build_command(target, &provider.command, &args, cwd, &provider.env)
+        .await
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .with_context(|| format!("Failed to run '{}'", provider.command))?;
+    if !output.status.success() {
+        return Err(anyhow!("Antigravity /usage exited with {}", output.status));
+    }
+    let value =
+        serde_json::from_slice(&output.stdout).context("Antigravity /usage did not return JSON")?;
+    Ok(parse_antigravity_usage(&value, Utc::now()))
+}
+
+fn parse_antigravity_usage(value: &Value, now: DateTime<Utc>) -> QuotaReport {
+    let unavailable =
+        || QuotaReport::Unavailable("Antigravity /usage returned no quota data".to_string());
+    if value["status"].as_str() != Some("SUCCESS")
+        || value["command"]["name"].as_str() != Some("usage")
+    {
+        return unavailable();
+    }
+    let Some(groups) = value["command"]["data"]["groups"].as_array() else {
+        return unavailable();
+    };
+    let mut windows = Vec::new();
+    for group in groups {
+        let (Some(model), Some(buckets)) = (
+            group["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty()),
+            group["buckets"].as_array(),
+        ) else {
+            continue;
+        };
+        for bucket in buckets {
+            let minutes = match bucket["window"].as_str() {
+                Some("weekly") => SEVEN_DAYS,
+                Some("5h") => FIVE_HOURS,
+                _ => continue,
+            };
+            let Some(remaining) = bucket["remaining_fraction"]
+                .as_f64()
+                .filter(|fraction| (0.0..=1.0).contains(fraction))
+            else {
+                continue;
+            };
+            let resets_at = bucket["reset_time"]
+                .as_str()
+                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                // The CLI uses the Unix epoch for a bucket without a scheduled reset.
+                .filter(|time| time.timestamp() > 0)
+                .map(|time| time.with_timezone(&Utc));
+            windows.push(QuotaWindow {
+                kind: QuotaWindowKind::Model {
+                    minutes,
+                    model: model.to_string(),
+                },
+                used_percent: (1.0 - remaining) * 100.0,
+                resets_at,
+            });
+        }
+    }
+    if windows.is_empty() {
+        return unavailable();
+    }
+    QuotaReport::Available(QuotaSnapshot {
+        plan: None,
+        windows,
+        fetched_at: now,
+    })
 }
 
 async fn fetch_claude(
