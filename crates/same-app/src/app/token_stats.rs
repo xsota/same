@@ -3,7 +3,7 @@
 //! history each CLI keeps on this machine (see `same_agent::stats`).
 
 use super::usage::local_time;
-use super::{settings_card, settings_header, SameAppView, UiAsyncMsg};
+use super::{settings_card, settings_header, SameAppView, SettingsSection, UiAsyncMsg};
 use crate::i18n::t;
 use crate::theme::status_red;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
@@ -115,10 +115,21 @@ impl SameAppView {
             .collect()
     }
 
+    /// Discards reads from the previous provider settings or project.
+    pub(super) fn invalidate_token_stats(&mut self) {
+        self.stats_generation = self.stats_generation.wrapping_add(1);
+        self.stats.clear();
+        self.stats_fetching.clear();
+        if self.is_viewing_section(SettingsSection::Usage) {
+            self.refresh_stats(Duration::ZERO);
+        }
+    }
+
     /// Reads the history of every provider whose last read is older than
     /// `max_age`, or was for another period or environment.
     pub(super) fn refresh_stats(&mut self, max_age: Duration) {
         let context = self.exec_label();
+        let generation = self.stats_generation;
         let days = self.stats_days;
         let now = Utc::now();
         let stale: Vec<ProviderConfig> = self
@@ -148,6 +159,7 @@ impl SameAppView {
                 let (target, res) = manager.fetch_stats(&provider, pref, &cwd, days).await;
                 let _ = tx.send(UiAsyncMsg::StatsFetched {
                     provider_id: provider.id,
+                    generation,
                     days,
                     context,
                     target,
@@ -160,11 +172,15 @@ impl SameAppView {
     pub(super) fn on_stats_fetched(
         &mut self,
         provider_id: String,
+        generation: u64,
         days: u32,
         context: String,
         target: String,
         result: Result<(StatsReport, Option<PathBuf>), String>,
     ) {
+        if generation != self.stats_generation {
+            return;
+        }
         self.stats_fetching.remove(&provider_id);
         if context != self.exec_label() {
             self.refresh_stats(Duration::ZERO);

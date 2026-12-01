@@ -481,6 +481,7 @@ enum UiAsyncMsg {
     },
     StatsFetched {
         provider_id: String,
+        generation: u64,
         days: u32,
         context: String,
         target: String,
@@ -700,6 +701,7 @@ pub struct SameAppView {
     stats: HashMap<String, StatsEntry>,
     /// Providers with a token-history read in flight.
     stats_fetching: HashSet<String>,
+    stats_generation: u64,
     /// The period of the token statistics, in days (1 = today).
     stats_days: u32,
     /// Count prompt-cache tokens in the token statistics.
@@ -1191,6 +1193,7 @@ impl SameAppView {
             quota_generations: HashMap::new(),
             stats: HashMap::new(),
             stats_fetching: HashSet::new(),
+            stats_generation: 0,
             stats_days: token_stats::DEFAULT_STATS_DAYS,
             stats_include_cache: true,
             agent_default_model: HashMap::new(),
@@ -2537,6 +2540,7 @@ impl SameAppView {
         self.trigger_external_skill_discovery();
         // Another project may run its agents somewhere else (e.g. WSL).
         self.refresh_provider_checks();
+        self.invalidate_token_stats();
         self.on_provider_context_changed();
     }
 
@@ -2901,6 +2905,7 @@ impl SameAppView {
             }
         }
         self.refresh_provider_checks();
+        self.invalidate_token_stats();
         self.on_provider_context_changed();
     }
 
@@ -3386,11 +3391,12 @@ impl SameAppView {
             } => self.on_quota_fetched(provider_id, generation, context, target, result),
             UiAsyncMsg::StatsFetched {
                 provider_id,
+                generation,
                 days,
                 context,
                 target,
                 result,
-            } => self.on_stats_fetched(provider_id, days, context, target, result),
+            } => self.on_stats_fetched(provider_id, generation, days, context, target, result),
             UiAsyncMsg::ModelsDiscovered {
                 provider_id,
                 target,
@@ -6730,6 +6736,7 @@ impl SameAppView {
                                             this.focus_settings_root = true;
                                             this.save_config();
                                             this.refresh_provider_checks();
+                                            this.invalidate_token_stats();
                                             this.on_provider_context_changed();
                                             this.invalidate_and_refresh_quotas(Some(&pid_save));
                                             cx.notify();
