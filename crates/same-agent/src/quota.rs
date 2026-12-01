@@ -9,12 +9,14 @@
 //! Only what the provider reports is returned; nothing is estimated.
 
 use crate::discovery::json_lines_exchange;
+use crate::provider_updates::detector::probe_version;
 use crate::provider_updates::spec::normalized_command_name;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use same_acp::exec::{build_command, ExecTarget};
 use same_core::{
-    ProviderConfig, ProviderKind, QuotaReport, QuotaSnapshot, QuotaWindow, QuotaWindowKind,
+    extract_semver, ProviderConfig, ProviderKind, QuotaReport, QuotaSnapshot, QuotaWindow,
+    QuotaWindowKind, SemVer,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -95,16 +97,37 @@ async fn fetch_antigravity(
                 .to_string(),
         ));
     }
+    // Older versions can send the slash command to the model as a prompt.
+    let minimum = SemVer::parse("1.1.11").expect("valid minimum Antigravity version");
+    let version = probe_version(provider, target, cwd)
+        .await
+        .and_then(|version| extract_semver(&version));
+    if version.is_none_or(|version| version < minimum) {
+        return Ok(QuotaReport::Unavailable(
+            "Antigravity /usage requires CLI version 1.1.11 or later".to_string(),
+        ));
+    }
+
     let args = ["--print", "/usage", "--output-format", "json"].map(str::to_string);
     let output = build_command(target, &provider.command, &args, cwd, &provider.env)
         .await
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("Failed to run '{}'", provider.command))?;
     if !output.status.success() {
+        if output.status.code() == Some(2)
+            && [&output.stdout, &output.stderr].iter().any(|stream| {
+                let diagnostic = String::from_utf8_lossy(stream).to_ascii_lowercase();
+                diagnostic.contains("gemini_api_key") || diagnostic.contains("api key")
+            })
+        {
+            return Ok(QuotaReport::Unavailable(
+                "Antigravity API-key logins do not have plan quotas".to_string(),
+            ));
+        }
         return Err(anyhow!("Antigravity /usage exited with {}", output.status));
     }
     let value =
@@ -378,6 +401,35 @@ fn parse_codex_rate_limits(val: &Value, now: DateTime<Utc>) -> QuotaReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_quota_checks_version_and_handles_api_key_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut provider = same_core::config::default_providers()
+            .into_iter()
+            .find(|provider| provider.id == "antigravity")
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let cli = temp.path().join("agy");
+        provider.command = cli.to_string_lossy().into();
+        for (version, command) in [
+            ("1.1.10", "exit 1"),
+            ("1.1.11", "echo 'No quota for GEMINI_API_KEY' >&2; exit 2"),
+        ] {
+            std::fs::write(
+                &cli,
+                format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n{command}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(
+                fetch_quota(&provider, &ExecTarget::Host, temp.path()).await,
+                Ok(QuotaReport::Unavailable(_))
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn antigravity_quota_skips_acp_account_and_backend_overrides() {

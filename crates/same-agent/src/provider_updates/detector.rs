@@ -329,7 +329,7 @@ async fn resolve_symlink_path(
     }
 }
 
-async fn probe_version(
+pub(crate) async fn probe_version(
     provider: &ProviderConfig,
     target: &ExecTarget,
     cwd: &Path,
