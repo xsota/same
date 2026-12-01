@@ -58,10 +58,10 @@ The title bar shows a ring per Claude Code, Codex, or Antigravity provider, fill
 
 - Claude Code: the `get_usage` control request of `claude -p --input-format stream-json`.
 - Codex: `account/rateLimits/read` on `codex app-server`.
-- Antigravity: the model group quotas from `agy --print /usage --output-format json`.
+- Antigravity: the model group quotas from `agy --print /usage --output-format json` on CLI 1.1.11 or later. The quota is unavailable when the ACP configuration uses account or backend settings that print mode cannot reproduce.
 - Other ACP agents are shown as unavailable. Logins without plan limits (e.g. API keys) are shown as unavailable too; SAME never estimates a number.
 
-No turn is run, so no tokens are spent. Limits are fetched at launch, every 10 minutes (every 5 while the Usage screen is open), after a turn of that provider ends (if older than a minute), and with **Refresh**. They belong to the CLI's login where the current project's agents run (Windows or WSL). Each fetch starts the CLI once, so its startup hooks (e.g. Claude Code `SessionStart` hooks) run too.
+No turn is run, so no tokens are spent. Limits are fetched at launch, every 10 minutes (every 5 while the Usage screen is open), after a turn of that provider ends (if older than a minute), and with **Refresh**. They belong to the CLI's login where the current project's agents run (Windows or WSL). A fetch can start the CLI and run its startup hooks (e.g. Claude Code `SessionStart` hooks).
 
 ### Token usage
 
