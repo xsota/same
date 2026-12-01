@@ -211,24 +211,41 @@ async fn data_dir(
 /// Storage flags understood by `agy acp`. Its CLI log subdirectory does
 /// not change the shared application data directory containing transcripts.
 fn antigravity_data_dirs(args: &[String]) -> (&str, &str) {
-    let mut gemini_dir = ".gemini";
-    let mut app_data_dir = "antigravity-cli";
+    let mut gemini_dir = "";
+    let mut app_data_dir = "";
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(arg) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            continue;
+        };
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) => (flag, Some(value)),
             None => (arg, None),
         };
         let dir = match flag {
-            "--gemini-dir" | "--gemini_dir" => &mut gemini_dir,
-            "--app-data-dir" | "--app_data_dir" => &mut app_data_dir,
+            "gemini-dir" | "gemini_dir" => &mut gemini_dir,
+            "app-data-dir" | "app_data_dir" => &mut app_data_dir,
             _ => continue,
         };
         if let Some(value) = inline.or_else(|| args.next()) {
             *dir = value;
         }
     }
-    (gemini_dir, app_data_dir)
+    (
+        if gemini_dir.is_empty() {
+            ".gemini"
+        } else {
+            gemini_dir
+        },
+        if app_data_dir.is_empty() {
+            "antigravity-cli"
+        } else {
+            app_data_dir
+        },
+    )
 }
 
 /// `CLAUDE_CONFIG_DIR` may list several directories; the first is used.
@@ -848,7 +865,7 @@ mod tests {
             .find(|provider| provider.id == "antigravity")
             .unwrap();
         provider.args.extend(
-            ["--gemini_dir=gemini-data", "--app-data-dir", "custom-app"].map(str::to_string),
+            ["-gemini_dir=gemini-data", "--app-data-dir", "custom-app"].map(str::to_string),
         );
         for path in [&home, &alias] {
             provider
@@ -859,6 +876,20 @@ mod tests {
                 .unwrap();
             assert_eq!(store, Some(brain.canonicalize().unwrap()));
         }
+    }
+
+    #[test]
+    fn antigravity_empty_storage_flags_restore_defaults() {
+        let args = [
+            "acp",
+            "--gemini-dir=custom",
+            "--app_data_dir",
+            "custom",
+            "--gemini-dir=",
+            "-app-data-dir=",
+        ]
+        .map(str::to_string);
+        assert_eq!(antigravity_data_dirs(&args), (".gemini", "antigravity-cli"));
     }
 
     #[test]

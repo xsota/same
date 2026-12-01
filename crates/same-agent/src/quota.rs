@@ -70,18 +70,26 @@ async fn fetch_antigravity(
 ) -> Result<QuotaReport> {
     // The configured arguments launch ACP. The slash command runs in print mode.
     // Print mode has no equivalent for these ACP account or backend settings.
-    if provider.args.iter().any(|arg| {
-        let flag = arg.split('=').next().unwrap_or(arg).replace('_', "-");
-        matches!(
-            flag.as_str(),
-            "--use-stubby-auth"
-                | "--cloud-code-endpoint"
-                | "--is-google3-workspace"
-                | "--is-google-internal"
-                | "--gemini-dir"
-                | "--app-data-dir"
-        )
-    }) {
+    if provider
+        .args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| {
+            let name = arg.split('=').next().unwrap_or(arg);
+            let Some(flag) = name.strip_prefix("--").or_else(|| name.strip_prefix('-')) else {
+                return false;
+            };
+            matches!(
+                flag.replace('_', "-").as_str(),
+                "use-stubby-auth"
+                    | "cloud-code-endpoint"
+                    | "is-google3-workspace"
+                    | "is-google-internal"
+                    | "gemini-dir"
+                    | "app-data-dir"
+            )
+        })
+    {
         return Ok(QuotaReport::Unavailable(
             "Antigravity print mode cannot use this provider's ACP account or backend settings"
                 .to_string(),
@@ -381,7 +389,7 @@ mod tests {
         provider.command = temp.path().join("agy").to_string_lossy().into();
         for arg in [
             "--use_stubby_auth",
-            "--cloud_code_endpoint=https://example.invalid",
+            "-cloud_code_endpoint=https://example.invalid",
             "--gemini-dir=custom",
             "--app_data_dir=custom",
         ] {
