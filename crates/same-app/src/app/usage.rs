@@ -17,7 +17,9 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme};
 use same_agent::quota::reports_quota;
-use same_core::{Language, ProviderConfig, QuotaReport, QuotaSnapshot, QuotaWindow, QuotaWindowKind};
+use same_core::{
+    Language, ProviderConfig, QuotaReport, QuotaSnapshot, QuotaWindow, QuotaWindowKind,
+};
 use std::time::Duration;
 
 /// While the dashboard is open, limits older than this are fetched again.
