@@ -457,6 +457,7 @@ fn scan_antigravity(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<O
     let mut tally = Tally::default();
     let mut found = false;
     let since = local_midnight(first);
+    let mut transcripts = HashSet::new();
     for entry in entries {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -477,6 +478,12 @@ fn scan_antigravity(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<O
             .and_then(|meta| meta.modified())
             .is_ok_and(|time| time < since)
         {
+            continue;
+        }
+        let resolved = path
+            .canonicalize()
+            .with_context(|| format!("failed to resolve {}", path.display()))?;
+        if !transcripts.insert(resolved) {
             continue;
         }
         let mut seen = HashSet::new();
@@ -929,6 +936,8 @@ mod tests {
             std::fs::write(dir.join("transcript.jsonl"), transcript).unwrap();
         }
 
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path().join("first"), root.path().join("alias")).unwrap();
         let stats = scan_antigravity(root.path(), d(5), d(6)).unwrap().unwrap();
         assert_eq!(stats.total.input, 10);
         assert_eq!(stats.total.output, 4);
@@ -1044,7 +1053,7 @@ mod tests {
             Some(StatsSource::OpenCode)
         );
         assert_eq!(
-            stats_source(&p(ProviderKind::Acp, r"C:\Antigravity\agy.exe")),
+            stats_source(&p(ProviderKind::Acp, r"C:\Antigravity\agy.EXE")),
             Some(StatsSource::Antigravity)
         );
         let mut replaced = p(ProviderKind::Acp, "opencode");

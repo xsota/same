@@ -150,12 +150,16 @@ static BUILTIN_SPECS: &[ProviderUpdateSpec] = &[
 
 /// Normalizes a command path such as `/usr/local/bin/codex` or `C:\...\agy.exe` to `codex` / `agy`.
 pub fn normalized_command_name(command: &str) -> String {
-    let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let base = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .to_ascii_lowercase();
     base.strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".cmd"))
         .or_else(|| base.strip_suffix(".bat"))
-        .unwrap_or(base)
-        .to_ascii_lowercase()
+        .unwrap_or(&base)
+        .to_string()
 }
 
 /// Identity used to group provider configurations that run the same CLI
