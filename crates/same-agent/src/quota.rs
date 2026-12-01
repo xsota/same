@@ -27,8 +27,7 @@ const FIVE_HOURS: u32 = 5 * 60;
 const SEVEN_DAYS: u32 = 7 * 24 * 60;
 
 pub(crate) fn is_antigravity(provider: &ProviderConfig) -> bool {
-    provider.kind == ProviderKind::Acp
-        && normalized_command_name(&provider.command) == "agy"
+    provider.kind == ProviderKind::Acp && normalized_command_name(&provider.command) == "agy"
 }
 
 /// Whether SAME has a quota adapter for this provider.
@@ -70,6 +69,24 @@ async fn fetch_antigravity(
     cwd: &Path,
 ) -> Result<QuotaReport> {
     // The configured arguments launch ACP. The slash command runs in print mode.
+    // Print mode has no equivalent for these ACP account or backend settings.
+    if provider.args.iter().any(|arg| {
+        let flag = arg.split('=').next().unwrap_or(arg).replace('_', "-");
+        matches!(
+            flag.as_str(),
+            "--use-stubby-auth"
+                | "--cloud-code-endpoint"
+                | "--is-google3-workspace"
+                | "--is-google-internal"
+                | "--gemini-dir"
+                | "--app-data-dir"
+        )
+    }) {
+        return Ok(QuotaReport::Unavailable(
+            "Antigravity print mode cannot use this provider's ACP account or backend settings"
+                .to_string(),
+        ));
+    }
     let args = ["--print", "/usage", "--output-format", "json"].map(str::to_string);
     let output = build_command(target, &provider.command, &args, cwd, &provider.env)
         .await
@@ -353,6 +370,29 @@ fn parse_codex_rate_limits(val: &Value, now: DateTime<Utc>) -> QuotaReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn antigravity_quota_skips_acp_account_and_backend_overrides() {
+        let mut provider = same_core::config::default_providers()
+            .into_iter()
+            .find(|provider| provider.id == "antigravity")
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        provider.command = temp.path().join("agy").to_string_lossy().into();
+        for arg in [
+            "--use_stubby_auth",
+            "--cloud_code_endpoint=https://example.invalid",
+            "--gemini-dir=custom",
+            "--app_data_dir=custom",
+        ] {
+            provider.args.truncate(1);
+            provider.args.push(arg.to_string());
+            assert!(matches!(
+                fetch_quota(&provider, &ExecTarget::Host, temp.path()).await,
+                Ok(QuotaReport::Unavailable(_))
+            ));
+        }
+    }
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
