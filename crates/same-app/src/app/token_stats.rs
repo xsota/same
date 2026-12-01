@@ -108,8 +108,9 @@ impl SameAppView {
             .filter(|p| p.enabled)
             .filter_map(|p| {
                 let source = stats_source(p)?;
-                let store_key = stats_store_key(p, source);
-                seen.insert(store_key).then_some((p, source))
+                stats_store_key(p, source)
+                    .is_none_or(|key| seen.insert(key))
+                    .then_some((p, source))
             })
             .collect()
     }
@@ -731,15 +732,17 @@ impl SameAppView {
 /// Key identifying the underlying history store of a provider, so two enabled
 /// adapters pointing at the same local history (e.g. `codex` CLI and
 /// `codex-acp` with the same home) are not double-counted.
-fn stats_store_key(p: &ProviderConfig, source: StatsSource) -> (u8, String, String) {
+fn stats_store_key(p: &ProviderConfig, source: StatsSource) -> Option<(u8, String, String)> {
     let (tag, dir_var) = match source {
-        StatsSource::Claude => (0u8, Some("CLAUDE_CONFIG_DIR")),
-        StatsSource::Codex => (1u8, Some("CODEX_HOME")),
-        StatsSource::OpenCode => (2u8, Some("XDG_DATA_HOME")),
-        StatsSource::Antigravity => (3u8, None),
+        StatsSource::Claude => (0u8, "CLAUDE_CONFIG_DIR"),
+        StatsSource::Codex => (1u8, "CODEX_HOME"),
+        StatsSource::OpenCode => (2u8, "XDG_DATA_HOME"),
+        // Render Antigravity totals once per resolved path.
+        StatsSource::Antigravity => return None,
     };
-    let dir = dir_var
-        .and_then(|name| p.env.get(name))
+    let dir = p
+        .env
+        .get(dir_var)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
@@ -752,7 +755,7 @@ fn stats_store_key(p: &ProviderConfig, source: StatsSource) -> (u8, String, Stri
     } else {
         String::new()
     };
-    (tag, dir, home)
+    Some((tag, dir, home))
 }
 
 #[cfg(test)]

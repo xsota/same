@@ -28,7 +28,7 @@ const SEVEN_DAYS: u32 = 7 * 24 * 60;
 
 pub(crate) fn is_antigravity(provider: &ProviderConfig) -> bool {
     provider.kind == ProviderKind::Acp
-        && (provider.id == "antigravity" || normalized_command_name(&provider.command) == "agy")
+        && normalized_command_name(&provider.command) == "agy"
 }
 
 /// Whether SAME has a quota adapter for this provider.

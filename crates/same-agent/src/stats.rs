@@ -850,5 +850,9 @@ mod tests {
             stats_source(&p(ProviderKind::Acp, r"C:\Antigravity\agy.exe")),
             Some(StatsSource::Antigravity)
         );
+        let mut replaced = p(ProviderKind::Acp, "opencode");
+        replaced.id = "antigravity".into();
+        assert_eq!(stats_source(&replaced), Some(StatsSource::OpenCode));
+        assert!(!crate::quota::reports_quota(&replaced));
     }
 }
