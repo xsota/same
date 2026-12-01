@@ -137,6 +137,30 @@ async fn data_dir(
     env_var: Option<&str>,
     default: &str,
 ) -> Result<PathBuf> {
+    // agy follows Go's platform-specific home lookup for relative paths.
+    if env_var.is_none() {
+        match target {
+            ExecTarget::Host => {
+                let dir = Path::new(default);
+                if dir.is_absolute() {
+                    return Ok(dir.to_path_buf());
+                }
+                let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                let home = provider
+                    .env
+                    .get(key)
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os(key).map(PathBuf::from))
+                    .filter(|home| !home.as_os_str().is_empty())
+                    .context("no home directory")?;
+                return Ok(cwd.join(home).join(dir));
+            }
+            ExecTarget::Wsl { .. } if default.starts_with('/') => {
+                return Ok(target.to_host_path(cwd, default));
+            }
+            ExecTarget::Wsl { .. } => {}
+        }
+    }
     match target {
         ExecTarget::Host => {
             if let Some(dir) = env_var
@@ -196,10 +220,10 @@ async fn data_dir(
                 } else {
                     custom
                 }
-            } else if default.starts_with('/') {
-                default.to_string()
             } else if home.starts_with('/') {
                 format!("{}/{default}", home.trim_end_matches('/'))
+            } else if env_var.is_none() && !home.is_empty() {
+                format!("{home}/{default}")
             } else {
                 bail!("no home directory in WSL");
             };
@@ -890,6 +914,27 @@ mod tests {
         ]
         .map(str::to_string);
         assert_eq!(antigravity_data_dirs(&args), (".gemini", "antigravity-cli"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_absolute_storage_dir_does_not_require_home() {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = same_core::config::default_providers()
+            .into_iter()
+            .find(|provider| provider.id == "antigravity")
+            .unwrap();
+        provider.env.insert("HOME".into(), String::new());
+        provider.env.insert("USERPROFILE".into(), String::new());
+        let path = data_dir(
+            &provider,
+            &ExecTarget::Host,
+            Path::new("."),
+            None,
+            root.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, root.path());
     }
 
     #[test]
