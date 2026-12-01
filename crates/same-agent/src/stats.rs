@@ -85,20 +85,16 @@ pub async fn fetch_stats(
     let fut = async {
         let report = match source {
             StatsSource::Claude => {
-                let root =
-                    data_dir(provider, target, cwd, Some("CLAUDE_CONFIG_DIR"), ".claude").await?;
+                let root = data_dir(provider, target, cwd, "CLAUDE_CONFIG_DIR", ".claude").await?;
                 scan_blocking(move || scan_claude(&root.join("projects"), first, today)).await
             }
             StatsSource::Codex => {
-                let root = data_dir(provider, target, cwd, Some("CODEX_HOME"), ".codex").await?;
+                let root = data_dir(provider, target, cwd, "CODEX_HOME", ".codex").await?;
                 scan_blocking(move || scan_codex(&root, first, today)).await
             }
             StatsSource::Antigravity => {
-                let (gemini_dir, app_data_dir) = antigravity_data_dirs(&provider.args);
-                let root = data_dir(provider, target, cwd, None, gemini_dir).await?;
-                let root = root.join(app_data_dir.trim_start_matches('/'));
+                let root = antigravity_brain_dir(provider, target, cwd).await?;
                 return tokio::task::spawn_blocking(move || {
-                    let root = root.join("brain");
                     let resolved = root.canonicalize().unwrap_or(root);
                     let report = local_report(scan_antigravity(&resolved, first, today)?);
                     Ok((report, Some(resolved)))
@@ -134,46 +130,19 @@ async fn data_dir(
     provider: &ProviderConfig,
     target: &ExecTarget,
     cwd: &Path,
-    env_var: Option<&str>,
+    env_var: &str,
     default: &str,
 ) -> Result<PathBuf> {
-    // agy follows Go's platform-specific home lookup for relative paths.
-    if env_var.is_none() {
-        match target {
-            ExecTarget::Host => {
-                let dir = Path::new(default);
-                if dir.is_absolute() {
-                    return Ok(dir.to_path_buf());
-                }
-                let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-                let home = provider
-                    .env
-                    .get(key)
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os(key).map(PathBuf::from))
-                    .filter(|home| !home.as_os_str().is_empty())
-                    .context("no home directory")?;
-                return Ok(cwd.join(home).join(dir));
-            }
-            ExecTarget::Wsl { .. } if default.starts_with('/') => {
-                return Ok(target.to_host_path(cwd, default));
-            }
-            ExecTarget::Wsl { .. } => {}
-        }
-    }
     match target {
         ExecTarget::Host => {
-            if let Some(dir) = env_var
-                .and_then(|name| {
-                    provider
-                        .env
-                        .get(name)
-                        .cloned()
-                        .or_else(|| std::env::var(name).ok())
-                })
+            if let Some(dir) = provider
+                .env
+                .get(env_var)
+                .cloned()
+                .or_else(|| std::env::var(env_var).ok())
                 .filter(|d| !d.is_empty())
             {
-                let raw = if env_var == Some("CLAUDE_CONFIG_DIR") {
+                let raw = if env_var == "CLAUDE_CONFIG_DIR" {
                     first_dir(&dir)
                 } else {
                     dir.trim()
@@ -196,10 +165,7 @@ async fn data_dir(
             Ok(home.join(default))
         }
         ExecTarget::Wsl { .. } => {
-            let script = match env_var {
-                Some(name) => format!(r#"printf '%s\n%s' "$HOME" "${{{name}:-}}""#),
-                None => r#"printf '%s\n' "$HOME""#.to_string(),
-            };
+            let script = format!(r#"printf '%s\n%s' "$HOME" "${{{env_var}:-}}""#);
             let mut cmd = build_command(
                 target,
                 "sh",
@@ -212,22 +178,107 @@ async fn data_dir(
             let out = cmd.output().await.context("failed to start WSL")?;
             let text = String::from_utf8_lossy(&out.stdout);
             let mut lines = text.lines();
-            let home = lines.next().unwrap_or("").to_string();
+            let home = lines.next().unwrap_or("").trim().to_string();
             let custom = lines.next().unwrap_or("").trim().to_string();
             let linux = if !custom.is_empty() {
-                if env_var == Some("CLAUDE_CONFIG_DIR") {
+                if env_var == "CLAUDE_CONFIG_DIR" {
                     first_dir(&custom).to_string()
                 } else {
                     custom
                 }
             } else if home.starts_with('/') {
                 format!("{}/{default}", home.trim_end_matches('/'))
-            } else if env_var.is_none() && !home.is_empty() {
-                format!("{home}/{default}")
             } else {
                 bail!("no home directory in WSL");
             };
             Ok(target.to_host_path(cwd, &linux))
+        }
+    }
+}
+
+/// Resolve and clean Antigravity's storage path in the CLI's environment.
+async fn antigravity_brain_dir(
+    provider: &ProviderConfig,
+    target: &ExecTarget,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    let (gemini_dir, app_data_dir) = antigravity_data_dirs(&provider.args);
+    match target {
+        ExecTarget::Host => {
+            let dir = Path::new(gemini_dir);
+            let root = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                let home = provider
+                    .env
+                    .iter()
+                    .rev()
+                    .find_map(|(name, value)| {
+                        (name == key || cfg!(windows) && name.eq_ignore_ascii_case(key))
+                            .then(|| PathBuf::from(value))
+                    })
+                    .or_else(|| std::env::var_os(key).map(PathBuf::from))
+                    .filter(|home| !home.as_os_str().is_empty())
+                    .context("no home directory")?;
+                cwd.join(home).join(dir)
+            };
+            let app = app_data_dir.trim_start_matches(|c| c == '/' || cfg!(windows) && c == '\\');
+            let mut cleaned = PathBuf::new();
+            for component in root.join(app).join("brain").components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        cleaned.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    component => cleaned.push(component.as_os_str()),
+                }
+            }
+            Ok(cleaned)
+        }
+        ExecTarget::Wsl { .. } => {
+            let linux_cwd = target.to_target_path(cwd);
+            let root = if gemini_dir.starts_with('/') {
+                gemini_dir.to_string()
+            } else {
+                let output = build_command(
+                    target,
+                    "sh",
+                    &["-c".into(), r#"printf '%s' "$HOME""#.into()],
+                    cwd,
+                    &provider.env,
+                )
+                .await
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("failed to start WSL")?;
+                let home =
+                    String::from_utf8(output.stdout).context("invalid WSL home directory")?;
+                if !output.status.success() || home.is_empty() {
+                    bail!("no home directory in WSL");
+                }
+                if home.starts_with('/') {
+                    format!("{home}/{gemini_dir}")
+                } else {
+                    format!("{linux_cwd}/{home}/{gemini_dir}")
+                }
+            };
+            let path = format!("{root}/{app_data_dir}/brain");
+            let mut parts = Vec::new();
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    part => parts.push(part),
+                }
+            }
+            let path = format!("/{}", parts.join("/"));
+            Ok(target.to_host_path(cwd, &path))
         }
     }
 }
@@ -925,16 +976,34 @@ mod tests {
             .unwrap();
         provider.env.insert("HOME".into(), String::new());
         provider.env.insert("USERPROFILE".into(), String::new());
-        let path = data_dir(
-            &provider,
-            &ExecTarget::Host,
-            Path::new("."),
-            None,
-            root.path().to_str().unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(path, root.path());
+        provider
+            .args
+            .push(format!("--gemini-dir={}", root.path().display()));
+        let path = antigravity_brain_dir(&provider, &ExecTarget::Host, Path::new("."))
+            .await
+            .unwrap();
+        assert_eq!(path, root.path().join("antigravity-cli/brain"));
+    }
+
+    #[tokio::test]
+    async fn antigravity_cleans_wsl_path_before_mount_conversion() {
+        let mut provider = same_core::config::default_providers()
+            .into_iter()
+            .find(|provider| provider.id == "antigravity")
+            .unwrap();
+        provider
+            .args
+            .extend(["--gemini-dir=/mnt/c", "--app-data-dir=../d/agy-data"].map(str::to_string));
+        let target = ExecTarget::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let cwd = Path::new(".");
+        assert_eq!(
+            antigravity_brain_dir(&provider, &target, cwd)
+                .await
+                .unwrap(),
+            target.to_host_path(cwd, "/mnt/d/agy-data/brain")
+        );
     }
 
     #[test]
