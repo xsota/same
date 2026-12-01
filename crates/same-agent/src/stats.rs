@@ -449,16 +449,27 @@ fn scan_claude(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option
 }
 
 fn scan_antigravity(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option<TokenStats>> {
-    if !root.is_dir() {
-        return Ok(None);
-    }
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", root.display())),
+    };
     let mut tally = Tally::default();
     let mut found = false;
     let since = local_midnight(first);
-    for entry in std::fs::read_dir(root)?.flatten() {
-        let path = entry.path().join(".system_generated/logs/transcript.jsonl");
-        let Ok(file) = std::fs::File::open(path) else {
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if !kind.is_dir() && !kind.is_symlink() {
             continue;
+        }
+        let path = entry.path().join(".system_generated/logs/transcript.jsonl");
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to open {}", path.display()))
+            }
         };
         found = true;
         if file
@@ -469,7 +480,8 @@ fn scan_antigravity(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<O
             continue;
         }
         let mut seen = HashSet::new();
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        for line in BufReader::new(file).lines() {
+            let line = line.with_context(|| format!("failed to read {}", path.display()))?;
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -951,6 +963,16 @@ mod tests {
                 .unwrap();
             assert_eq!(store, Some(brain.canonicalize().unwrap()));
         }
+    }
+
+    #[test]
+    fn antigravity_surfaces_transcript_read_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("conversation/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), [0xff]).unwrap();
+        let err = scan_antigravity(root.path(), d(5), d(6)).unwrap_err();
+        assert!(err.to_string().contains("failed to read"));
     }
 
     #[test]

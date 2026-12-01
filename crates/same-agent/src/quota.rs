@@ -414,9 +414,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cli = temp.path().join("agy");
         provider.command = cli.to_string_lossy().into();
-        for (version, command) in [
-            ("1.1.10", "exit 1"),
-            ("1.1.11", "echo 'No quota for GEMINI_API_KEY' >&2; exit 2"),
+        for (version, command, expected) in [
+            (
+                "1.1.10",
+                "exit 1",
+                "Antigravity /usage requires CLI version 1.1.11 or later",
+            ),
+            (
+                "1.1.11",
+                "echo 'No quota for GEMINI_API_KEY' >&2; exit 2",
+                "Antigravity API-key logins do not have plan quotas",
+            ),
         ] {
             std::fs::write(
                 &cli,
@@ -424,10 +432,12 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(matches!(
-                fetch_quota(&provider, &ExecTarget::Host, temp.path()).await,
-                Ok(QuotaReport::Unavailable(_))
-            ));
+            assert_eq!(
+                fetch_quota(&provider, &ExecTarget::Host, temp.path())
+                    .await
+                    .unwrap(),
+                QuotaReport::Unavailable(expected.to_string())
+            );
         }
     }
 
