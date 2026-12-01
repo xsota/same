@@ -70,7 +70,7 @@ Below the limits, **Token usage** totals the tokens each CLI used today, over 7 
 - Claude Code: `~/.claude/projects/**/*.jsonl` (or `$CLAUDE_CONFIG_DIR`), deduplicated by message and request id.
 - Codex: `~/.codex/sessions/**/*.jsonl` (or `$CODEX_HOME`), deduplicated by response id.
 - OpenCode: `opencode stats --json`, which also reports a cost (shown as is; SAME estimates no cost).
-- Antigravity: saved CLI transcripts at `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, deduplicated by step within each conversation. Totals cover conversations with saved transcripts.
+- Antigravity: saved CLI transcripts at `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` by default. SAME follows the ACP provider's `--gemini-dir` and `--app-data-dir` settings and deduplicates steps within each conversation. Totals cover conversations with saved transcripts.
 
 ## Picking the Agent and Model
 

@@ -94,7 +94,9 @@ pub async fn fetch_stats(
                 scan_blocking(move || scan_codex(&root, first, today)).await
             }
             StatsSource::Antigravity => {
-                let root = data_dir(provider, target, cwd, None, ".gemini/antigravity-cli").await?;
+                let (gemini_dir, app_data_dir) = antigravity_data_dirs(&provider.args);
+                let root = data_dir(provider, target, cwd, None, gemini_dir).await?;
+                let root = root.join(app_data_dir.trim_start_matches('/'));
                 return tokio::task::spawn_blocking(move || {
                     let root = root.join("brain");
                     let resolved = root.canonicalize().unwrap_or(root);
@@ -186,7 +188,7 @@ async fn data_dir(
             let out = cmd.output().await.context("failed to start WSL")?;
             let text = String::from_utf8_lossy(&out.stdout);
             let mut lines = text.lines();
-            let home = lines.next().unwrap_or("").trim().to_string();
+            let home = lines.next().unwrap_or("").to_string();
             let custom = lines.next().unwrap_or("").trim().to_string();
             let linux = if !custom.is_empty() {
                 if env_var == Some("CLAUDE_CONFIG_DIR") {
@@ -194,6 +196,8 @@ async fn data_dir(
                 } else {
                     custom
                 }
+            } else if default.starts_with('/') {
+                default.to_string()
             } else if home.starts_with('/') {
                 format!("{}/{default}", home.trim_end_matches('/'))
             } else {
@@ -202,6 +206,29 @@ async fn data_dir(
             Ok(target.to_host_path(cwd, &linux))
         }
     }
+}
+
+/// Storage flags understood by `agy acp`. Its CLI log subdirectory does
+/// not change the shared application data directory containing transcripts.
+fn antigravity_data_dirs(args: &[String]) -> (&str, &str) {
+    let mut gemini_dir = ".gemini";
+    let mut app_data_dir = "antigravity-cli";
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg, None),
+        };
+        let dir = match flag {
+            "--gemini-dir" | "--gemini_dir" => &mut gemini_dir,
+            "--app-data-dir" | "--app_data_dir" => &mut app_data_dir,
+            _ => continue,
+        };
+        if let Some(value) = inline.or_else(|| args.next()) {
+            *dir = value;
+        }
+    }
+    (gemini_dir, app_data_dir)
 }
 
 /// `CLAUDE_CONFIG_DIR` may list several directories; the first is used.
@@ -813,13 +840,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let alias = root.path().join("alias");
-        let brain = home.join(".gemini/antigravity-cli/brain");
+        let brain = home.join("gemini-data/custom-app/brain");
         std::fs::create_dir_all(&brain).unwrap();
         std::os::unix::fs::symlink(&home, &alias).unwrap();
         let mut provider = same_core::config::default_providers()
             .into_iter()
             .find(|provider| provider.id == "antigravity")
             .unwrap();
+        provider.args.extend(
+            ["--gemini_dir=gemini-data", "--app-data-dir", "custom-app"].map(str::to_string),
+        );
         for path in [&home, &alias] {
             provider
                 .env

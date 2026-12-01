@@ -238,18 +238,28 @@ impl SameAppView {
             );
 
         let context = self.exec_label();
-        let mut stores = std::collections::HashSet::new();
         let mut providers = self.stats_providers();
+        let store_snapshot = |provider: &ProviderConfig| {
+            let entry = self.stats.get(&provider.id)?;
+            if entry.days != self.stats_days || entry.context != context {
+                return None;
+            }
+            let Some(StatsReport::Available(stats)) = &entry.report else {
+                return None;
+            };
+            Some((entry.store.as_ref()?, stats.fetched_at))
+        };
+        let mut newest = std::collections::HashMap::new();
+        for (provider, _) in &providers {
+            if let Some((store, fetched_at)) = store_snapshot(provider) {
+                let selected = newest.entry(store).or_insert((&provider.id, fetched_at));
+                if fetched_at > selected.1 {
+                    *selected = (&provider.id, fetched_at);
+                }
+            }
+        }
         providers.retain(|(provider, _)| {
-            self.stats
-                .get(&provider.id)
-                .filter(|entry| {
-                    entry.days == self.stats_days
-                        && entry.context == context
-                        && matches!(entry.report, Some(StatsReport::Available(_)))
-                })
-                .and_then(|entry| entry.store.as_ref())
-                .is_none_or(|store| stores.insert(store))
+            store_snapshot(provider).is_none_or(|(store, _)| newest[store].0 == &provider.id)
         });
         let section = div().v_flex().gap_4().child(settings_header(
             t(lang, "トークン使用量", "Token usage"),
