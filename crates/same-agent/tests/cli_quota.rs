@@ -73,7 +73,8 @@ async fn stats(id: &str, days: u32) -> same_core::TokenStats {
     let (_target, res) = manager
         .fetch_stats(&provider, ExecPreference::Auto, &std::env::temp_dir(), days)
         .await;
-    let same_core::StatsReport::Available(stats) = res.expect("fetch stats") else {
+    let (report, _) = res.expect("fetch stats");
+    let same_core::StatsReport::Available(stats) = report else {
         panic!("expected stats");
     };
     assert_eq!(stats.days.len(), days as usize);

@@ -484,7 +484,7 @@ enum UiAsyncMsg {
         days: u32,
         context: String,
         target: String,
-        result: Result<same_core::StatsReport, String>,
+        result: Result<(same_core::StatsReport, Option<PathBuf>), String>,
     },
     ExternalSkillsDiscovered {
         generation: u64,

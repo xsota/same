@@ -1112,7 +1112,7 @@ impl AgentManager {
         exec: ExecPreference,
         cwd: &Path,
         days: u32,
-    ) -> (String, Result<same_core::StatsReport>) {
+    ) -> (String, Result<(same_core::StatsReport, Option<PathBuf>)>) {
         let target = resolve_target(exec, cwd).await;
         let res = crate::stats::fetch_stats(provider, &target, cwd, days).await;
         (target.label(), res)

@@ -17,6 +17,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme};
 use same_agent::stats::{stats_source, StatsSource};
 use same_core::{Language, ProviderConfig, StatsReport, ThemeMode, TokenCounts, TokenStats};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// The periods offered, in days (1 = today).
@@ -32,6 +33,7 @@ pub(super) struct StatsEntry {
     pub context: String,
     pub target: String,
     pub report: Option<StatsReport>,
+    pub store: Option<PathBuf>,
     pub error: Option<String>,
     pub attempted_at: DateTime<Utc>,
 }
@@ -160,7 +162,7 @@ impl SameAppView {
         days: u32,
         context: String,
         target: String,
-        result: Result<StatsReport, String>,
+        result: Result<(StatsReport, Option<PathBuf>), String>,
     ) {
         self.stats_fetching.remove(&provider_id);
         if context != self.exec_label() {
@@ -171,11 +173,12 @@ impl SameAppView {
             .stats
             .remove(&provider_id)
             .filter(|e| e.days == days && e.context == context);
-        let (report, error) = match result {
-            Ok(report) => (Some(report), None),
+        let (report, store, error) = match result {
+            Ok((report, store)) => (Some(report), store, None),
             Err(err) => {
                 tracing::warn!("Token stats for {provider_id} failed: {err}");
-                (previous.and_then(|e| e.report), Some(err))
+                let (report, store) = previous.map(|e| (e.report, e.store)).unwrap_or_default();
+                (report, store, Some(err))
             }
         };
         self.stats.insert(
@@ -185,6 +188,7 @@ impl SameAppView {
                 context,
                 target,
                 report,
+                store,
                 error,
                 attempted_at: Utc::now(),
             },
@@ -232,7 +236,20 @@ impl SameAppView {
                     })),
             );
 
-        let providers = self.stats_providers();
+        let context = self.exec_label();
+        let mut stores = std::collections::HashSet::new();
+        let mut providers = self.stats_providers();
+        providers.retain(|(provider, _)| {
+            self.stats
+                .get(&provider.id)
+                .filter(|entry| {
+                    entry.days == self.stats_days
+                        && entry.context == context
+                        && matches!(entry.report, Some(StatsReport::Available(_)))
+                })
+                .and_then(|entry| entry.store.as_ref())
+                .is_none_or(|store| stores.insert(store))
+        });
         let section = div().v_flex().gap_4().child(settings_header(
             t(lang, "トークン使用量", "Token usage"),
             t(
@@ -253,14 +270,13 @@ impl SameAppView {
                         .text_color(theme.muted_foreground)
                         .child(t(
                             lang,
-                            "履歴を読めるプロバイダ（Claude Code / Codex / OpenCode）が有効になっていません",
-                            "No provider with a readable history (Claude Code / Codex / OpenCode) is enabled",
+                            "トークン使用量の集計に対応したプロバイダが有効になっていません",
+                            "No provider that supports token usage statistics is enabled",
                         )),
                 ),
             );
         }
 
-        let context = self.exec_label();
         let series: Vec<Series> = providers
             .iter()
             .filter_map(|(p, source)| {

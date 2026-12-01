@@ -67,21 +67,23 @@ fn period(days: u32) -> (NaiveDate, NaiveDate) {
 }
 
 /// Tokens `provider` used in the last `days` days (today included) when
-/// run in `target`.
+/// run in `target`. Also returns the resolved history directory when
+/// configuration alone cannot identify a shared store.
 pub async fn fetch_stats(
     provider: &ProviderConfig,
     target: &ExecTarget,
     cwd: &Path,
     days: u32,
-) -> Result<StatsReport> {
+) -> Result<(StatsReport, Option<PathBuf>)> {
     let Some(source) = stats_source(provider) else {
-        return Ok(StatsReport::Unavailable(
-            "This agent keeps no token history SAME can read".to_string(),
+        return Ok((
+            StatsReport::Unavailable("This agent keeps no token history SAME can read".to_string()),
+            None,
         ));
     };
     let (first, today) = period(days);
     let fut = async {
-        match source {
+        let report = match source {
             StatsSource::Claude => {
                 let root =
                     data_dir(provider, target, cwd, Some("CLAUDE_CONFIG_DIR"), ".claude").await?;
@@ -93,10 +95,17 @@ pub async fn fetch_stats(
             }
             StatsSource::Antigravity => {
                 let root = data_dir(provider, target, cwd, None, ".gemini/antigravity-cli").await?;
-                scan_blocking(move || scan_antigravity(&root.join("brain"), first, today)).await
+                return tokio::task::spawn_blocking(move || {
+                    let root = root.join("brain");
+                    let resolved = root.canonicalize().unwrap_or(root);
+                    let report = local_report(scan_antigravity(&resolved, first, today)?);
+                    Ok((report, Some(resolved)))
+                })
+                .await?;
             }
             StatsSource::OpenCode => opencode_stats(provider, target, cwd, first, today).await,
-        }
+        }?;
+        Ok((report, None))
     };
     tokio::time::timeout(STATS_TIMEOUT, fut)
         .await
@@ -107,10 +116,14 @@ async fn scan_blocking(
     scan: impl FnOnce() -> Result<Option<TokenStats>> + Send + 'static,
 ) -> Result<StatsReport> {
     let res = tokio::task::spawn_blocking(scan).await??;
-    Ok(match res {
+    Ok(local_report(res))
+}
+
+fn local_report(res: Option<TokenStats>) -> StatsReport {
+    match res {
         Some(stats) => StatsReport::Available(stats),
         None => StatsReport::Unavailable("No local history found".to_string()),
-    })
+    }
 }
 
 /// The provider's data directory (`$<env_var>`, else `~/<default>`), as a
@@ -792,6 +805,30 @@ mod tests {
         assert_eq!(stats.days[0].1.total(), 57);
         assert_eq!(stats.days[1].1.total(), 57);
         assert_eq!(stats.models, vec![("Gemini".to_string(), stats.total)]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_aliases_report_the_same_resolved_store() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let alias = root.path().join("alias");
+        let brain = home.join(".gemini/antigravity-cli/brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let mut provider = same_core::config::default_providers()
+            .into_iter()
+            .find(|provider| provider.id == "antigravity")
+            .unwrap();
+        for path in [&home, &alias] {
+            provider
+                .env
+                .insert("HOME".into(), path.to_string_lossy().into());
+            let (_, store) = fetch_stats(&provider, &ExecTarget::Host, root.path(), 1)
+                .await
+                .unwrap();
+            assert_eq!(store, Some(brain.canonicalize().unwrap()));
+        }
     }
 
     #[test]
