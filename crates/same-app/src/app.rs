@@ -3,6 +3,7 @@ mod mcp;
 mod memory;
 mod parallel;
 mod provider_updates;
+mod quest;
 mod skills;
 mod token_stats;
 mod usage;
@@ -825,6 +826,8 @@ pub struct SameAppView {
     mcp_ui: mcp::McpUiState,
     // Project / Personal Memory Manager
     memory_ui: memory::MemoryUiState,
+    // Quest Foundation & Plan Approval UI
+    quest_ui: quest::QuestUiState,
     /// Virtualized rows of the font dropdown, one per `font_rows` entry.
     /// Shared by both pickers (only one is open at a time).
     font_list: ListState,
@@ -1291,6 +1294,7 @@ impl SameAppView {
             skills_ui,
             mcp_ui,
             memory_ui,
+            quest_ui: quest::QuestUiState::new(window, cx),
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
             background_alerts: Vec::new(),
@@ -1954,6 +1958,7 @@ impl SameAppView {
         if next_root != self.loaded_workspace_root {
             self.reload_workspace_files(cx);
         }
+        self.refresh_active_quest_state();
         self.prompt_input.update(cx, |s, cx| s.focus(window, cx));
     }
 
@@ -2669,16 +2674,20 @@ impl SameAppView {
         let Some(pid) = self.selected_project_id.clone() else {
             return;
         };
-        match self.storage.create_quest(&pid, &title, &goal) {
+        match self
+            .storage
+            .create_quest_clarifying(&pid, &title, &goal, "")
+        {
             Ok(q) => {
                 self.selected_quest_filter = Some(q.id.clone());
-                self.quests.insert(0, q);
+                self.quests.insert(0, q.clone());
                 self.show_new_quest_form = false;
                 self.new_quest_title
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 self.new_quest_goal
                     .update(cx, |i, cx| i.set_value("", window, cx));
-                self.create_new_session(window, cx);
+                self.quest_ui.expanded = true;
+                self.create_quest_leader_session(&pid, &q, window, cx);
             }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
         }
@@ -3809,16 +3818,25 @@ impl SameAppView {
                 let incoming_completed_memory_tool = tool_call.status == ToolCallStatus::Completed
                     && (tool_call.title.contains("memory_propose")
                         || tool_call.title.contains("memory_update_propose"));
+                let incoming_completed_quest_tool = tool_call.status == ToolCallStatus::Completed
+                    && (tool_call.title.contains("quest_update_objective")
+                        || tool_call.title.contains("quest_propose_plan")
+                        || tool_call.title.contains("quest_request_input"));
                 let Some(draft) = self.live_drafts.get_mut(&session_id) else {
+                    let mut changed = false;
                     if incoming_completed_memory_tool
                         && self.is_viewing_section(SettingsSection::Memory)
                     {
                         self.refresh_memory_state(cx);
-                        return (true, false);
+                        changed = true;
                     }
-                    return (false, false);
+                    if incoming_completed_quest_tool {
+                        self.refresh_active_quest_state();
+                        changed = true;
+                    }
+                    return (changed, false);
                 };
-                let completed_memory_tool = if let Some(existing) =
+                let (completed_memory_tool, completed_quest_tool) = if let Some(existing) =
                     draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
                 {
                     if !tool_call.title.is_empty() {
@@ -3834,16 +3852,25 @@ impl SameAppView {
                     if tool_call.output.is_some() {
                         existing.output = tool_call.output;
                     }
-                    existing.status == ToolCallStatus::Completed
+                    let mem = existing.status == ToolCallStatus::Completed
                         && (existing.title.contains("memory_propose")
-                            || existing.title.contains("memory_update_propose"))
+                            || existing.title.contains("memory_update_propose"));
+                    let qst = existing.status == ToolCallStatus::Completed
+                        && (existing.title.contains("quest_update_objective")
+                            || existing.title.contains("quest_propose_plan")
+                            || existing.title.contains("quest_request_input"));
+                    (mem, qst)
                 } else {
                     draft.tool_calls.push(tool_call);
-                    incoming_completed_memory_tool
+                    (incoming_completed_memory_tool, incoming_completed_quest_tool)
                 };
                 let mut changed = false;
                 if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
+                    changed = true;
+                }
+                if completed_quest_tool {
+                    self.refresh_active_quest_state();
                     changed = true;
                 }
                 if self.is_selected_session(&session_id) {
@@ -3976,6 +4003,14 @@ impl SameAppView {
                 if self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
                 }
+                if self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .is_some_and(|s| s.quest_id.is_some())
+                {
+                    self.refresh_active_quest_state();
+                }
             }
             SameEvent::SessionCancelled { session_id } => {
                 self.finalize_live_draft(&session_id, SessionStatus::Cancelled, None, cx);
@@ -4061,6 +4096,12 @@ impl SameAppView {
             | SameEvent::MemoryDeleted { .. }
             | SameEvent::MemoryProposalCreated { .. } => {
                 self.refresh_memory_state(cx);
+            }
+            SameEvent::QuestUpdated { .. }
+            | SameEvent::QuestPlanProposed { .. }
+            | SameEvent::QuestPlanApproved { .. }
+            | SameEvent::QuestQuestionAdded { .. } => {
+                self.refresh_active_quest_state();
             }
         }
         (true, false)
@@ -4649,19 +4690,59 @@ impl SameAppView {
             None
         };
 
-        // Inject memory prefix on brand-new provider sessions (or explicit Fresh handoff).
-        if (external_session_id.is_none() || consume_fresh) && memory_prefix.is_some() {
-            if let Some(ref mem_prefix) = memory_prefix {
-                base_prompt = format!("{mem_prefix}{base_prompt}");
+        // Check whether this session is the authorized Party Leader for a Quest.
+        // Always read fresh state from SQLite so handover and MCP updates are authoritative.
+        let active_leader_quest = session.quest_id.as_deref().and_then(|qid| {
+            self.storage
+                .get_quest_scoped(qid, &project.id)
+                .ok()
+                .flatten()
+                .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()))
+        });
+        let is_party_leader = active_leader_quest.is_some();
+
+        let quest_leader_prefix: Option<String> = active_leader_quest.as_ref().map(|q| {
+            let latest_plan = self
+                .storage
+                .get_latest_quest_plan(&q.id, &q.project_id)
+                .ok()
+                .flatten();
+            let questions = self
+                .storage
+                .list_quest_questions(&q.id, &q.project_id)
+                .unwrap_or_default();
+            format!(
+                "{}\n\n{}\n\n",
+                same_core::same_party_leader_system_skill_md(),
+                same_core::QuestContextBuilder::build_leader_context(
+                    q,
+                    latest_plan.as_ref(),
+                    &questions,
+                    read_only,
+                )
+            )
+        });
+
+        let session_prefix: Option<String> = match (memory_prefix.as_deref(), quest_leader_prefix.as_deref()) {
+            (Some(mp), Some(qp)) => Some(format!("{mp}{qp}")),
+            (Some(mp), None) => Some(mp.to_string()),
+            (None, Some(qp)) => Some(qp.to_string()),
+            (None, None) => None,
+        };
+
+        // Inject memory + Party Leader prefix on brand-new provider sessions (or explicit Fresh handoff).
+        if (external_session_id.is_none() || consume_fresh) && session_prefix.is_some() {
+            if let Some(ref prefix) = session_prefix {
+                base_prompt = format!("{prefix}{base_prompt}");
             }
         }
 
         // Build Context Handoff (delta sync on resume, or Smart/Full handoff on new provider session).
         let mut full_prompt = base_prompt.clone();
         let mut fallback_handoff_prompt: Option<String> = if external_session_id.is_some() {
-            memory_prefix
+            session_prefix
                 .as_ref()
-                .map(|mem_prefix| format!("{mem_prefix}{base_prompt}"))
+                .map(|prefix| format!("{prefix}{base_prompt}"))
         } else {
             None
         };
@@ -4755,8 +4836,8 @@ impl SameAppView {
                     to_provider_id: &provider.id,
                 });
                 if let Some(fb_prefix) = fb_payload.rendered_prompt {
-                    let combined = match memory_prefix.as_deref() {
-                        Some(mp) => format!("{mp}{fb_prefix}{base_prompt}"),
+                    let combined = match session_prefix.as_deref() {
+                        Some(sp) => format!("{sp}{fb_prefix}{base_prompt}"),
                         None => format!("{fb_prefix}{base_prompt}"),
                     };
                     fallback_handoff_prompt = Some(combined);
@@ -4879,7 +4960,12 @@ impl SameAppView {
                 workspace_id: self.current_project().map(|p| p.workspace_id.clone()),
                 project_id: self.selected_project_id.clone(),
                 quest_id: session.quest_id.clone(),
-                native_mcp_enabled: proj_mem_enabled || global_mem_enabled,
+                native_mcp_enabled: proj_mem_enabled || global_mem_enabled || is_party_leader,
+                native_role: if is_party_leader {
+                    same_mcp::NativeMcpRole::PartyLeader
+                } else {
+                    same_mcp::NativeMcpRole::StandardSession
+                },
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
             }),
@@ -8447,6 +8533,24 @@ impl SameAppView {
                             .items_center()
                             .gap_1()
                             .flex_shrink_0()
+                            .when(session.quest_id.is_none(), |el| {
+                                el.child(
+                                    Button::new("session-promote-quest-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(running)
+                                        .label(t(lang, "🎯 クエスト化", "🎯 Create Quest"))
+                                        .tooltip(t(
+                                            lang,
+                                            "このセッションの文脈を引き継いで新しいクエストと Party Leader セッションを作成します",
+                                            "Promote this conversation into a new Quest with a dedicated Party Leader session",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.promote_current_session_to_quest(window, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .when(
                                 !self.messages.is_empty()
                                     && self
@@ -9320,12 +9424,7 @@ impl SameAppView {
 
         let running = self.is_session_running(&session.id);
 
-        let quest_banner = session.quest_id.as_deref().and_then(|qid| {
-            self.quests
-                .iter()
-                .find(|q| q.id == qid)
-                .map(|q| (q.title.clone(), q.goal.clone()))
-        });
+        let quest_panel = self.render_quest_panel(&session, running, cx);
 
         let slash_cmds = if self.prompt_is_command {
             self.slash_commands
@@ -9425,33 +9524,8 @@ impl SameAppView {
                         ),
                 )
             })
-            // Quest banner
-            .when_some(quest_banner, |el, (title, goal)| {
-                el.child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .px_4()
-                        .py_1()
-                        .bg(theme.sidebar)
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(accent_text())
-                                .child(format!("🎯 {title}")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .text_color(theme.muted_foreground)
-                                .child(goal),
-                        ),
-                )
-            })
+            // Quest Overview, Structured Questions & Plan Approval panel
+            .when_some(quest_panel, |el, panel| el.child(panel))
             // Message feed (virtualized)
             .child({
                 let (tail_min_height, _) = self.sync_turn_anchor_tail_height();
