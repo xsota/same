@@ -8,7 +8,8 @@
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use same_core::{
     build_memory_snippet, ContextManager, MemoryCategory, MemoryItem, MemorySearchQuery,
-    MemoryStatus, PlannedPartyMember, PlannedTask, QuestDefinitionUpdate, Storage,
+    MemoryStatus, PlannedPartyMember, PlannedTask, QuestDefinitionUpdate, Storage, TaskArtifact,
+    TaskArtifactKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -63,10 +64,20 @@ pub struct NativeMcpPolicy {
     #[serde(default)]
     pub allow_memory_propose: bool,
     /// Permits Party Leader structured planning mutations (`quest_update_objective`,
-    /// `quest_propose_plan`, `quest_request_input`) while the surrounding workspace and
-    /// external MCP servers remain locked in Read Only mode before plan approval.
+    /// `quest_propose_plan`, `quest_request_input`, `quest_submit_evaluation`) while the
+    /// surrounding workspace and external MCP servers remain locked in Read Only mode.
     #[serde(default)]
     pub allow_quest_mutations_in_read_only: bool,
+    /// Server-bound active task ID for `PartyMember` sessions.
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// Server-bound active attempt ID for `PartyMember` sessions.
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    /// Permits Read Only `PartyMember` sessions to report progress/completion/blockers
+    /// strictly on their own active task attempt.
+    #[serde(default)]
+    pub allow_task_reporting_in_read_only: bool,
 }
 
 impl Default for NativeMcpPolicy {
@@ -82,6 +93,9 @@ impl Default for NativeMcpPolicy {
             allow_memory_read: false,
             allow_memory_propose: false,
             allow_quest_mutations_in_read_only: false,
+            task_id: None,
+            attempt_id: None,
+            allow_task_reporting_in_read_only: false,
         }
     }
 }
@@ -107,6 +121,19 @@ impl NativeMcpPolicy {
         self.has_quest_tools() && (!read_only || self.allow_quest_mutations_in_read_only)
     }
 
+    pub fn has_task_tools(&self) -> bool {
+        self.role == NativeMcpRole::PartyMember
+            && self.project_id.is_some()
+            && self.quest_id.is_some()
+            && self.session_id.is_some()
+            && self.task_id.is_some()
+            && self.attempt_id.is_some()
+    }
+
+    pub fn can_report_task(&self, read_only: bool) -> bool {
+        self.has_task_tools() && (!read_only || self.allow_task_reporting_in_read_only)
+    }
+
     pub fn has_any_tools(&self, read_only: bool) -> bool {
         if !self.enabled {
             return false;
@@ -116,7 +143,7 @@ impl NativeMcpPolicy {
         let can_propose = self.allow_memory_propose
             && !read_only
             && self.effective_memory_project_id().is_some();
-        can_read || can_propose || self.has_quest_tools()
+        can_read || can_propose || self.has_quest_tools() || self.has_task_tools()
     }
 }
 
@@ -132,6 +159,11 @@ pub fn is_native_tool_name(name: &str) -> bool {
             | "quest_update_objective"
             | "quest_propose_plan"
             | "quest_request_input"
+            | "quest_submit_evaluation"
+            | "task_get"
+            | "task_report_progress"
+            | "task_complete"
+            | "task_report_blocked"
     )
 }
 
@@ -407,6 +439,88 @@ pub fn list_native_tools(policy: &NativeMcpPolicy, read_only: bool) -> Vec<Tool>
                         }
                     },
                     "required": ["question"]
+                }),
+            ));
+
+            tools.push(make_tool(
+                "quest_submit_evaluation",
+                "[SAME Native / Party Leader] Submit evaluation of Quest execution results against success criteria. When ready_for_completion is true and all tasks are completed, moves the Quest to AwaitingCompletion for explicit user approval (never marks Completed directly).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "Evaluation of results, artifacts, and any remaining gaps" },
+                        "ready_for_completion": { "type": "boolean", "description": "True if all success criteria are satisfied and ready for user completion approval" }
+                    },
+                    "required": ["summary", "ready_for_completion"]
+                }),
+            ));
+        }
+    }
+
+    if policy.has_task_tools() {
+        let artifact_schema = json!({
+            "type": "array",
+            "description": "Optional structured artifacts produced by this task",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["file", "text", "url", "commit", "diff"] },
+                    "label": { "type": "string" },
+                    "value": { "type": "string" },
+                    "workdir_path": { "type": "string" },
+                    "branch_name": { "type": "string" }
+                },
+                "required": ["kind", "label", "value"]
+            }
+        });
+
+        tools.push(make_tool(
+            "task_get",
+            "[SAME Native / Party Member] Read your assigned task, acceptance criteria, Quest objective/constraints, and prerequisite task results & artifacts.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ));
+
+        if policy.can_report_task(read_only) {
+            tools.push(make_tool(
+                "task_report_progress",
+                "[SAME Native / Party Member] Record a progress note and/or intermediate artifacts for your active task.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "note": { "type": "string", "description": "Progress update note" },
+                        "artifacts": artifact_schema.clone()
+                    },
+                    "required": ["note"]
+                }),
+            ));
+
+            tools.push(make_tool(
+                "task_complete",
+                "[SAME Native / Party Member] Explicitly report completion of your assigned task with result_summary and produced artifacts. Required before ending your turn so Runtime can confirm completion.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "result_summary": { "type": "string", "description": "Concise summary of what was accomplished and verified" },
+                        "artifacts": artifact_schema.clone(),
+                        "commit_sha": { "type": "string", "description": "Optional Git commit SHA produced in your worktree" }
+                    },
+                    "required": ["result_summary"]
+                }),
+            ));
+
+            tools.push(make_tool(
+                "task_report_blocked",
+                "[SAME Native / Party Member] Report a blocker or decision needed on your assigned task and notify the Party Leader.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "reason": { "type": "string", "description": "Clear description of the blocker or missing decision" },
+                        "artifacts": artifact_schema
+                    },
+                    "required": ["reason"]
                 }),
             ));
         }
@@ -1206,9 +1320,325 @@ fn execute_native_tool_blocking(
             }
         }
 
+        "quest_submit_evaluation" => {
+            if !policy.can_mutate_quest(read_only) {
+                let msg =
+                    "quest_submit_evaluation is disabled in Read Only mode or outside Party Leader scope"
+                        .to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let quest_id = policy.quest_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if summary.is_empty() {
+                let msg = "Argument 'summary' must be non-empty".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            }
+            let ready = args
+                .get("ready_for_completion")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            match storage.record_leader_evaluation(quest_id, project_id, session_id, summary, ready)
+            {
+                Ok(run) => (
+                    ok_json(json!({
+                        "status": run.status.as_str(),
+                        "run_id": run.id,
+                        "ready_for_completion": ready,
+                        "message": if ready {
+                            "Evaluation recorded; Quest is now AwaitingCompletion for explicit user approval."
+                        } else {
+                            "Evaluation recorded."
+                        }
+                    })),
+                    "ok",
+                    None,
+                ),
+                Err(err) => {
+                    let msg = format!("quest_submit_evaluation failed: {err:#}");
+                    let status = if msg.contains("not the authorized Party Leader") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
+                }
+            }
+        }
+
+        "task_get" => {
+            if !policy.has_task_tools() {
+                let msg = "task_get is only available to an active Party Member task session"
+                    .to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let quest_id = policy.quest_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+            let task_id = policy.task_id.as_deref().unwrap();
+            let attempt_id = policy.attempt_id.as_deref().unwrap();
+
+            match storage.get_task_scoped_for_member(task_id, project_id, session_id, attempt_id) {
+                Ok((task, attempt, prereqs, members)) => {
+                    let quest = storage.get_quest_scoped(quest_id, project_id).ok().flatten();
+                    let prereq_json: Vec<Value> = prereqs
+                        .into_iter()
+                        .map(|p| {
+                            let owner = members.iter().find(|m| m.id == p.assigned_party_member_id);
+                            json!({
+                                "planned_task_id": p.planned_task_id,
+                                "title": ContextManager::sanitize_text(&p.title),
+                                "status": p.status.as_str(),
+                                "result_summary": p.result_summary.as_deref().map(ContextManager::sanitize_text),
+                                "workdir_path": owner.and_then(|m| m.workdir_path.as_deref()).map(ContextManager::sanitize_text),
+                                "branch_name": owner.and_then(|m| m.branch_name.as_deref()).map(ContextManager::sanitize_text),
+                                "artifacts": p.artifacts.iter().map(TaskArtifact::sanitized).collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect();
+                    (
+                        ok_json(json!({
+                            "trust_notice": TRUST_NOTICE,
+                            "quest": quest.map(|q| json!({
+                                "id": q.id,
+                                "title": ContextManager::sanitize_text(&q.title),
+                                "goal": ContextManager::sanitize_text(&q.goal),
+                                "constraints": q.constraints.iter().map(|c| ContextManager::sanitize_text(c)).collect::<Vec<_>>(),
+                            })),
+                            "task": {
+                                "id": task.id,
+                                "planned_task_id": task.planned_task_id,
+                                "title": ContextManager::sanitize_text(&task.title),
+                                "description": ContextManager::sanitize_text(&task.description),
+                                "status": task.status.as_str(),
+                                "attempt_number": attempt.attempt_number,
+                                "workdir_path": attempt.workdir_path.as_deref().map(ContextManager::sanitize_text),
+                                "branch_name": attempt.branch_name.as_deref().map(ContextManager::sanitize_text),
+                                "acceptance_criteria": task.acceptance_criteria.iter().map(|s| ContextManager::sanitize_text(s)).collect::<Vec<_>>(),
+                                "progress_notes": task.progress_notes.iter().map(|s| ContextManager::sanitize_text(s)).collect::<Vec<_>>(),
+                                "artifacts": task.artifacts.iter().map(TaskArtifact::sanitized).collect::<Vec<_>>(),
+                            },
+                            "prerequisites": prereq_json,
+                        })),
+                        "ok",
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let msg = format!("task_get failed: {err:#}");
+                    let status = if msg.contains("Stale") || msg.contains("not authorized") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
+                }
+            }
+        }
+
+        "task_report_progress" => {
+            if !policy.can_report_task(read_only) {
+                let msg = "task_report_progress is not permitted for this session".to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+            let task_id = policy.task_id.as_deref().unwrap();
+            let attempt_id = policy.attempt_id.as_deref().unwrap();
+
+            let note = args.get("note").and_then(Value::as_str).unwrap_or("").trim();
+            let artifacts = parse_artifacts_arg(args);
+            if note.is_empty() && artifacts.is_empty() {
+                let msg = "Provide a non-empty 'note' or at least one artifact".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            }
+
+            match storage.record_task_progress(
+                task_id,
+                project_id,
+                session_id,
+                attempt_id,
+                note,
+                artifacts,
+            ) {
+                Ok(task) => (
+                    ok_json(json!({
+                        "status": task.status.as_str(),
+                        "task_id": task.id,
+                        "progress_count": task.progress_notes.len(),
+                        "artifact_count": task.artifacts.len(),
+                    })),
+                    "ok",
+                    None,
+                ),
+                Err(err) => {
+                    let msg = format!("task_report_progress failed: {err:#}");
+                    let status = if msg.contains("Stale") || msg.contains("not authorized") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
+                }
+            }
+        }
+
+        "task_complete" => {
+            if !policy.can_report_task(read_only) {
+                let msg = "task_complete is not permitted for this session".to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+            let task_id = policy.task_id.as_deref().unwrap();
+            let attempt_id = policy.attempt_id.as_deref().unwrap();
+
+            let summary = args
+                .get("result_summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if summary.is_empty() {
+                let msg = "Argument 'result_summary' must be non-empty".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            }
+            let artifacts = parse_artifacts_arg(args);
+            let commit_sha = args
+                .get("commit_sha")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            match storage.report_task_completion(
+                task_id,
+                project_id,
+                session_id,
+                attempt_id,
+                summary,
+                artifacts,
+                commit_sha,
+            ) {
+                Ok(task) => (
+                    ok_json(json!({
+                        "status": task.status.as_str(),
+                        "task_id": task.id,
+                        "artifact_count": task.artifacts.len(),
+                        "message": "Completion report recorded; SAME Runtime will confirm completion when this turn finishes cleanly."
+                    })),
+                    "ok",
+                    None,
+                ),
+                Err(err) => {
+                    let msg = format!("task_complete failed: {err:#}");
+                    let status = if msg.contains("Stale") || msg.contains("not authorized") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
+                }
+            }
+        }
+
+        "task_report_blocked" => {
+            if !policy.can_report_task(read_only) {
+                let msg = "task_report_blocked is not permitted for this session".to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+            let task_id = policy.task_id.as_deref().unwrap();
+            let attempt_id = policy.attempt_id.as_deref().unwrap();
+
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if reason.is_empty() {
+                let msg = "Argument 'reason' must be non-empty".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            }
+            let artifacts = parse_artifacts_arg(args);
+
+            match storage.report_task_blocked(
+                task_id,
+                project_id,
+                session_id,
+                attempt_id,
+                reason,
+                artifacts,
+            ) {
+                Ok(task) => (
+                    ok_json(json!({
+                        "status": task.status.as_str(),
+                        "task_id": task.id,
+                        "message": "Blocker recorded and queued for the Party Leader."
+                    })),
+                    "ok",
+                    None,
+                ),
+                Err(err) => {
+                    let msg = format!("task_report_blocked failed: {err:#}");
+                    let status = if msg.contains("Stale") || msg.contains("not authorized") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
+                }
+            }
+        }
+
         _ => {
             let msg = format!("Unknown native MCP tool '{tool_name}'");
             (err_text(&msg), "error", Some(msg))
         }
     }
+}
+
+fn parse_artifacts_arg(args: &Map<String, Value>) -> Vec<TaskArtifact> {
+    args.get("artifacts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(32)
+                .filter_map(|v| {
+                    let obj = v.as_object()?;
+                    let kind = obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .and_then(TaskArtifactKind::parse)?;
+                    let label = obj.get("label").and_then(Value::as_str)?.trim().to_string();
+                    let value = obj.get("value").and_then(Value::as_str)?.trim().to_string();
+                    if label.is_empty() && value.is_empty() {
+                        return None;
+                    }
+                    Some(TaskArtifact {
+                        kind,
+                        label,
+                        value,
+                        workdir_path: obj
+                            .get("workdir_path")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        branch_name: obj
+                            .get("branch_name")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }

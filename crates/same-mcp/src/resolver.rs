@@ -31,6 +31,13 @@ pub struct McpScopeContext {
     /// Permits Party Leader planning mutations (`quest_*`) even when `read_only`
     /// is enabled to lock down workspace writes and external MCP mutations before plan approval.
     pub allow_quest_planning_mutations: bool,
+    /// Server-bound active task ID for `PartyMember` sessions (never AI-supplied).
+    pub task_id: Option<String>,
+    /// Server-bound active attempt ID for `PartyMember` sessions (blocks stale reports).
+    pub attempt_id: Option<String>,
+    /// Permits Read Only `PartyMember` sessions to report progress/completion/blockers
+    /// strictly on their own active task while workspace and external tools stay Read Only.
+    pub allow_task_reporting_in_read_only: bool,
 }
 
 /// Complete, immutable policy snapshot stored inside an `McpProfile`.
@@ -217,6 +224,8 @@ pub fn resolve_from_parts(
         project_id: ctx.project_id.clone(),
         quest_id: ctx.quest_id.clone(),
         session_id: ctx.session_id.clone(),
+        task_id: ctx.task_id.clone(),
+        attempt_id: ctx.attempt_id.clone(),
         role: ctx.native_role,
         allow_personal_read: ctx.allow_personal_memory_read,
         allow_memory_read: ctx.native_mcp_enabled
@@ -225,10 +234,13 @@ pub fn resolve_from_parts(
         allow_memory_propose: ctx.native_mcp_enabled
             && !ctx.read_only
             && !ctx.disable_project_memory
-            && ctx.project_id.is_some(),
+            && ctx.project_id.is_some()
+            && ctx.native_role != NativeMcpRole::PartyMember,
         allow_project_memory: !ctx.disable_project_memory,
         allow_quest_mutations_in_read_only: ctx.allow_quest_planning_mutations
             && ctx.native_role == NativeMcpRole::PartyLeader,
+        allow_task_reporting_in_read_only: ctx.allow_task_reporting_in_read_only
+            && ctx.native_role == NativeMcpRole::PartyMember,
     };
 
     ResolvedMcpPolicy {

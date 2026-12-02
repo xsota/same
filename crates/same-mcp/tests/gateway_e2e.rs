@@ -822,6 +822,7 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
             allow_quest_planning_mutations: true,
             disable_project_memory: false,
             allow_personal_memory_read: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -869,4 +870,240 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
     drop(ui_storage);
     drop(gw_storage);
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn party_member_read_only_task_reporting_and_authority_boundaries() {
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let ws = storage.create_workspace("WS").unwrap();
+    let proj = storage
+        .create_project(&ws.id, "Proj", "/tmp/proj", "")
+        .unwrap();
+    let leader = storage
+        .create_session(&proj.id, None, "Leader", "claude", None)
+        .unwrap();
+    let reviewer = storage
+        .create_session(&proj.id, None, "Reviewer", "claude", None)
+        .unwrap();
+    let quest = storage
+        .create_quest_clarifying(&proj.id, "Review Quest", "Audit auth module", "")
+        .unwrap();
+    storage
+        .set_quest_leader_session(&quest.id, &proj.id, &leader.id)
+        .unwrap();
+
+    let plan = storage
+        .propose_quest_plan(
+            &quest.id,
+            &proj.id,
+            Some(&leader.id),
+            "Single Read Only review task".into(),
+            vec![same_core::PlannedPartyMember {
+                id: "rev-1".into(),
+                name: "Security Reviewer".into(),
+                role: "reviewer".into(),
+                description: "Read-only audit".into(),
+                provider_id: Some("claude".into()),
+                model: None,
+                skills: vec![],
+                approval_mode: Some(same_core::ApprovalMode::Plan),
+                constraints: vec!["Read-only".into()],
+            }],
+            vec![same_core::PlannedTask {
+                id: "t1".into(),
+                title: "Audit auth".into(),
+                description: "Inspect auth.rs".into(),
+                assigned_member_id: "rev-1".into(),
+                depends_on: vec![],
+                can_run_parallel: false,
+                acceptance_criteria: vec!["Summary produced".into()],
+            }],
+        )
+        .unwrap();
+    storage
+        .approve_quest_plan(&quest.id, &proj.id, &plan.id, plan.revision, None)
+        .unwrap();
+    let (run, _, tasks) = storage
+        .start_quest_run(&quest.id, &proj.id, &plan.id, plan.revision, None, 2, 2)
+        .unwrap();
+    let (task, attempt, _) = storage
+        .claim_task_attempt(
+            &run.id,
+            &tasks[0].id,
+            &reviewer.id,
+            Some("/tmp/proj".into()),
+            None,
+            false,
+        )
+        .unwrap();
+
+    // 1. Read Only PartyMember: task_* reporting tools ARE allowed on own task,
+    //    while memory_propose and Leader quest_* tools are denied.
+    let member_policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(reviewer.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyMember,
+            task_id: Some(task.id.clone()),
+            attempt_id: Some(attempt.id.clone()),
+            allow_task_reporting_in_read_only: true,
+            disable_project_memory: false,
+            allow_personal_memory_read: false,
+            allow_quest_planning_mutations: false,
+        },
+    )
+    .unwrap();
+    let member_gw = McpGatewayServer::new(
+        "prof-member-ro".into(),
+        Some(reviewer.id.clone()),
+        member_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+    let (mc, ms) = tokio::io::duplex(64 * 1024);
+    let mh = tokio::spawn({
+        let gw = member_gw.clone();
+        async move {
+            let r = gw.serve(ms).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let member_client = TestClient.serve(mc).await.unwrap();
+    let member_tools: Vec<String> = member_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(member_tools.contains(&"task_get".to_string()));
+    assert!(member_tools.contains(&"task_report_progress".to_string()));
+    assert!(member_tools.contains(&"task_complete".to_string()));
+    assert!(member_tools.contains(&"task_report_blocked".to_string()));
+    assert!(!member_tools.contains(&"memory_propose".to_string()));
+    assert!(!member_tools.contains(&"quest_propose_plan".to_string()));
+    assert!(!member_tools.contains(&"quest_submit_evaluation".to_string()));
+
+    // Read Only member can read task, report progress, and call task_complete
+    let get_res = member_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("task_get"))
+        .await
+        .unwrap();
+    assert_ne!(get_res.is_error, Some(true));
+
+    let mut prog_args = Map::new();
+    prog_args.insert("note".into(), json!("Checked auth.rs"));
+    let prog_res = member_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("task_report_progress").with_arguments(prog_args))
+        .await
+        .unwrap();
+    assert_ne!(prog_res.is_error, Some(true));
+
+    let mut comp_args = Map::new();
+    comp_args.insert("result_summary".into(), json!("Auth audit passed"));
+    comp_args.insert(
+        "artifacts".into(),
+        json!([{ "kind": "text", "label": "Audit Note", "value": "No issues found" }]),
+    );
+    let comp_res = member_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("task_complete").with_arguments(comp_args))
+        .await
+        .unwrap();
+    assert_ne!(comp_res.is_error, Some(true));
+
+    // Member calling Leader-only tool must be denied
+    let denied_leader = member_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_get"))
+        .await
+        .unwrap();
+    assert_eq!(denied_leader.is_error, Some(true));
+
+    // Finalize turn -> task becomes Completed; subsequent stale attempt report must be denied
+    storage
+        .finalize_task_turn(
+            &task.id,
+            &attempt.id,
+            same_core::TurnFinishOutcome::Succeeded,
+        )
+        .unwrap();
+    let mut stale_prog = Map::new();
+    stale_prog.insert("note".into(), json!("Late report after turn ended"));
+    let stale_res = member_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("task_report_progress").with_arguments(stale_prog))
+        .await
+        .unwrap();
+    assert_eq!(stale_res.is_error, Some(true));
+
+    member_client.cancel().await.unwrap();
+    let _ = mh.await;
+    member_gw.shutdown().await;
+
+    // 2. PartyLeader submits evaluation -> moves Quest to AwaitingCompletion
+    let leader_policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            disable_project_memory: true,
+            allow_personal_memory_read: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let leader_gw = McpGatewayServer::new(
+        "prof-leader-eval".into(),
+        Some(leader.id.clone()),
+        leader_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+    let (lc, ls) = tokio::io::duplex(64 * 1024);
+    let lh = tokio::spawn({
+        let gw = leader_gw.clone();
+        async move {
+            let r = gw.serve(ls).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let leader_client = TestClient.serve(lc).await.unwrap();
+    let mut eval_args = Map::new();
+    eval_args.insert("summary".into(), json!("Audit complete; all criteria met."));
+    eval_args.insert("ready_for_completion".into(), json!(true));
+    let eval_res = leader_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_submit_evaluation").with_arguments(eval_args))
+        .await
+        .unwrap();
+    assert_ne!(eval_res.is_error, Some(true));
+
+    let q_final = storage
+        .get_quest_scoped(&quest.id, &proj.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_final.status, same_core::QuestStatus::AwaitingCompletion);
+
+    leader_client.cancel().await.unwrap();
+    let _ = lh.await;
+    leader_gw.shutdown().await;
 }

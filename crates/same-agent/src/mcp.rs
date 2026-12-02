@@ -33,10 +33,16 @@ pub struct PromptMcpContext {
     pub allow_project_memory: bool,
     /// Explicitly allow Global/Personal Memory reads via Native MCP tools.
     pub allow_personal_memory_read: bool,
-    /// Session role for server-side Native MCP authorization (StandardSession vs PartyLeader).
+    /// Session role for server-side Native MCP authorization (StandardSession vs PartyLeader vs PartyMember).
     pub native_role: same_mcp::NativeMcpRole,
     /// Allow Party Leader quest planning mutations while `read_only` locks down external MCPs.
     pub allow_quest_planning_mutations: bool,
+    /// Server-bound active task ID for `PartyMember` sessions.
+    pub task_id: Option<String>,
+    /// Server-bound active attempt ID for `PartyMember` sessions.
+    pub attempt_id: Option<String>,
+    /// Allow Read Only `PartyMember` sessions to report progress/completion/blockers on their own task.
+    pub allow_task_reporting_in_read_only: bool,
 }
 
 impl std::fmt::Debug for PromptMcpContext {
@@ -56,6 +62,12 @@ impl std::fmt::Debug for PromptMcpContext {
             .field(
                 "allow_quest_planning_mutations",
                 &self.allow_quest_planning_mutations,
+            )
+            .field("task_id", &self.task_id)
+            .field("attempt_id", &self.attempt_id)
+            .field(
+                "allow_task_reporting_in_read_only",
+                &self.allow_task_reporting_in_read_only,
             )
             .finish()
     }
@@ -216,6 +228,9 @@ pub async fn prepare_mcp_delivery(
         allow_personal_memory_read: ctx.allow_personal_memory_read,
         native_role: ctx.native_role,
         allow_quest_planning_mutations: ctx.allow_quest_planning_mutations,
+        task_id: ctx.task_id.clone(),
+        attempt_id: ctx.attempt_id.clone(),
+        allow_task_reporting_in_read_only: ctx.allow_task_reporting_in_read_only,
     };
     let mut policy = resolve_mcp_policy(&ctx.storage, &scope_ctx)?;
     policy.agent_target = Some(same_mcp::encode_exec_target(target));
@@ -430,6 +445,9 @@ mod tests {
             allow_personal_memory_read: false,
             native_role: same_mcp::NativeMcpRole::StandardSession,
             allow_quest_planning_mutations: false,
+            task_id: None,
+            attempt_id: None,
+            allow_task_reporting_in_read_only: false,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -500,6 +518,9 @@ mod tests {
             allow_personal_memory_read: false,
             native_role: same_mcp::NativeMcpRole::StandardSession,
             allow_quest_planning_mutations: false,
+            task_id: None,
+            attempt_id: None,
+            allow_task_reporting_in_read_only: false,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -572,6 +593,9 @@ mod tests {
             allow_personal_memory_read: false,
             native_role: same_mcp::NativeMcpRole::StandardSession,
             allow_quest_planning_mutations: false,
+            task_id: None,
+            attempt_id: None,
+            allow_task_reporting_in_read_only: false,
         };
         let ctx_b = PromptMcpContext {
             project_id: Some("proj-b".into()),
