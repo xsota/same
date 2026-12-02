@@ -1,0 +1,741 @@
+use super::{parallel, LiveDraft, NoteKind, SameAppView};
+use crate::i18n::t;
+use chrono::Utc;
+use gpui::Context;
+use same_agent::PromptRequest;
+use same_core::{
+    create_worktree, current_branch, current_head_commit, default_worktree_path, is_git_repo,
+    paths::simplify_path, repo_root, select_dispatchable_tasks, unique_worktree_branch, AgentRun,
+    AgentRunStatus, ApprovalMode, LeaderEventPromptBuilder, Message, MessageRole,
+    PartyMemberRuntime, QuestRunStatus, SessionWorkdir, TaskContextBuilder, TaskFailureKind,
+    TurnFinishOutcome, WorkdirMode,
+};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+impl SameAppView {
+    /// Explicitly starts execution of an `Approved` Quest from its approved immutable plan.
+    pub(super) fn start_quest_execution(&mut self, quest_id: &str, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        let Some(project) = self.current_project().cloned() else {
+            return;
+        };
+        let Some(quest) = self
+            .storage
+            .get_quest_scoped(quest_id, &pid)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let Some(plan_id) = quest.approved_plan_id.clone() else {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "承認済みの実行計画がありません",
+                    "No approved execution plan is attached to this Quest",
+                ),
+            );
+            return;
+        };
+        let Some(plan) = self
+            .storage
+            .get_latest_quest_plan(quest_id, &pid)
+            .ok()
+            .flatten()
+            .filter(|p| p.id == plan_id)
+        else {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "承認済み計画の検証に失敗しました",
+                    "Failed to verify the approved plan revision",
+                ),
+            );
+            return;
+        };
+
+        let project_root = PathBuf::from(&project.workdir);
+        let base_commit = if is_git_repo(&project_root) {
+            current_head_commit(&project_root)
+        } else {
+            None
+        };
+
+        match self.storage.start_quest_run(
+            quest_id,
+            &pid,
+            &plan.id,
+            plan.revision,
+            base_commit,
+            3,
+            2,
+        ) {
+            Ok((run, _members, _tasks)) => {
+                self.note(
+                    NoteKind::Success,
+                    format!(
+                        "{} (v{})",
+                        t(lang, "クエストの実行を開始しました", "Started Quest execution"),
+                        run.plan_revision
+                    ),
+                );
+                self.dispatch_ready_quest_tasks(&run.id, cx);
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Requests pausing an active `Running` Quest run. Enters `Pausing` immediately to stop
+    /// new task dispatches and cancels any in-flight member turns; `Paused` is finalized once
+    /// all member turns confirm termination.
+    pub(super) fn pause_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        match self.storage.request_pause_quest_run(run_id, &pid) {
+            Ok((run, active_sessions)) => {
+                for sid in &active_sessions {
+                    let mgr = self.agent_manager.clone();
+                    let sid_owned = sid.clone();
+                    self.rt.spawn(async move {
+                        let _ = mgr.cancel_session(&sid_owned).await;
+                    });
+                }
+                let msg = if run.status == QuestRunStatus::Paused {
+                    t(lang, "クエストを一時停止しました", "Quest run paused")
+                } else {
+                    t(
+                        lang,
+                        "実行中のメンバーセッションの停止を確認しています...",
+                        "Pausing Quest run — waiting for active member turns to stop...",
+                    )
+                };
+                self.note(NoteKind::Info, msg);
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Resumes a `Paused` Quest run on its approved plan, carrying over existing workdirs
+    /// and member sessions.
+    pub(super) fn resume_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        match self.storage.resume_quest_run(run_id, &pid) {
+            Ok(run) => {
+                self.note(
+                    NoteKind::Success,
+                    t(lang, "クエストの実行を再開しました", "Resumed Quest execution"),
+                );
+                self.dispatch_ready_quest_tasks(&run.id, cx);
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Evaluates the DAG scheduler for `run_id` and dispatches all eligible `Ready` / `Interrupted`
+    /// tasks up to concurrency and parallelism constraints.
+    pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, _cx: &mut Context<Self>) {
+        let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
+            return;
+        };
+        if run.status != QuestRunStatus::Running {
+            return;
+        }
+        let Some(quest) = self.storage.get_quest(&run.quest_id).ok().flatten() else {
+            return;
+        };
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|p| p.id == quest.project_id)
+            .cloned()
+        else {
+            return;
+        };
+        let tasks = self.storage.list_quest_tasks(&run.id).unwrap_or_default();
+        let members = self.storage.list_party_members(&run.id).unwrap_or_default();
+        let to_dispatch = select_dispatchable_tasks(&run, &tasks);
+        if to_dispatch.is_empty() {
+            return;
+        }
+
+        let project_dir = PathBuf::from(&project.workdir);
+        let git_available = is_git_repo(&project_dir);
+        let git_repo_root = if git_available {
+            repo_root(&project_dir)
+        } else {
+            None
+        };
+
+        for task_id in to_dispatch {
+            let Some(task) = tasks.iter().find(|t| t.id == task_id) else {
+                continue;
+            };
+            let Some(member) = members
+                .iter()
+                .find(|m| m.id == task.assigned_party_member_id)
+            else {
+                continue;
+            };
+
+            let Some(provider) = self.resolve_member_provider(member) else {
+                self.logs.push(format!(
+                    "[quest-runtime] no enabled provider available for member '{}'",
+                    member.name
+                ));
+                continue;
+            };
+            let is_read_only = member.approval_mode == Some(ApprovalMode::Plan);
+            let mode = if is_read_only {
+                ApprovalMode::Plan
+            } else {
+                member
+                    .approval_mode
+                    .unwrap_or(self.config.default_approval_mode)
+            };
+
+            // Reuse existing member session on resume, or create a dedicated member session.
+            let session_id = match member.session_id.as_deref() {
+                Some(sid) if self.storage.list_sessions(&project.id).ok().is_some_and(|ls| ls.iter().any(|s| s.id == sid)) => {
+                    sid.to_string()
+                }
+                _ => {
+                    let title = format!("[{}] {}", member.role, member.name);
+                    match self.storage.create_session(
+                        &project.id,
+                        Some(&quest.id),
+                        &title,
+                        &provider.id,
+                        member.model.as_deref(),
+                    ) {
+                        Ok(mut sess) => {
+                            let _ = self.storage.set_session_approval_mode(&sess.id, Some(mode));
+                            sess.approval_mode = Some(mode);
+                            let sid = sess.id.clone();
+                            if self.selected_project_id.as_deref() == Some(project.id.as_str()) {
+                                self.sessions.insert(0, sess);
+                            }
+                            sid
+                        }
+                        Err(err) => {
+                            self.logs.push(format!(
+                                "[quest-runtime] failed to create session for member '{}': {err:#}",
+                                member.name
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            // Resolve workdir:
+            // - Reuse existing member workdir if already assigned (e.g. after pause/resume).
+            // - For writable members in a Git repo, isolate into a dedicated worktree so
+            //   parallel writers do not collide (and never auto-delete worktrees on finish).
+            // - For Read Only members or non-Git projects, use the project directory.
+            let (workdir_path, branch_name, is_wt) = if let Some(ref existing_wd) =
+                member.workdir_path
+            {
+                (
+                    existing_wd.clone(),
+                    member.branch_name.clone(),
+                    member.is_worktree,
+                )
+            } else if !is_read_only {
+                if let Some(ref repo) = git_repo_root {
+                    let base_slug = format!(
+                        "quest-{}-{}",
+                        &run.id[..run.id.len().min(6)],
+                        member.planned_member_id
+                    );
+                    let slug = unique_worktree_branch(repo, &base_slug);
+                    let base = current_branch(repo);
+                    let wt_path = default_worktree_path(repo, &slug);
+                    match create_worktree(repo, &wt_path, &slug, base.as_deref()) {
+                        Ok(info) => {
+                            let norm = simplify_path(&info.path.to_string_lossy());
+                            let sw = SessionWorkdir {
+                                session_id: session_id.clone(),
+                                mode: WorkdirMode::Isolated,
+                                path: norm.clone(),
+                                base_branch: base,
+                                branch_name: info.branch.clone(),
+                                is_worktree: true,
+                                created_at: Utc::now(),
+                            };
+                            let _ = self.storage.upsert_session_workdir(&sw);
+                            self.session_workdirs.insert(session_id.clone(), sw);
+                            (norm, info.branch, true)
+                        }
+                        Err(err) => {
+                            self.logs.push(format!(
+                                "[quest-runtime] worktree creation failed for '{}', using shared dir: {err:#}",
+                                member.name
+                            ));
+                            let norm = simplify_path(&project.workdir);
+                            (norm, current_branch(&project_dir), false)
+                        }
+                    }
+                } else {
+                    // Non-Git project: run directly in the project directory without worktrees.
+                    (simplify_path(&project.workdir), None, false)
+                }
+            } else {
+                let norm = simplify_path(&project.workdir);
+                let sw = SessionWorkdir {
+                    session_id: session_id.clone(),
+                    mode: WorkdirMode::ReadOnly,
+                    path: norm.clone(),
+                    base_branch: current_branch(&project_dir),
+                    branch_name: current_branch(&project_dir),
+                    is_worktree: false,
+                    created_at: Utc::now(),
+                };
+                let _ = self.storage.upsert_session_workdir(&sw);
+                self.session_workdirs.insert(session_id.clone(), sw);
+                (norm, current_branch(&project_dir), false)
+            };
+
+            // Exclusively claim the task attempt in SQLite before spawning the agent turn.
+            let (claimed_task, attempt, claimed_member) = match self.storage.claim_task_attempt(
+                &run.id,
+                &task.id,
+                &session_id,
+                Some(workdir_path.clone()),
+                branch_name.clone(),
+                is_wt,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.logs.push(format!(
+                        "[quest-runtime] claim_task_attempt skipped for '{}': {err:#}",
+                        task.planned_task_id
+                    ));
+                    continue;
+                }
+            };
+
+            let prereq_tasks: Vec<_> = tasks
+                .iter()
+                .filter(|t| claimed_task.depends_on.contains(&t.planned_task_id))
+                .cloned()
+                .collect();
+            let prompt = TaskContextBuilder::build_member_task_prompt(
+                &quest,
+                &run,
+                &claimed_member,
+                &claimed_task,
+                &attempt,
+                &prereq_tasks,
+                &members,
+                is_read_only,
+            );
+
+            // Persist the dispatched task prompt as a user message in the member's session so
+            // the user can inspect the member's full conversation in the Chat view.
+            let user_msg = Message {
+                id: Uuid::new_v4().to_string(),
+                session_id: session_id.clone(),
+                role: MessageRole::User,
+                content: format!(
+                    "[Quest Task: {}] {}",
+                    claimed_task.planned_task_id, claimed_task.title
+                ),
+                thinking: None,
+                tool_calls: Vec::new(),
+                provider_id: Some(provider.id.clone()),
+                model: claimed_member.model.clone(),
+                created_at: Utc::now(),
+            };
+            let _ = self.storage.append_message(&user_msg);
+
+            let exec = self.exec_pref();
+            let exec_key = self.exec_mode_key();
+            let run_record_id = Uuid::new_v4().to_string();
+            let agent_run = AgentRun {
+                id: run_record_id.clone(),
+                session_id: session_id.clone(),
+                provider_session_id: None,
+                provider_id: provider.id.clone(),
+                model: claimed_member.model.clone(),
+                status: AgentRunStatus::Running,
+                started_at: Utc::now(),
+                finished_at: None,
+                error: None,
+            };
+            let _ = self.storage.insert_agent_run(&agent_run);
+            self.active_runs.insert(
+                session_id.clone(),
+                parallel::ActiveRunInfo {
+                    run_id: run_record_id.clone(),
+                    provider_session_id: None,
+                    exec_mode_key: exec_key.to_string(),
+                    workdir: workdir_path.clone(),
+                },
+            );
+            let mut draft = LiveDraft::new();
+            draft.exec_context = self.exec_label();
+            self.live_drafts.insert(session_id.clone(), draft);
+
+            let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+            let global_mem_enabled = self
+                .config
+                .memory
+                .is_global_enabled_for_project(&project.id);
+
+            let start_res = self.agent_manager.try_start_prompt(PromptRequest {
+                session_id: session_id.clone(),
+                external_session_id: None,
+                provider,
+                model: claimed_member.model.clone(),
+                effort: None,
+                cwd: PathBuf::from(&workdir_path),
+                prompt,
+                attachments: Vec::new(),
+                exec,
+                mode,
+                read_only: is_read_only,
+                fallback_handoff_prompt: None,
+                skill_delivery: None,
+                skill_sync: Some(same_agent::PromptSkillSync {
+                    synchronizer: self.skills_ui.synchronizer.clone(),
+                    project_id: Some(project.id.clone()),
+                    resolution: self.skills_ui.resolution.clone(),
+                    explicit_skills: Vec::new(),
+                }),
+                mcp_context: Some(same_agent::PromptMcpContext {
+                    storage: self.storage.clone(),
+                    db_path: self.paths.db_file.clone(),
+                    workspace_id: Some(project.workspace_id.clone()),
+                    project_id: Some(project.id.clone()),
+                    quest_id: Some(quest.id.clone()),
+                    native_mcp_enabled: true,
+                    native_role: same_mcp::NativeMcpRole::PartyMember,
+                    allow_project_memory: proj_mem_enabled,
+                    allow_personal_memory_read: global_mem_enabled,
+                    allow_quest_planning_mutations: false,
+                    task_id: Some(claimed_task.id.clone()),
+                    attempt_id: Some(attempt.id.clone()),
+                    allow_task_reporting_in_read_only: true,
+                }),
+            });
+
+            if let Err(err) = start_res {
+                self.live_drafts.remove(&session_id);
+                self.active_runs.remove(&session_id);
+                let err_str = format!("{err:#}");
+                let _ = self.storage.finish_agent_run(
+                    &run_record_id,
+                    AgentRunStatus::Failed,
+                    Some(&err_str),
+                );
+                let kind = TaskFailureKind::classify_error(&err_str);
+                let _ = self.storage.finalize_task_turn(
+                    &claimed_task.id,
+                    &attempt.id,
+                    TurnFinishOutcome::Failed {
+                        kind,
+                        error: err_str,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Called by `handle_event` whenever any session finishes (`SessionCompleted`, `SessionFailed`,
+    /// or `SessionCancelled`).
+    /// - If `session_id` belongs to an active Party Member attempt, finalizes the task turn,
+    ///   dispatches newly ready tasks, and delivers queued events to the Party Leader.
+    /// - If `session_id` is a Party Leader session, drains any queued events as the next
+    ///   non-overlapping Leader turn.
+    pub(super) fn on_quest_runtime_session_finished(
+        &mut self,
+        session_id: &str,
+        outcome: TurnFinishOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        // 1. Party Member attempt completion path
+        if let Ok(Some((task, attempt))) = self.storage.get_active_attempt_for_session(session_id) {
+            match self
+                .storage
+                .finalize_task_turn(&task.id, &attempt.id, outcome)
+            {
+                Ok((run, _updated_task)) => {
+                    if run.status == QuestRunStatus::Running {
+                        self.dispatch_ready_quest_tasks(&run.id, cx);
+                    }
+                    self.deliver_pending_leader_events(&run.id, cx);
+                    self.refresh_active_quest_state();
+                }
+                Err(err) => {
+                    self.logs.push(format!(
+                        "[quest-runtime] finalize_task_turn error for session '{session_id}': {err:#}"
+                    ));
+                }
+            }
+            return;
+        }
+
+        // 2. Party Leader turn completion path: deliver any queued events accumulated while busy.
+        if let Some(quest) = self
+            .quests
+            .iter()
+            .find(|q| q.leader_session_id.as_deref() == Some(session_id))
+            .cloned()
+        {
+            if let Ok(Some(run)) = self
+                .storage
+                .get_latest_quest_run(&quest.id, &quest.project_id)
+            {
+                self.deliver_pending_leader_events(&run.id, cx);
+                self.refresh_active_quest_state();
+            }
+        }
+    }
+
+    /// Delivers queued [`same_core::LeaderEvent`]s to the Quest's Party Leader session if it is
+    /// currently idle. If the Leader is busy, events remain durably queued until its turn ends.
+    pub(super) fn deliver_pending_leader_events(
+        &mut self,
+        run_id: &str,
+        _cx: &mut Context<Self>,
+    ) {
+        let pending = self
+            .storage
+            .list_pending_leader_events(run_id)
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
+            return;
+        };
+        let Some(quest) = self.storage.get_quest(&run.quest_id).ok().flatten() else {
+            return;
+        };
+        let Some(leader_sid) = quest.leader_session_id.clone() else {
+            return;
+        };
+        // Never start overlapping turns on the Party Leader; keep events queued until idle.
+        if self.is_session_running(&leader_sid) {
+            return;
+        }
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|p| p.id == quest.project_id)
+            .cloned()
+        else {
+            return;
+        };
+        let leader_session = self
+            .sessions
+            .iter()
+            .find(|s| s.id == leader_sid)
+            .cloned()
+            .or_else(|| {
+                self.storage
+                    .list_sessions(&project.id)
+                    .ok()
+                    .and_then(|ls| ls.into_iter().find(|s| s.id == leader_sid))
+            });
+        let Some(leader_session) = leader_session else {
+            return;
+        };
+        let Some(provider) = self
+            .config
+            .find_provider(&leader_session.provider_id)
+            .filter(|p| p.enabled)
+            .cloned()
+        else {
+            return;
+        };
+
+        let tasks = self.storage.list_quest_tasks(&run.id).unwrap_or_default();
+        let members = self.storage.list_party_members(&run.id).unwrap_or_default();
+        let event_prompt = LeaderEventPromptBuilder::build_leader_event_prompt(
+            &quest, &run, &pending, &tasks, &members,
+        );
+        let latest_plan = self
+            .storage
+            .get_latest_quest_plan(&quest.id, &project.id)
+            .ok()
+            .flatten();
+        let questions = self
+            .storage
+            .list_quest_questions(&quest.id, &project.id)
+            .unwrap_or_default();
+        let leader_wd_read_only = self.session_workdir_mode(&leader_sid) == WorkdirMode::ReadOnly;
+        let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
+            &quest,
+            latest_plan.as_ref(),
+            &questions,
+            leader_wd_read_only,
+        );
+        let full_prompt = format!("{quest_ctx}\n\n{event_prompt}");
+
+        let cwd = self
+            .session_workdirs
+            .get(&leader_sid)
+            .map(|w| PathBuf::from(&w.path))
+            .unwrap_or_else(|| PathBuf::from(&project.workdir));
+        let norm_workdir = simplify_path(&cwd.to_string_lossy());
+        let exec = self.exec_pref();
+        let exec_key = self.exec_mode_key();
+
+        let user_msg = Message {
+            id: Uuid::new_v4().to_string(),
+            session_id: leader_sid.clone(),
+            role: MessageRole::User,
+            content: format!(
+                "[Quest Runtime Update: {} event(s)]",
+                pending.len()
+            ),
+            thinking: None,
+            tool_calls: Vec::new(),
+            provider_id: Some(provider.id.clone()),
+            model: leader_session.model.clone(),
+            created_at: Utc::now(),
+        };
+        let _ = self.storage.append_message(&user_msg);
+
+        let run_record_id = Uuid::new_v4().to_string();
+        let agent_run = AgentRun {
+            id: run_record_id.clone(),
+            session_id: leader_sid.clone(),
+            provider_session_id: None,
+            provider_id: provider.id.clone(),
+            model: leader_session.model.clone(),
+            status: AgentRunStatus::Running,
+            started_at: Utc::now(),
+            finished_at: None,
+            error: None,
+        };
+        let _ = self.storage.insert_agent_run(&agent_run);
+        self.active_runs.insert(
+            leader_sid.clone(),
+            parallel::ActiveRunInfo {
+                run_id: run_record_id.clone(),
+                provider_session_id: None,
+                exec_mode_key: exec_key.to_string(),
+                workdir: norm_workdir,
+            },
+        );
+        let mut draft = LiveDraft::new();
+        draft.exec_context = self.exec_label();
+        self.live_drafts.insert(leader_sid.clone(), draft);
+
+        let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+        let global_mem_enabled = self
+            .config
+            .memory
+            .is_global_enabled_for_project(&project.id);
+
+        let start_res = self.agent_manager.try_start_prompt(PromptRequest {
+            session_id: leader_sid.clone(),
+            external_session_id: None,
+            provider,
+            model: leader_session.model.clone(),
+            effort: leader_session.effort.clone(),
+            cwd,
+            prompt: full_prompt,
+            attachments: Vec::new(),
+            exec,
+            mode: ApprovalMode::Plan,
+            read_only: true,
+            fallback_handoff_prompt: None,
+            skill_delivery: None,
+            skill_sync: Some(same_agent::PromptSkillSync {
+                synchronizer: self.skills_ui.synchronizer.clone(),
+                project_id: Some(project.id.clone()),
+                resolution: self.skills_ui.resolution.clone(),
+                explicit_skills: Vec::new(),
+            }),
+            mcp_context: Some(same_agent::PromptMcpContext {
+                storage: self.storage.clone(),
+                db_path: self.paths.db_file.clone(),
+                workspace_id: Some(project.workspace_id.clone()),
+                project_id: Some(project.id.clone()),
+                quest_id: Some(quest.id.clone()),
+                native_mcp_enabled: true,
+                native_role: same_mcp::NativeMcpRole::PartyLeader,
+                allow_project_memory: proj_mem_enabled,
+                allow_personal_memory_read: global_mem_enabled,
+                allow_quest_planning_mutations: !leader_wd_read_only,
+                task_id: None,
+                attempt_id: None,
+                allow_task_reporting_in_read_only: false,
+            }),
+        });
+
+        match start_res {
+            Ok(()) => {
+                let ids: Vec<String> = pending.into_iter().map(|e| e.id).collect();
+                let _ = self.storage.mark_leader_events_delivered(&ids);
+            }
+            Err(err) => {
+                self.live_drafts.remove(&leader_sid);
+                self.active_runs.remove(&leader_sid);
+                let err_str = format!("{err:#}");
+                let _ = self.storage.finish_agent_run(
+                    &run_record_id,
+                    AgentRunStatus::Failed,
+                    Some(&err_str),
+                );
+                self.logs.push(format!(
+                    "[quest-runtime] failed to deliver leader events for quest '{}': {err_str}",
+                    quest.id
+                ));
+            }
+        }
+    }
+
+    fn resolve_member_provider(
+        &self,
+        member: &PartyMemberRuntime,
+    ) -> Option<same_core::ProviderConfig> {
+        if let Some(ref pid) = member.provider_id {
+            if let Some(p) = self.config.find_provider(pid).filter(|p| p.enabled) {
+                return Some(p.clone());
+            }
+        }
+        self.config
+            .find_provider(&self.config.default_provider_id)
+            .filter(|p| p.enabled)
+            .cloned()
+            .or_else(|| self.config.providers.iter().find(|p| p.enabled).cloned())
+    }
+}
+
+#[allow(dead_code)]
+fn _path_exists(p: &str) -> bool {
+    Path::new(p).exists()
+}

@@ -4,6 +4,7 @@ mod memory;
 mod parallel;
 mod provider_updates;
 mod quest;
+mod runtime;
 mod skills;
 mod token_stats;
 mod usage;
@@ -883,6 +884,7 @@ impl SameAppView {
         // No agent process survives a restart: sessions persisted as running
         // would otherwise show a Stop button that can never do anything.
         let _ = storage.reset_active_sessions();
+        let _ = storage.recover_interrupted_runs_on_startup();
 
         apply_gpui_theme(&config, Some(window), cx);
         // Installed font families, for the font pickers in Settings.
@@ -3831,7 +3833,11 @@ impl SameAppView {
                 let incoming_completed_quest_tool = tool_call.status == ToolCallStatus::Completed
                     && (tool_call.title.contains("quest_update_objective")
                         || tool_call.title.contains("quest_propose_plan")
-                        || tool_call.title.contains("quest_request_input"));
+                        || tool_call.title.contains("quest_request_input")
+                        || tool_call.title.contains("quest_submit_evaluation")
+                        || tool_call.title.contains("task_report_progress")
+                        || tool_call.title.contains("task_complete")
+                        || tool_call.title.contains("task_report_blocked"));
                 let Some(draft) = self.live_drafts.get_mut(&session_id) else {
                     let mut changed = false;
                     if incoming_completed_memory_tool
@@ -3868,7 +3874,11 @@ impl SameAppView {
                     let qst = existing.status == ToolCallStatus::Completed
                         && (existing.title.contains("quest_update_objective")
                             || existing.title.contains("quest_propose_plan")
-                            || existing.title.contains("quest_request_input"));
+                            || existing.title.contains("quest_request_input")
+                            || existing.title.contains("quest_submit_evaluation")
+                            || existing.title.contains("task_report_progress")
+                            || existing.title.contains("task_complete")
+                            || existing.title.contains("task_report_blocked"));
                     (mem, qst)
                 } else {
                     draft.tool_calls.push(tool_call);
@@ -4013,6 +4023,11 @@ impl SameAppView {
                 if self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
                 }
+                self.on_quest_runtime_session_finished(
+                    &session_id,
+                    same_core::TurnFinishOutcome::Succeeded,
+                    cx,
+                );
                 if self
                     .sessions
                     .iter()
@@ -4024,8 +4039,14 @@ impl SameAppView {
             }
             SameEvent::SessionCancelled { session_id } => {
                 self.finalize_live_draft(&session_id, SessionStatus::Cancelled, None, cx);
+                self.on_quest_runtime_session_finished(
+                    &session_id,
+                    same_core::TurnFinishOutcome::Cancelled,
+                    cx,
+                );
             }
             SameEvent::SessionFailed { session_id, error } => {
+                let err_for_runtime = error.clone();
                 let same_exec_context = self
                     .live_drafts
                     .get(&session_id)
@@ -4049,6 +4070,15 @@ impl SameAppView {
                     }
                 }
                 self.finalize_live_draft(&session_id, SessionStatus::Failed, Some(error), cx);
+                let failure_kind = same_core::TaskFailureKind::classify_error(&err_for_runtime);
+                self.on_quest_runtime_session_finished(
+                    &session_id,
+                    same_core::TurnFinishOutcome::Failed {
+                        kind: failure_kind,
+                        error: err_for_runtime,
+                    },
+                    cx,
+                );
             }
             SameEvent::AgentLog {
                 provider_id, line, ..
@@ -4110,7 +4140,9 @@ impl SameAppView {
             SameEvent::QuestUpdated { .. }
             | SameEvent::QuestPlanProposed { .. }
             | SameEvent::QuestPlanApproved { .. }
-            | SameEvent::QuestQuestionAdded { .. } => {
+            | SameEvent::QuestQuestionAdded { .. }
+            | SameEvent::QuestRunUpdated { .. }
+            | SameEvent::QuestTaskUpdated { .. } => {
                 self.refresh_active_quest_state();
             }
         }
@@ -5026,6 +5058,9 @@ impl SameAppView {
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
                 allow_quest_planning_mutations: !read_only && is_party_leader && quest_write_gate,
+                task_id: None,
+                attempt_id: None,
+                allow_task_reporting_in_read_only: false,
             }),
         });
         if let Err(err) = start_res {

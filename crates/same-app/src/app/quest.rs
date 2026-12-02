@@ -9,8 +9,9 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
 use same_core::{
-    ApprovalMode, ContextManager, PlannedPartyMember, Quest, QuestPlan, QuestPlanStatus,
-    QuestQuestion, QuestQuestionStatus, QuestStatus, Session,
+    ApprovalMode, ContextManager, LeaderEvent, PartyMemberRuntime, PartyMemberStatus,
+    PlannedPartyMember, Quest, QuestPlan, QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
+    QuestRun, QuestRunStatus, QuestStatus, QuestTaskRuntime, QuestTaskStatus, Session, TaskAttempt,
 };
 use std::collections::HashMap;
 
@@ -19,6 +20,11 @@ pub(super) struct QuestUiState {
     pub active_quest_id: Option<String>,
     pub latest_plan: Option<QuestPlan>,
     pub questions: Vec<QuestQuestion>,
+    pub latest_run: Option<QuestRun>,
+    pub run_members: Vec<PartyMemberRuntime>,
+    pub run_tasks: Vec<QuestTaskRuntime>,
+    pub run_attempts: Vec<TaskAttempt>,
+    pub pending_leader_events: Vec<LeaderEvent>,
     /// Editable per-plan copies of `party_members` keyed by `plan.id`, preserved across
     /// session switches until the plan is approved or superseded.
     pub draft_members_by_plan: HashMap<String, Vec<PlannedPartyMember>>,
@@ -37,6 +43,11 @@ impl QuestUiState {
             active_quest_id: None,
             latest_plan: None,
             questions: Vec::new(),
+            latest_run: None,
+            run_members: Vec::new(),
+            run_tasks: Vec::new(),
+            run_attempts: Vec::new(),
+            pending_leader_events: Vec::new(),
             draft_members_by_plan: HashMap::new(),
             answering_question_id: None,
             question_answer_input,
@@ -87,6 +98,11 @@ impl SameAppView {
             self.quest_ui.active_quest_id = None;
             self.quest_ui.latest_plan = None;
             self.quest_ui.questions.clear();
+            self.quest_ui.latest_run = None;
+            self.quest_ui.run_members.clear();
+            self.quest_ui.run_tasks.clear();
+            self.quest_ui.run_attempts.clear();
+            self.quest_ui.pending_leader_events.clear();
             return;
         };
         if let Ok(list) = self.storage.list_quests(&pid) {
@@ -101,6 +117,11 @@ impl SameAppView {
         let Some(qid) = active_qid else {
             self.quest_ui.latest_plan = None;
             self.quest_ui.questions.clear();
+            self.quest_ui.latest_run = None;
+            self.quest_ui.run_members.clear();
+            self.quest_ui.run_tasks.clear();
+            self.quest_ui.run_attempts.clear();
+            self.quest_ui.pending_leader_events.clear();
             return;
         };
 
@@ -113,6 +134,24 @@ impl SameAppView {
             .storage
             .list_quest_questions(&qid, &pid)
             .unwrap_or_default();
+        let latest_run = self
+            .storage
+            .get_latest_quest_run(&qid, &pid)
+            .ok()
+            .flatten();
+        let (run_members, run_tasks, run_attempts, pending_leader_events) =
+            if let Some(ref run) = latest_run {
+                (
+                    self.storage.list_party_members(&run.id).unwrap_or_default(),
+                    self.storage.list_quest_tasks(&run.id).unwrap_or_default(),
+                    self.storage.list_task_attempts(&run.id).unwrap_or_default(),
+                    self.storage
+                        .list_pending_leader_events(&run.id)
+                        .unwrap_or_default(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
 
         if let Some(ref plan) = latest_plan {
             if plan.status == QuestPlanStatus::Proposed {
@@ -126,6 +165,11 @@ impl SameAppView {
         }
         self.quest_ui.latest_plan = latest_plan;
         self.quest_ui.questions = questions;
+        self.quest_ui.latest_run = latest_run;
+        self.quest_ui.run_members = run_members;
+        self.quest_ui.run_tasks = run_tasks;
+        self.quest_ui.run_attempts = run_attempts;
+        self.quest_ui.pending_leader_events = pending_leader_events;
     }
 
     /// Creates a new session bound as the Party Leader for `quest` and selects it.
@@ -626,6 +670,38 @@ impl SameAppView {
         } else {
             None
         };
+        let cached_run: Option<&QuestRun> = if cache_matches {
+            self.quest_ui
+                .latest_run
+                .as_ref()
+                .filter(|r| r.quest_id == qid)
+        } else {
+            None
+        };
+        let cached_run_members: &[PartyMemberRuntime] = if cached_run.is_some() {
+            &self.quest_ui.run_members
+        } else {
+            &[]
+        };
+        let cached_run_tasks: &[QuestTaskRuntime] = if cached_run.is_some() {
+            &self.quest_ui.run_tasks
+        } else {
+            &[]
+        };
+        let cached_run_attempts: &[TaskAttempt] = if cached_run.is_some() {
+            &self.quest_ui.run_attempts
+        } else {
+            &[]
+        };
+        let pending_leader_event_count = if cached_run.is_some() {
+            self.quest_ui.pending_leader_events.len()
+        } else {
+            0
+        };
+        let leader_is_running = quest
+            .leader_session_id
+            .as_deref()
+            .is_some_and(|lid| self.is_session_running(lid));
         let open_question_count = cached_questions
             .iter()
             .filter(|q| q.status == QuestQuestionStatus::Open)
@@ -763,6 +839,66 @@ impl SameAppView {
                             .items_center()
                             .gap_1()
                             .flex_shrink_0()
+                            .when(
+                                quest.status == QuestStatus::Approved
+                                    && quest.approved_plan_id.is_some()
+                                    && cached_run.is_none_or(|r| !r.status.is_active()),
+                                |el| {
+                                    let qid_start = quest.id.clone();
+                                    el.child(
+                                        Button::new("quest-start-run-btn")
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(running || any_quest_session_running)
+                                            .label(t(lang, "▶ クエストを実行", "▶ Start Quest"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_quest_execution(&qid_start, cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                cached_run.filter(|r| r.status == QuestRunStatus::Running),
+                                |el, run| {
+                                    let rid = run.id.clone();
+                                    el.child(
+                                        Button::new("quest-pause-run-btn")
+                                            .xsmall()
+                                            .outline()
+                                            .label(t(lang, "⏸ 一時停止", "⏸ Pause"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pause_quest_execution(&rid, cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .when(
+                                cached_run.is_some_and(|r| r.status == QuestRunStatus::Pausing),
+                                |el| {
+                                    el.child(
+                                        Button::new("quest-pausing-run-btn")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(true)
+                                            .label(t(lang, "⏸ 停止中...", "⏸ Pausing...")),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                cached_run.filter(|r| r.status == QuestRunStatus::Paused),
+                                |el, run| {
+                                    let rid = run.id.clone();
+                                    el.child(
+                                        Button::new("quest-resume-run-btn")
+                                            .xsmall()
+                                            .primary()
+                                            .label(t(lang, "▶ 再開", "▶ Resume"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resume_quest_execution(&rid, cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("quest-handover-leader-btn")
                                     .xsmall()
@@ -1397,6 +1533,280 @@ impl SameAppView {
                 }
 
                 body = body.child(plan_box);
+            }
+
+            // 4. Active / Latest Quest Run Execution Monitor
+            if let Some(run) = cached_run {
+                let run_status_color = match run.status {
+                    QuestRunStatus::Running => accent_text(),
+                    QuestRunStatus::AwaitingCompletion | QuestRunStatus::Completed => {
+                        status_green()
+                    }
+                    QuestRunStatus::Pausing | QuestRunStatus::Paused => status_amber(),
+                    QuestRunStatus::Failed | QuestRunStatus::Cancelled => status_red(),
+                };
+                let base_label = run
+                    .base_commit
+                    .as_deref()
+                    .map(|c| format!("base: {}", &c[..c.len().min(7)]))
+                    .unwrap_or_else(|| "no-git".to_string());
+                let leader_state_label = if leader_is_running {
+                    t(lang, "Leader: 応答中", "Leader: Working")
+                } else {
+                    t(lang, "Leader: 待機中", "Leader: Idle")
+                };
+
+                let mut run_box = div()
+                    .v_flex()
+                    .gap_1p5()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(run_status_color.opacity(0.5))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(run_status_color)
+                                    .child(format!(
+                                        "{} [{}] (plan v{} | {})",
+                                        t(lang, "パーティ実行", "Party Execution"),
+                                        run.status.as_str(),
+                                        run.plan_revision,
+                                        base_label
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if pending_leader_event_count > 0 {
+                                        format!(
+                                            "{} ({} {})",
+                                            leader_state_label,
+                                            pending_leader_event_count,
+                                            t(lang, "件待機", "queued")
+                                        )
+                                    } else {
+                                        leader_state_label.to_string()
+                                    }),
+                            ),
+                    );
+
+                if let Some(ref eval_summary) = run.leader_summary {
+                    run_box = run_box.child(
+                        div()
+                            .p_1p5()
+                            .rounded_sm()
+                            .bg(status_green().opacity(0.1))
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(format!(
+                                "{}: {}",
+                                t(lang, "Leader 評価", "Leader Evaluation"),
+                                eval_summary
+                            )),
+                    );
+                }
+
+                // Runtime Party Members
+                for (m_idx, m) in cached_run_members.iter().enumerate() {
+                    let m_color = match m.status {
+                        PartyMemberStatus::Working => accent_text(),
+                        PartyMemberStatus::Completed => status_green(),
+                        PartyMemberStatus::Blocked | PartyMemberStatus::Paused => status_amber(),
+                        PartyMemberStatus::Failed => status_red(),
+                        _ => theme.muted_foreground.into(),
+                    };
+                    let prov_label = m.provider_id.as_deref().unwrap_or("default");
+                    let model_label = m
+                        .model
+                        .as_deref()
+                        .map(|md| format!("/{md}"))
+                        .unwrap_or_default();
+                    let wt_label = m
+                        .branch_name
+                        .as_deref()
+                        .map(|b| format!(" [{b}]"))
+                        .unwrap_or_default();
+                    let member_sid = m.session_id.clone();
+
+                    run_box = run_box.child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(theme.sidebar)
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(format!("{} [{}]", m.name, m.role)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(m_color)
+                                            .child(m.status.as_str()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{prov_label}{model_label}{wt_label}")),
+                                    ),
+                            )
+                            .when_some(member_sid, |el, sid| {
+                                el.child(
+                                    Button::new(("quest-run-member-open", m_idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(t(lang, "セッションを開く", "Open Session"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_session(sid.clone(), window, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+                }
+
+                // Runtime Tasks + Dependencies + Artifacts + Attempts
+                for t_item in cached_run_tasks {
+                    let t_color = match t_item.status {
+                        QuestTaskStatus::Completed => status_green(),
+                        QuestTaskStatus::Running | QuestTaskStatus::CompletionReported => {
+                            accent_text()
+                        }
+                        QuestTaskStatus::Blocked | QuestTaskStatus::Interrupted => status_amber(),
+                        QuestTaskStatus::Failed | QuestTaskStatus::Cancelled => status_red(),
+                        _ => theme.muted_foreground.into(),
+                    };
+                    let deps_str = if t_item.depends_on.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ← {}", t_item.depends_on.join(", "))
+                    };
+                    let task_attempts: Vec<&TaskAttempt> = cached_run_attempts
+                        .iter()
+                        .filter(|a| a.task_id == t_item.id)
+                        .collect();
+                    let attempts_summary = if task_attempts.is_empty() {
+                        String::new()
+                    } else {
+                        let list: Vec<String> = task_attempts
+                            .iter()
+                            .map(|a| format!("#{}({})", a.attempt_number, a.status.as_str()))
+                            .collect();
+                        format!(" | attempts: {}", list.join(", "))
+                    };
+
+                    let mut t_row = div()
+                        .v_flex()
+                        .gap_0p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(theme.sidebar.opacity(0.6))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(format!(
+                                            "[{}] {}{}",
+                                            t_item.planned_task_id, t_item.title, deps_str
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t_color)
+                                        .child(format!(
+                                            "{}{}",
+                                            t_item.status.as_str(),
+                                            attempts_summary
+                                        )),
+                                ),
+                        );
+
+                    if let Some(ref res) = t_item.result_summary {
+                        t_row = t_row.child(
+                            div()
+                                .pl_2()
+                                .text_xs()
+                                .text_color(status_green())
+                                .child(format!("✓ {res}")),
+                        );
+                    }
+                    if let Some(ref reason) = t_item.blocker_reason {
+                        t_row = t_row.child(
+                            div()
+                                .pl_2()
+                                .text_xs()
+                                .text_color(status_amber())
+                                .child(format!("⚠ {reason}")),
+                        );
+                    }
+                    if let Some(ref err) = t_item.error {
+                        let fk = t_item
+                            .failure_kind
+                            .map(|k| format!("[{}] ", k.as_str()))
+                            .unwrap_or_default();
+                        t_row = t_row.child(
+                            div()
+                                .pl_2()
+                                .text_xs()
+                                .text_color(status_red())
+                                .child(format!("✖ {fk}{err}")),
+                        );
+                    }
+                    for art in &t_item.artifacts {
+                        t_row = t_row.child(
+                            div()
+                                .pl_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "📎 [{}] {}: {}",
+                                    art.kind.as_str(),
+                                    art.label,
+                                    art.value
+                                )),
+                        );
+                    }
+                    run_box = run_box.child(t_row);
+                }
+
+                body = body.child(run_box);
             }
 
             panel = panel.child(body);
