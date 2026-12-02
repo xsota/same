@@ -10,6 +10,7 @@ pub(super) enum MemoryPanelMode {
     Detail,
     Create,
     Edit,
+    EditProposal,
 }
 
 pub(super) struct MemoryUiState {
@@ -27,7 +28,12 @@ pub(super) struct MemoryUiState {
     pub(super) last_search_query: String,
     pub(super) mode: MemoryPanelMode,
 
-    // Create / Edit form
+    // Consolidation state & model override input
+    pub(super) consolidating: bool,
+    pub(super) consolidation_request_id: u64,
+    pub(super) consolidation_model_input: Entity<InputState>,
+
+    // Create / Edit / EditProposal form
     pub(super) editing_id: Option<String>,
     pub(super) editing_revision: i64,
     pub(super) title_input: Entity<InputState>,
@@ -40,9 +46,22 @@ pub(super) struct MemoryUiState {
 }
 
 impl MemoryUiState {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<SameAppView>) -> Self {
+    pub(super) fn new(
+        initial_consolidation_model: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<SameAppView>,
+    ) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search memories..."));
+        let consolidation_model_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Model override (optional)");
+            if let Some(m) = initial_consolidation_model {
+                if !m.trim().is_empty() {
+                    input.set_value(m.to_string(), window, cx);
+                }
+            }
+            input
+        });
         let title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Short, clear title"));
         let content_input = cx.new(|cx| {
@@ -67,6 +86,9 @@ impl MemoryUiState {
             search_input,
             last_search_query: String::new(),
             mode: MemoryPanelMode::Detail,
+            consolidating: false,
+            consolidation_request_id: 0,
+            consolidation_model_input,
             editing_id: None,
             editing_revision: 1,
             title_input,
@@ -244,6 +266,145 @@ impl SameAppView {
         cx.notify();
     }
 
+    fn begin_edit_proposal(
+        &mut self,
+        item: &MemoryItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_edit_memory(item, window, cx);
+        self.memory_ui.mode = MemoryPanelMode::EditProposal;
+        cx.notify();
+    }
+
+    fn resolve_consolidation_provider(&self) -> Option<(ProviderConfig, Option<String>)> {
+        let wanted_id = self
+            .config
+            .memory
+            .consolidation_provider_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.config.default_provider_id);
+        let provider = self
+            .config
+            .providers
+            .iter()
+            .find(|p| p.enabled && p.id == wanted_id)
+            .or_else(|| self.config.providers.iter().find(|p| p.enabled))?
+            .clone();
+        let model = self
+            .config
+            .memory
+            .consolidation_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Some((provider, model))
+    }
+
+    pub(super) fn start_session_consolidation(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        _cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        if self.memory_ui.consolidating {
+            return;
+        }
+        let Some((provider, model)) = self.resolve_consolidation_provider() else {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "有効な AI プロバイダが設定されていません。",
+                    "No enabled AI provider is configured.",
+                ),
+            );
+            return;
+        };
+        self.memory_ui.consolidating = true;
+        self.memory_ui.consolidation_request_id =
+            self.memory_ui.consolidation_request_id.wrapping_add(1);
+        let request_id = self.memory_ui.consolidation_request_id;
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        let exec = self.exec_pref();
+        let project_workdir = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| PathBuf::from(&p.workdir))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        self.rt.spawn(async move {
+            let target = same_agent::exec::resolve_target(exec, &project_workdir).await;
+            let result = same_agent::consolidate_session(
+                storage,
+                &provider,
+                model.as_deref(),
+                &target,
+                &project_id,
+                &session_id,
+                lang,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiAsyncMsg::MemoryConsolidationCompleted { request_id, result });
+        });
+    }
+
+    pub(super) fn start_project_consolidation(
+        &mut self,
+        project_id: String,
+        _cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        if self.memory_ui.consolidating {
+            return;
+        }
+        let Some((provider, model)) = self.resolve_consolidation_provider() else {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "有効な AI プロバイダが設定されていません。",
+                    "No enabled AI provider is configured.",
+                ),
+            );
+            return;
+        };
+        self.memory_ui.consolidating = true;
+        self.memory_ui.consolidation_request_id =
+            self.memory_ui.consolidation_request_id.wrapping_add(1);
+        let request_id = self.memory_ui.consolidation_request_id;
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        let exec = self.exec_pref();
+        let project_workdir = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| PathBuf::from(&p.workdir))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        self.rt.spawn(async move {
+            let target = same_agent::exec::resolve_target(exec, &project_workdir).await;
+            let result = same_agent::consolidate_project_memories(
+                storage,
+                &provider,
+                model.as_deref(),
+                &target,
+                &project_id,
+                lang,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiAsyncMsg::MemoryConsolidationCompleted { request_id, result });
+        });
+    }
+
     fn save_memory_form(&mut self, cx: &mut Context<Self>) {
         let lang = self.config.language;
         let title = self
@@ -354,6 +515,37 @@ impl SameAppView {
                 ) {
                     Ok(revised) => {
                         self.memory_ui.selected_id = Some(revised.id);
+                        self.memory_ui.mode = MemoryPanelMode::Detail;
+                        self.memory_ui.form_error = None;
+                        self.refresh_memory_state(cx);
+                    }
+                    Err(err) => {
+                        self.memory_ui.form_error = Some(format!("{err:#}"));
+                    }
+                }
+            }
+            MemoryPanelMode::EditProposal => {
+                let Some(proposal_id) = self.memory_ui.editing_id.clone() else {
+                    return;
+                };
+                let allow_personal = self.memory_ui.scope_filter == MemoryScope::Personal;
+                match self.storage.approve_memory_proposal(
+                    &proposal_id,
+                    project_id.as_deref(),
+                    allow_personal,
+                    Some((category, title, content, tags, pinned)),
+                ) {
+                    Ok(approved) => {
+                        self.note(
+                            NoteKind::Success,
+                            t(
+                                lang,
+                                "メモリー提案を編集して承認しました。",
+                                "Edited and approved memory proposal.",
+                            ),
+                        );
+                        self.memory_ui.status_filter = MemoryStatus::Active;
+                        self.memory_ui.selected_id = Some(approved.id);
                         self.memory_ui.mode = MemoryPanelMode::Detail;
                         self.memory_ui.form_error = None;
                         self.refresh_memory_state(cx);
@@ -866,7 +1058,7 @@ impl SameAppView {
         };
 
         let right_body: AnyElement = match self.memory_ui.mode {
-            MemoryPanelMode::Create | MemoryPanelMode::Edit => {
+            MemoryPanelMode::Create | MemoryPanelMode::Edit | MemoryPanelMode::EditProposal => {
                 self.render_memory_form(&theme, lang, cx).into_any_element()
             }
             MemoryPanelMode::Detail => match selected_item {
@@ -886,6 +1078,116 @@ impl SameAppView {
             },
         };
 
+        let consolidation_bar = {
+            let selected_prov = self.config.memory.consolidation_provider_id.clone();
+            let busy = self.memory_ui.consolidating;
+            let pid_for_consolidate = viewing_project_id.clone();
+            let enabled_providers: Vec<(String, String)> = self
+                .config
+                .providers
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect();
+
+            div()
+                .h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .pb_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t(lang, "整理用モデル", "Consolidation Model")),
+                )
+                .child(
+                    Button::new("mem-cons-prov-default")
+                        .xsmall()
+                        .when(selected_prov.is_none(), |b| b.primary())
+                        .when(selected_prov.is_some(), |b| b.ghost())
+                        .label(t(lang, "既定", "Default"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.memory.consolidation_provider_id = None;
+                            this.save_memory_config();
+                            cx.notify();
+                        })),
+                )
+                .children(enabled_providers.into_iter().map(|(pid, pname)| {
+                    let active = selected_prov.as_deref() == Some(pid.as_str());
+                    let pid_click = pid.clone();
+                    Button::new(SharedString::from(format!("mem-cons-prov-{pid}")))
+                        .xsmall()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(pname)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.memory.consolidation_provider_id = Some(pid_click.clone());
+                            this.save_memory_config();
+                            cx.notify();
+                        }))
+                }))
+                .child(
+                    div()
+                        .w(px(170.0))
+                        .child(Input::new(&self.memory_ui.consolidation_model_input).small()),
+                )
+                .child(
+                    Button::new("mem-cons-model-save")
+                        .xsmall()
+                        .ghost()
+                        .label(t(lang, "モデル保存", "Save Model"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let val = this
+                                .memory_ui
+                                .consolidation_model_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            this.config.memory.consolidation_model = if val.is_empty() {
+                                None
+                            } else {
+                                Some(val)
+                            };
+                            this.save_memory_config();
+                            this.note(
+                                NoteKind::Info,
+                                t(
+                                    this.config.language,
+                                    "メモリー整理用モデル設定を保存しました。",
+                                    "Saved memory consolidation model setting.",
+                                ),
+                            );
+                            cx.notify();
+                        })),
+                )
+                .when(
+                    scope_filter == MemoryScope::Project && pid_for_consolidate.is_some(),
+                    |el| {
+                        let pid = pid_for_consolidate.unwrap();
+                        el.child(div().flex_1()).child(
+                            Button::new("mem-run-project-consolidate")
+                                .xsmall()
+                                .primary()
+                                .disabled(busy)
+                                .label(if busy {
+                                    t(lang, "整理中...", "Consolidating...")
+                                } else {
+                                    t(lang, "重複・矛盾を整理", "Consolidate")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start_project_consolidation(pid.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                )
+        };
+
         let right_pane = div()
             .id("memory-detail-scroll")
             .v_flex()
@@ -896,6 +1198,7 @@ impl SameAppView {
             .p_4()
             .gap_3()
             .child(policy_bar)
+            .child(consolidation_bar)
             .child(right_body);
 
         div()
@@ -913,15 +1216,20 @@ impl SameAppView {
         lang: Language,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_edit = self.memory_ui.mode == MemoryPanelMode::Edit;
-        let heading = if is_edit {
-            t(
+        let heading = match self.memory_ui.mode {
+            MemoryPanelMode::Edit => t(
                 lang,
                 "メモリーを改訂（新リビジョン作成）",
                 "Revise Memory (Creates New Revision)",
-            )
-        } else {
-            t(lang, "新しいメモリーを追加", "Add New Memory")
+            ),
+            MemoryPanelMode::EditProposal => t(
+                lang,
+                "メモリー提案を編集して承認",
+                "Edit & Approve Memory Proposal",
+            ),
+            MemoryPanelMode::Create | MemoryPanelMode::Detail => {
+                t(lang, "新しいメモリーを追加", "Add New Memory")
+            }
         };
         let selected_cat = self.memory_ui.form_category;
         let pinned = self.memory_ui.form_pinned;
@@ -1216,6 +1524,7 @@ impl SameAppView {
             );
 
         if is_proposed {
+            let item_for_edit_prop = item.clone();
             container = container.child(
                 div()
                     .v_flex()
@@ -1230,6 +1539,14 @@ impl SameAppView {
                         "AI からのメモリー提案（承認後も元の情報源 source_kind は保持されます）",
                         "AI Memory Proposal (original source_kind is preserved after approval)",
                     )))
+                    .when_some(item.source_ref.clone(), |el, rationale| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(rationale),
+                        )
+                    })
                     .when_some(self.memory_ui.superseded_target.clone(), |el, prev| {
                         el.child(
                             div()
@@ -1290,6 +1607,15 @@ impl SameAppView {
                                             }
                                         }
                                         cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("mem-proposal-edit-approve")
+                                    .small()
+                                    .ghost()
+                                    .label(t(lang, "編集して承認", "Edit & Approve"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.begin_edit_proposal(&item_for_edit_prop, window, cx);
                                     })),
                             )
                             .child(

@@ -499,6 +499,10 @@ enum UiAsyncMsg {
         request_id: u64,
         result: Result<same_agent::GeneratedSkillDraft, String>,
     },
+    MemoryConsolidationCompleted {
+        request_id: u64,
+        result: Result<same_agent::ConsolidationOutcome, String>,
+    },
     WorkspaceFilesLoaded {
         generation: u64,
         root: PathBuf,
@@ -1108,7 +1112,11 @@ impl SameAppView {
             cx,
         );
         let mcp_ui = mcp::McpUiState::new(storage.clone(), events.clone(), window, cx);
-        let memory_ui = memory::MemoryUiState::new(window, cx);
+        let memory_ui = memory::MemoryUiState::new(
+            config.memory.consolidation_model.as_deref(),
+            window,
+            cx,
+        );
         subscriptions.push(cx.subscribe_in(
             &memory_ui.search_input,
             window,
@@ -3229,6 +3237,68 @@ impl SameAppView {
                             match lang {
                                 Language::Ja => format!("AI生成に失敗しました: {err}"),
                                 Language::En => format!("AI generation failed: {err}"),
+                            },
+                        ));
+                    }
+                }
+            }
+            UiAsyncMsg::MemoryConsolidationCompleted { request_id, result } => {
+                if self.memory_ui.consolidation_request_id != request_id {
+                    return (false, false);
+                }
+                let lang = self.config.language;
+                self.memory_ui.consolidating = false;
+                match result {
+                    Ok(outcome) => {
+                        let msg = if outcome.nothing_to_process {
+                            if outcome.session_id.is_some() {
+                                t(
+                                    lang,
+                                    "抽出対象の新しいメッセージはありませんでした。",
+                                    "No new messages to extract memories from.",
+                                )
+                                .to_string()
+                            } else {
+                                t(
+                                    lang,
+                                    "整理対象となる確定メモリーが2件未満です。",
+                                    "At least 2 active project memories are needed for consolidation.",
+                                )
+                                .to_string()
+                            }
+                        } else if outcome.proposals_created > 0 {
+                            match lang {
+                                Language::Ja => format!(
+                                    "{} 件のメモリー候補を「承認待ち」に追加しました。",
+                                    outcome.proposals_created
+                                ),
+                                Language::En => format!(
+                                    "Added {} memory proposal(s) to Proposals for review.",
+                                    outcome.proposals_created
+                                ),
+                            }
+                        } else {
+                            t(
+                                lang,
+                                "新しいメモリー候補は見つかりませんでした。",
+                                "No new memory proposals were found.",
+                            )
+                            .to_string()
+                        };
+                        let kind = if outcome.proposals_created > 0 {
+                            NoteKind::Success
+                        } else {
+                            NoteKind::Info
+                        };
+                        self.pending_notes.push((kind, msg));
+                        self.refresh_memory_state_on_open();
+                    }
+                    Err(err) => {
+                        self.pending_notes.push((
+                            NoteKind::Warning,
+                            match lang {
+                                Language::Ja => format!("メモリー整理に失敗しました: {err}"),
+                                Language::En => format!("Memory consolidation failed: {err}"),
                             },
                         ));
                     }
@@ -8377,6 +8447,43 @@ impl SameAppView {
                             .items_center()
                             .gap_1()
                             .flex_shrink_0()
+                            .when(
+                                !self.messages.is_empty()
+                                    && self
+                                        .config
+                                        .memory
+                                        .is_project_enabled(&session.project_id),
+                                |el| {
+                                    let pid = session.project_id.clone();
+                                    let sid = session.id.clone();
+                                    let busy = self.memory_ui.consolidating;
+                                    el.child(
+                                        Button::new("session-extract-memory-btn")
+                                            .xsmall()
+                                            .ghost()
+                                            .disabled(busy)
+                                            .icon(Icon::new(IconName::FileText).small())
+                                            .label(if busy {
+                                                t(lang, "抽出中...", "Extracting...")
+                                            } else {
+                                                t(lang, "メモリー抽出", "Extract Memory")
+                                            })
+                                            .tooltip(t(
+                                                lang,
+                                                "このセッションの未処理メッセージからプロジェクトメモリー候補を抽出（承認待ちに追加）",
+                                                "Extract project memory proposals from unsynced session messages",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_session_consolidation(
+                                                    pid.clone(),
+                                                    sid.clone(),
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
                             .child(self.render_workdir_header_menu(session, running, cx))
                             // Where this project's agents run (Windows only: WSL or not).
                             .when(cfg!(windows), |el| {
