@@ -4736,11 +4736,17 @@ impl SameAppView {
             )
         });
         let quest_leader_prefix: Option<String> = quest_state_snapshot.as_ref().map(|state| {
-            format!(
-                "{}\n\n{}\n\n",
-                same_core::same_party_leader_system_skill_md(),
-                state
-            )
+            if consume_fresh {
+                // On Fresh handoff, keep only the role skill and omit prior conversation-derived
+                // Quest snapshot data so sensitive history is not silently disclosed.
+                format!("{}\n\n", same_core::same_party_leader_system_skill_md())
+            } else {
+                format!(
+                    "{}\n\n{}\n\n",
+                    same_core::same_party_leader_system_skill_md(),
+                    state
+                )
+            }
         });
 
         let session_prefix: Option<String> = match (memory_prefix.as_deref(), quest_leader_prefix.as_deref()) {

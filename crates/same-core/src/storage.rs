@@ -62,7 +62,7 @@ impl Storage {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS workspaces (
@@ -487,66 +487,72 @@ impl Storage {
             )?;
         }
         if user_version < 5 {
-            for (col, def) in [
-                ("initial_request", "TEXT NOT NULL DEFAULT ''"),
-                ("background", "TEXT NOT NULL DEFAULT ''"),
-                ("success_criteria_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("constraints_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("context_summary", "TEXT NOT NULL DEFAULT ''"),
-                ("context_sources_json", "TEXT NOT NULL DEFAULT '[]'"),
-                (
-                    "leader_session_id",
-                    "TEXT REFERENCES sessions(id) ON DELETE SET NULL",
-                ),
-                ("approved_plan_id", "TEXT"),
-            ] {
-                let exists = conn
-                    .prepare(&format!(
-                        "SELECT 1 FROM pragma_table_info('quests') WHERE name = '{col}'"
-                    ))?
-                    .exists([])?;
-                if !exists {
-                    conn.execute_batch(&format!("ALTER TABLE quests ADD COLUMN {col} {def};"))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current_ver: i64 =
+                tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if current_ver < 5 {
+                for (col, def) in [
+                    ("initial_request", "TEXT NOT NULL DEFAULT ''"),
+                    ("background", "TEXT NOT NULL DEFAULT ''"),
+                    ("success_criteria_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("constraints_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("context_summary", "TEXT NOT NULL DEFAULT ''"),
+                    ("context_sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    (
+                        "leader_session_id",
+                        "TEXT REFERENCES sessions(id) ON DELETE SET NULL",
+                    ),
+                    ("approved_plan_id", "TEXT"),
+                ] {
+                    let exists = tx
+                        .prepare(&format!(
+                            "SELECT 1 FROM pragma_table_info('quests') WHERE name = '{col}'"
+                        ))?
+                        .exists([])?;
+                    if !exists {
+                        tx.execute_batch(&format!("ALTER TABLE quests ADD COLUMN {col} {def};"))?;
+                    }
                 }
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS quest_plans (
+                        id TEXT PRIMARY KEY,
+                        quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                        revision INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'draft',
+                        summary TEXT NOT NULL DEFAULT '',
+                        party_members_json TEXT NOT NULL DEFAULT '[]',
+                        tasks_json TEXT NOT NULL DEFAULT '[]',
+                        created_by_session_id TEXT,
+                        approved_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE(quest_id, revision)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_quest_plans_quest_rev
+                        ON quest_plans(quest_id, revision DESC);
+
+                    CREATE TABLE IF NOT EXISTS quest_questions (
+                        id TEXT PRIMARY KEY,
+                        quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                        question TEXT NOT NULL,
+                        options_json TEXT NOT NULL DEFAULT '[]',
+                        answer TEXT,
+                        status TEXT NOT NULL DEFAULT 'open',
+                        asked_by_session_id TEXT,
+                        created_at TEXT NOT NULL,
+                        answered_at TEXT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_quest_questions_quest
+                        ON quest_questions(quest_id, created_at ASC);
+
+                    PRAGMA user_version = 5;
+                    ",
+                )?;
             }
-            conn.execute_batch(
-                "
-                CREATE TABLE IF NOT EXISTS quest_plans (
-                    id TEXT PRIMARY KEY,
-                    quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
-                    revision INTEGER NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'draft',
-                    summary TEXT NOT NULL DEFAULT '',
-                    party_members_json TEXT NOT NULL DEFAULT '[]',
-                    tasks_json TEXT NOT NULL DEFAULT '[]',
-                    created_by_session_id TEXT,
-                    approved_at TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    UNIQUE(quest_id, revision)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_quest_plans_quest_rev
-                    ON quest_plans(quest_id, revision DESC);
-
-                CREATE TABLE IF NOT EXISTS quest_questions (
-                    id TEXT PRIMARY KEY,
-                    quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
-                    question TEXT NOT NULL,
-                    options_json TEXT NOT NULL DEFAULT '[]',
-                    answer TEXT,
-                    status TEXT NOT NULL DEFAULT 'open',
-                    asked_by_session_id TEXT,
-                    created_at TEXT NOT NULL,
-                    answered_at TEXT
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_quest_questions_quest
-                    ON quest_questions(quest_id, created_at ASC);
-
-                PRAGMA user_version = 5;
-                ",
-            )?;
+            tx.commit()?;
         }
         Ok(())
     }

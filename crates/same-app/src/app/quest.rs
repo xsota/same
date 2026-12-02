@@ -145,9 +145,9 @@ impl SameAppView {
             .map(|s| (s.provider_id.clone(), s.model.clone(), s.effort.clone()))
             .unwrap_or_else(|| (self.config.default_provider_id.clone(), None, None));
         let is_planning_compatible = |id: &str| {
-            self.config
-                .find_provider(id)
-                .is_some_and(|p| same_agent::AgentManager::capabilities_for(p.kind).supports_read_only)
+            self.config.find_provider(id).is_some_and(|p| {
+                p.enabled && same_agent::AgentManager::capabilities_for(p.kind).supports_read_only
+            })
         };
         if !is_planning_compatible(&provider_id) {
             let lang = self.config.language;
