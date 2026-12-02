@@ -1,4 +1,5 @@
 pub mod config;
+pub mod consolidation;
 pub mod context;
 pub mod events;
 pub mod mcp;
@@ -14,6 +15,12 @@ pub use config::{
     AppConfig, AppPaths, ColorTheme, ExecMode, Language, MemoryConfig, ProjectMemoryConfig,
     SubmitKey, ThemeMode, MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS,
     MIN_FONT_SIZE,
+};
+pub use consolidation::{
+    apply_consolidation_plan, build_project_consolidation_prompt,
+    build_session_consolidation_prompt, parse_consolidation_output,
+    same_memory_consolidation_system_skill_md, ConsolidationApplyReport, ConsolidationKind,
+    ConsolidationPlan, ConsolidationProposalDraft, ConsolidationRunRecord,
 };
 pub use context::{
     ContextManager, HandoffPayload, HandoffRequest, DEFAULT_FULL_BUDGET_TOKENS,

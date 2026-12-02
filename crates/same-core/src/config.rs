@@ -206,6 +206,12 @@ pub struct MemoryConfig {
     /// Maximum token budget for automatic memory injection.
     #[serde(default = "default_memory_inject_budget")]
     pub inject_budget_tokens: usize,
+    /// Optional provider ID used for Memory Consolidation (defaults to `default_provider_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consolidation_provider_id: Option<String>,
+    /// Optional model ID override used for Memory Consolidation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consolidation_model: Option<String>,
     /// Per-project memory settings, keyed by `project_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectMemoryConfig>,
@@ -220,6 +226,8 @@ impl Default for MemoryConfig {
         Self {
             global_enabled: false,
             inject_budget_tokens: default_memory_inject_budget(),
+            consolidation_provider_id: None,
+            consolidation_model: None,
             projects: BTreeMap::new(),
         }
     }

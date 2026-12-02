@@ -1,3 +1,4 @@
+use crate::consolidation::ConsolidationRunRecord;
 use crate::mcp::{
     McpAuthType, McpCallLog, McpExecMode, McpPermissionMode, McpProfile, McpScope,
     McpServerAssignment, McpServerConfig, McpToolRule, McpTransportKind,
@@ -457,6 +458,30 @@ impl Storage {
                  DELETE FROM memories_fts WHERE memory_id = OLD.id;
              END;",
         )?;
+        if user_version < 4 {
+            conn.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS memory_consolidation_runs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+                    provider_id TEXT NOT NULL,
+                    model TEXT,
+                    last_message_id TEXT,
+                    proposals_created INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_mem_consolidation_runs_lookup
+                    ON memory_consolidation_runs(project_id, session_id, created_at DESC);
+
+                PRAGMA user_version = 4;
+                ",
+            )?;
+        }
         Ok(())
     }
 
@@ -3012,6 +3037,36 @@ impl Storage {
         source_ref: Option<String>,
         pinned: bool,
     ) -> Result<MemoryItem> {
+        self.propose_memory_update_with_source(
+            project_id,
+            target_memory_id,
+            expected_revision,
+            category,
+            title,
+            content,
+            tags,
+            source_ref,
+            pinned,
+            MemorySourceKind::AiInferred,
+        )
+    }
+
+    /// Creates an update proposal with an explicit [`MemorySourceKind`] (e.g.
+    /// `SessionExtracted` during session consolidation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_memory_update_with_source(
+        &self,
+        project_id: &str,
+        target_memory_id: &str,
+        expected_revision: i64,
+        category: MemoryCategory,
+        title: String,
+        content: String,
+        tags: Vec<String>,
+        source_ref: Option<String>,
+        pinned: bool,
+        source_kind: MemorySourceKind,
+    ) -> Result<MemoryItem> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let target = Self::get_memory_tx(&tx, target_memory_id)?
@@ -3032,7 +3087,7 @@ impl Storage {
                 expected_revision
             );
         }
-        let proposal = MemoryItem::new_ai_update_proposal(
+        let mut proposal = MemoryItem::new_ai_update_proposal(
             project_id.to_string(),
             target.id,
             target.revision,
@@ -3043,9 +3098,88 @@ impl Storage {
             source_ref,
             pinned,
         );
+        proposal.source_kind = source_kind;
         Self::insert_memory_tx(&tx, &proposal)?;
         tx.commit()?;
         Ok(proposal)
+    }
+
+    pub fn insert_consolidation_run(&self, run: &ConsolidationRunRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO memory_consolidation_runs (
+                id, project_id, session_id, provider_id, model, last_message_id,
+                proposals_created, summary, status, error, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                run.id,
+                run.project_id,
+                run.session_id,
+                run.provider_id,
+                run.model,
+                run.last_message_id,
+                run.proposals_created as i64,
+                run.summary,
+                run.status,
+                run.error,
+                run.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the `last_message_id` from the most recent successful consolidation
+    /// run for `(project_id, session_id)`, enabling incremental extraction.
+    pub fn get_last_session_consolidation_cursor(
+        &self,
+        project_id: &str,
+        session_id: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT last_message_id FROM memory_consolidation_runs
+             WHERE project_id = ?1 AND session_id = ?2 AND status = 'ok' AND last_message_id IS NOT NULL
+             ORDER BY created_at DESC LIMIT 1",
+            params![project_id, session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_consolidation_runs(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ConsolidationRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, session_id, provider_id, model, last_message_id,
+                    proposals_created, summary, status, error, created_at
+             FROM memory_consolidation_runs
+             WHERE project_id = ?1
+             ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit.clamp(1, 50) as i64], |r| {
+            Ok(ConsolidationRunRecord {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                session_id: r.get(2)?,
+                provider_id: r.get(3)?,
+                model: r.get(4)?,
+                last_message_id: r.get(5)?,
+                proposals_created: r.get::<_, i64>(6)?.max(0) as usize,
+                summary: r.get(7)?,
+                status: r.get(8)?,
+                error: r.get(9)?,
+                created_at: parse_dt(r.get::<_, String>(10)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Creates a new active revision for a user-edited memory and archives the previous revision

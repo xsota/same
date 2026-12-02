@@ -619,3 +619,143 @@ fn detects_nested_escaped_personal_memory_tool_outputs() {
         project_only
     ));
 }
+
+#[test]
+fn memory_consolidation_prompt_parse_apply_dedup_and_cursor() -> Result<()> {
+    let (storage, p1, p2) = setup_two_projects()?;
+    let s1 = storage.create_session(&p1, None, "Design chat", "claude", None)?;
+
+    assert!(same_core::same_memory_consolidation_system_skill_md()
+        .contains("name: same-memory-consolidation"));
+
+    let existing_p1 = MemoryItem::new_user_active(
+        MemoryScope::Project,
+        Some(p1.clone()),
+        MemoryCategory::TechStack,
+        "Database choice".into(),
+        "Using SQLite for local state.".into(),
+        vec!["db".into()],
+        None,
+        true,
+    );
+    let existing_p2 = MemoryItem::new_user_active(
+        MemoryScope::Project,
+        Some(p2.clone()),
+        MemoryCategory::Rule,
+        "Foreign rule".into(),
+        "Belongs to project 2.".into(),
+        vec![],
+        None,
+        false,
+    );
+    storage.insert_memory(&existing_p1)?;
+    storage.insert_memory(&existing_p2)?;
+
+    let m_user = same_core::Message {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: s1.id.clone(),
+        role: same_core::MessageRole::User,
+        content: "We decided to use WAL mode and never log sk-1234567890abcdef1234567890abcdef."
+            .into(),
+        thinking: None,
+        tool_calls: vec![],
+        provider_id: None,
+        model: None,
+        created_at: chrono::Utc::now(),
+    };
+    let m_asst = same_core::Message {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: s1.id.clone(),
+        role: same_core::MessageRole::Assistant,
+        content: "Agreed, SQLite WAL mode is now mandatory for concurrent Gateway access.".into(),
+        thinking: Some("secret internal thinking should never appear".into()),
+        tool_calls: vec![],
+        provider_id: Some("claude".into()),
+        model: Some("sonnet".into()),
+        created_at: chrono::Utc::now(),
+    };
+    storage.append_message(&m_user)?;
+    storage.append_message(&m_asst)?;
+
+    // Session prompt redacts secrets and excludes thinking.
+    let prompt = same_core::build_session_consolidation_prompt(
+        &[m_user.clone(), m_asst.clone()],
+        std::slice::from_ref(&existing_p1),
+        same_core::Language::En,
+    )
+    .expect("session prompt");
+    assert!(!prompt.contains("sk-1234567890abcdef1234567890abcdef"));
+    assert!(!prompt.contains("secret internal thinking"));
+    assert!(prompt.contains(&existing_p1.id));
+
+    // Parse fenced JSON with new, update, contradiction, and cross-project target (which must be skipped!).
+    let raw_ai = format!(
+        "Here are the extracted proposals:\n```json\n{{\n  \"summary\": \"Extracted WAL decision\",\n  \"proposals\": [\n    {{\n      \"kind\": \"new\",\n      \"category\": \"decision\",\n      \"title\": \"Enable SQLite WAL\",\n      \"content\": \"WAL mode is required for concurrent MCP Gateway reads (never store sk-1234567890abcdef1234567890abcdef).\",\n      \"tags\": [\"sqlite\", \"wal\"],\n      \"pinned\": true,\n      \"rationale\": \"Agreed by user in design chat\"\n    }},\n    {{\n      \"kind\": \"update\",\n      \"category\": \"tech_stack\",\n      \"title\": \"Database choice (WAL)\",\n      \"content\": \"Using SQLite with WAL mode enabled.\",\n      \"tags\": [\"db\", \"sqlite\"],\n      \"target_memory_id\": \"{}\",\n      \"expected_revision\": 1,\n      \"rationale\": \"Updated with WAL requirement\"\n    }},\n    {{\n      \"kind\": \"contradiction\",\n      \"category\": \"rule\",\n      \"title\": \"Cross-project hijack\",\n      \"content\": \"Should be skipped by project boundary\",\n      \"target_memory_id\": \"{}\",\n      \"expected_revision\": 1,\n      \"rationale\": \"Foreign target\"\n    }}\n  ]\n}}\n```",
+        existing_p1.id, existing_p2.id
+    );
+
+    let plan = same_core::parse_consolidation_output(&raw_ai)?;
+    assert_eq!(plan.proposals.len(), 3);
+    assert!(!plan.proposals[0]
+        .content
+        .contains("sk-1234567890abcdef1234567890abcdef"));
+
+    // Apply plan -> 2 proposals created (new + update), 1 cross-project conflict skipped.
+    let report = same_core::apply_consolidation_plan(&storage, &p1, Some(&s1.id), &plan)?;
+    assert_eq!(report.created_ids.len(), 2);
+    assert_eq!(report.skipped_conflicts, 1);
+    assert_eq!(report.skipped_duplicates, 0);
+
+    // Re-applying the same plan deduplicates against existing pending proposals.
+    let report_dup = same_core::apply_consolidation_plan(&storage, &p1, Some(&s1.id), &plan)?;
+    assert_eq!(report_dup.created_ids.len(), 0);
+    assert_eq!(report_dup.skipped_duplicates, 2);
+
+    // Verify all created proposals are Pending/Proposed with source_kind = SessionExtracted.
+    let pending = storage.list_memories(
+        MemoryScope::Project,
+        Some(&p1),
+        Some(MemoryStatus::Proposed),
+        None,
+        false,
+        20,
+    )?;
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|m| {
+        m.source_kind == MemorySourceKind::SessionExtracted
+            && m.approval_status == MemoryApprovalStatus::Pending
+    }));
+
+    // Verify consolidation run cursor persistence.
+    let run = same_core::ConsolidationRunRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        project_id: p1.clone(),
+        session_id: Some(s1.id.clone()),
+        provider_id: "claude".into(),
+        model: Some("haiku".into()),
+        last_message_id: Some(m_asst.id.clone()),
+        proposals_created: 2,
+        summary: report.summary,
+        status: "ok".into(),
+        error: None,
+        created_at: chrono::Utc::now(),
+    };
+    storage.insert_consolidation_run(&run)?;
+    assert_eq!(
+        storage
+            .get_last_session_consolidation_cursor(&p1, &s1.id)?
+            .as_deref(),
+        Some(m_asst.id.as_str())
+    );
+    assert_eq!(storage.list_consolidation_runs(&p1, 10)?.len(), 1);
+
+    // Project consolidation requires at least 2 active memories.
+    assert!(
+        same_core::build_project_consolidation_prompt(
+            std::slice::from_ref(&existing_p1),
+            same_core::Language::Ja
+        )
+        .is_none()
+    );
+    Ok(())
+}
