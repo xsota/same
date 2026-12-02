@@ -39,6 +39,24 @@ pub fn current_branch(dir: &Path) -> Option<String> {
     }
 }
 
+/// Returns the current HEAD commit SHA, if `dir` is a Git repository with at least one commit.
+pub fn current_head_commit(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 /// Lists local branches in the repository.
 pub fn list_branches(dir: &Path) -> Result<Vec<String>> {
     let out = Command::new("git")

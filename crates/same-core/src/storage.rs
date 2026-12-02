@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 pub struct Storage {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl Storage {
@@ -549,6 +549,137 @@ impl Storage {
                         ON quest_questions(quest_id, created_at ASC);
 
                     PRAGMA user_version = 5;
+                    ",
+                )?;
+            }
+            tx.commit()?;
+        }
+        if user_version < 6 {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current_ver: i64 =
+                tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if current_ver < 6 {
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS quest_runs (
+                        id TEXT PRIMARY KEY,
+                        quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                        plan_id TEXT NOT NULL REFERENCES quest_plans(id) ON DELETE RESTRICT,
+                        plan_revision INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'running',
+                        base_commit TEXT,
+                        max_concurrency INTEGER NOT NULL DEFAULT 3,
+                        max_retries INTEGER NOT NULL DEFAULT 2,
+                        leader_summary TEXT,
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_quest_runs_quest_started
+                        ON quest_runs(quest_id, started_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS party_members (
+                        id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL REFERENCES quest_runs(id) ON DELETE CASCADE,
+                        quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                        planned_member_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        provider_id TEXT,
+                        model TEXT,
+                        skills_json TEXT NOT NULL DEFAULT '[]',
+                        approval_mode TEXT,
+                        constraints_json TEXT NOT NULL DEFAULT '[]',
+                        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+                        workdir_path TEXT,
+                        branch_name TEXT,
+                        is_worktree INTEGER NOT NULL DEFAULT 0,
+                        current_task_id TEXT,
+                        current_attempt_id TEXT,
+                        status TEXT NOT NULL DEFAULT 'idle',
+                        updated_at TEXT NOT NULL,
+                        UNIQUE(run_id, planned_member_id)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_party_members_run
+                        ON party_members(run_id);
+
+                    CREATE INDEX IF NOT EXISTS idx_party_members_session
+                        ON party_members(session_id);
+
+                    CREATE TABLE IF NOT EXISTS quest_tasks (
+                        id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL REFERENCES quest_runs(id) ON DELETE CASCADE,
+                        quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                        planned_task_id TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        assigned_party_member_id TEXT NOT NULL REFERENCES party_members(id) ON DELETE CASCADE,
+                        depends_on_json TEXT NOT NULL DEFAULT '[]',
+                        can_run_parallel INTEGER NOT NULL DEFAULT 0,
+                        acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        active_attempt_id TEXT,
+                        attempt_count INTEGER NOT NULL DEFAULT 0,
+                        max_retries INTEGER NOT NULL DEFAULT 2,
+                        result_summary TEXT,
+                        artifacts_json TEXT NOT NULL DEFAULT '[]',
+                        progress_notes_json TEXT NOT NULL DEFAULT '[]',
+                        blocker_reason TEXT,
+                        failure_kind TEXT,
+                        error TEXT,
+                        started_at TEXT,
+                        finished_at TEXT,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE(run_id, planned_task_id)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_quest_tasks_run
+                        ON quest_tasks(run_id);
+
+                    CREATE TABLE IF NOT EXISTS task_attempts (
+                        id TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL REFERENCES quest_tasks(id) ON DELETE CASCADE,
+                        run_id TEXT NOT NULL REFERENCES quest_runs(id) ON DELETE CASCADE,
+                        party_member_id TEXT NOT NULL REFERENCES party_members(id) ON DELETE CASCADE,
+                        session_id TEXT NOT NULL,
+                        attempt_number INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'running',
+                        workdir_path TEXT,
+                        branch_name TEXT,
+                        commit_sha TEXT,
+                        result_summary TEXT,
+                        error TEXT,
+                        failure_kind TEXT,
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT,
+                        UNIQUE(task_id, attempt_number)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_task_attempts_task
+                        ON task_attempts(task_id, attempt_number ASC);
+
+                    CREATE INDEX IF NOT EXISTS idx_task_attempts_session
+                        ON task_attempts(session_id, status);
+
+                    CREATE TABLE IF NOT EXISTS quest_leader_events (
+                        id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL REFERENCES quest_runs(id) ON DELETE CASCADE,
+                        quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                        kind TEXT NOT NULL,
+                        task_id TEXT,
+                        summary TEXT NOT NULL,
+                        delivered INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        delivered_at TEXT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_quest_leader_events_run_pending
+                        ON quest_leader_events(run_id, delivered, created_at ASC);
+
+                    PRAGMA user_version = 6;
                     ",
                 )?;
             }

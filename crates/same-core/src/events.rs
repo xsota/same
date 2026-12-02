@@ -198,6 +198,15 @@ pub enum SameEvent {
         quest_id: String,
         question_id: String,
     },
+    QuestRunUpdated {
+        quest_id: String,
+        run_id: String,
+    },
+    QuestTaskUpdated {
+        quest_id: String,
+        run_id: String,
+        task_id: String,
+    },
 }
 
 #[derive(Clone)]

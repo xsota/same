@@ -8,8 +8,10 @@ pub mod models;
 pub mod paths;
 pub mod provider_version;
 pub mod quest;
+pub mod runtime;
 pub mod skills;
 pub mod storage;
+mod storage_runtime;
 pub mod worktree;
 
 pub use config::{
@@ -48,6 +50,12 @@ pub use quest::{
     PlannedPartyMember, PlannedTask, QuestContextBuilder, QuestDefinitionUpdate, QuestPlan,
     QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
 };
+pub use runtime::{
+    evaluate_dag_schedule, instantiate_run_entities, select_dispatchable_tasks, DagEvaluation,
+    LeaderEvent, LeaderEventKind, LeaderEventPromptBuilder, PartyMemberRuntime, PartyMemberStatus,
+    QuestRun, QuestRunStatus, QuestTaskRuntime, QuestTaskStatus, TaskArtifact, TaskArtifactKind,
+    TaskAttempt, TaskAttemptStatus, TaskContextBuilder, TaskFailureKind, TurnFinishOutcome,
+};
 pub use provider_version::{
     extract_semver, is_newer_semver, CompatibilityStatus, InstallMethod, LatestVersionInfo,
     ProviderInstallationInfo, ProviderUpdateConfig, ProviderUpdateStatus, ProviderVersionState,
@@ -64,7 +72,7 @@ pub use skills::{
 };
 pub use storage::Storage;
 pub use worktree::{
-    create_worktree, current_branch, default_worktree_path, has_uncommitted_changes, is_git_repo,
-    list_branches, list_worktrees, merge_worktree_branch, remove_worktree, repo_root,
-    unique_worktree_branch, WorktreeInfo,
+    create_worktree, current_branch, current_head_commit, default_worktree_path,
+    has_uncommitted_changes, is_git_repo, list_branches, list_worktrees, merge_worktree_branch,
+    remove_worktree, repo_root, unique_worktree_branch, WorktreeInfo,
 };
