@@ -2034,6 +2034,7 @@ impl SameAppView {
             self.clear_turn_anchor();
             self.invalidate_feed();
             self.session_workdirs.clear();
+            self.refresh_active_quest_state();
             self.reload_workspace_files(cx);
             return;
         };
@@ -2082,6 +2083,7 @@ impl SameAppView {
 
         self.expanded_dirs.clear();
         self.reload_messages(window, cx);
+        self.refresh_active_quest_state();
         self.reload_workspace_files(cx);
         self.scroll_feed_to_end();
     }
@@ -2500,6 +2502,7 @@ impl SameAppView {
                 self.reload_project_state(window, cx);
             } else {
                 self.reload_messages(window, cx);
+                self.refresh_active_quest_state();
                 self.reload_workspace_files(cx);
             }
             if let Some(new_sid) = self.selected_session_id.clone() {
@@ -4701,7 +4704,7 @@ impl SameAppView {
         });
         let is_party_leader = active_leader_quest.is_some();
 
-        let quest_leader_prefix: Option<String> = active_leader_quest.as_ref().map(|q| {
+        let quest_state_snapshot: Option<String> = active_leader_quest.as_ref().map(|q| {
             let latest_plan = self
                 .storage
                 .get_latest_quest_plan(&q.id, &q.project_id)
@@ -4711,15 +4714,18 @@ impl SameAppView {
                 .storage
                 .list_quest_questions(&q.id, &q.project_id)
                 .unwrap_or_default();
+            same_core::QuestContextBuilder::build_leader_context(
+                q,
+                latest_plan.as_ref(),
+                &questions,
+                read_only,
+            )
+        });
+        let quest_leader_prefix: Option<String> = quest_state_snapshot.as_ref().map(|state| {
             format!(
                 "{}\n\n{}\n\n",
                 same_core::same_party_leader_system_skill_md(),
-                same_core::QuestContextBuilder::build_leader_context(
-                    q,
-                    latest_plan.as_ref(),
-                    &questions,
-                    read_only,
-                )
+                state
             )
         });
 
@@ -4860,6 +4866,14 @@ impl SameAppView {
                 if let Some(prefix) = payload.rendered_prompt {
                     full_prompt = format!("{prefix}{base_prompt}");
                 }
+            }
+        }
+
+        // On resumed Party Leader turns, always prepend the latest Quest state snapshot
+        // so structured question answers and approval changes entered in the UI are visible.
+        if external_session_id.is_some() && !consume_fresh {
+            if let Some(ref state) = quest_state_snapshot {
+                full_prompt = format!("{state}\n\n{full_prompt}");
             }
         }
 

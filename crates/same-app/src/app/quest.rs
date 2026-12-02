@@ -167,7 +167,9 @@ impl SameAppView {
                     .storage
                     .set_quest_leader_session(&quest.id, pid, &sess.id)
                 {
+                    let _ = self.storage.delete_session(&sess.id);
                     self.note(NoteKind::Error, format!("{err:#}"));
+                    return None;
                 }
                 let sid = sess.id.clone();
                 self.sessions.insert(0, sess.clone());
@@ -358,8 +360,44 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn request_plan_revision(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn request_plan_revision(
+        &mut self,
+        quest_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.config.language;
+        let leader_sid = self
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .and_then(|q| q.leader_session_id.clone());
+        let Some(leader_sid) = leader_sid else {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "このクエストに有効な Party Leader セッションがありません（「Leader 交代」で作成してください）",
+                    "No active Party Leader session is assigned to this quest (use Handover Leader)",
+                ),
+            );
+            return;
+        };
+        if self.selected_session_id.as_deref() != Some(leader_sid.as_str()) {
+            if self.sessions.iter().any(|s| s.id == leader_sid) {
+                self.select_session(leader_sid, window, cx);
+            } else {
+                self.note(
+                    NoteKind::Warning,
+                    t(
+                        lang,
+                        "現在の Party Leader セッションが見つかりません（「Leader 交代」で再任命してください）",
+                        "Active Party Leader session not found (use Handover Leader to appoint a new one)",
+                    ),
+                );
+                return;
+            }
+        }
         let prefix = t(
             lang,
             "計画の修正を依頼します: ",
@@ -433,7 +471,11 @@ impl SameAppView {
                 _ => None,
             },
         };
-        member.provider_id = next;
+        if member.provider_id != next {
+            member.provider_id = next;
+            // Clear model override so an incompatible model from the previous provider is not frozen on approval.
+            member.model = None;
+        }
     }
 
     pub(super) fn cycle_draft_member_approval_mode(&mut self, member_idx: usize) {
@@ -458,9 +500,21 @@ impl SameAppView {
         let is_leader = quest.leader_session_id.as_deref() == Some(session.id.as_str());
         let has_leader_assigned = quest.leader_session_id.is_some();
         let expanded = self.quest_ui.expanded;
-        let open_question_count = self
-            .quest_ui
-            .questions
+        let cache_matches = self.quest_ui.active_quest_id.as_deref() == Some(qid);
+        let cached_questions: &[QuestQuestion] = if cache_matches {
+            &self.quest_ui.questions
+        } else {
+            &[]
+        };
+        let cached_plan: Option<&QuestPlan> = if cache_matches {
+            self.quest_ui
+                .latest_plan
+                .as_ref()
+                .filter(|p| p.quest_id == qid)
+        } else {
+            None
+        };
+        let open_question_count = cached_questions
             .iter()
             .filter(|q| q.status == QuestQuestionStatus::Open)
             .count();
@@ -694,7 +748,7 @@ impl SameAppView {
             }
 
             // 2. Structured Questions (Open & Answered)
-            if !self.quest_ui.questions.is_empty() {
+            if !cached_questions.is_empty() {
                 let mut q_section = div()
                     .v_flex()
                     .gap_1()
@@ -715,7 +769,7 @@ impl SameAppView {
                             )),
                     );
 
-                for (idx, q) in self.quest_ui.questions.iter().enumerate() {
+                for (idx, q) in cached_questions.iter().enumerate() {
                     let qid_btn = q.id.clone();
                     let qid_dismiss = q.id.clone();
                     let qid_toggle = q.id.clone();
@@ -858,7 +912,7 @@ impl SameAppView {
             }
 
             // 3. Latest Execution Plan (Party Roster + Task DAG + Approval Bar)
-            if let Some(ref plan) = self.quest_ui.latest_plan {
+            if let Some(plan) = cached_plan {
                 let can_edit_and_approve = plan.status == QuestPlanStatus::Proposed
                     && quest.status == QuestStatus::AwaitingApproval;
                 let members_to_show = if can_edit_and_approve
@@ -976,9 +1030,28 @@ impl SameAppView {
                                         el.child(
                                             div()
                                                 .text_xs()
-                                                .truncate()
                                                 .text_color(theme.muted_foreground)
                                                 .child(m.description.clone()),
+                                        )
+                                    })
+                                    .when(!m.skills.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("Skills: {}", m.skills.join(", "))),
+                                        )
+                                    })
+                                    .when(!m.constraints.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "{}: {}",
+                                                    t(lang, "制約", "Constraints"),
+                                                    m.constraints.join(" / ")
+                                                )),
                                         )
                                     }),
                             )
@@ -1062,34 +1135,64 @@ impl SameAppView {
                     };
                     plan_box = plan_box.child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .v_flex()
+                            .gap_0p5()
                             .px_2()
-                            .py_0p5()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(theme.sidebar.opacity(0.6))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(format!(
-                                        "• [{}] {}{}{}",
-                                        task.id, task.title, deps, parallel_tag
-                                    )),
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(format!(
+                                                "• [{}] {}{}{}",
+                                                task.id, task.title, deps, parallel_tag
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("@{}", task.assigned_member_id)),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .flex_shrink_0()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("@{}", task.assigned_member_id)),
-                            ),
+                            .when(!task.description.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pl_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(task.description.clone()),
+                                )
+                            })
+                            .when(!task.acceptance_criteria.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pl_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "{}: {}",
+                                            t(lang, "受入条件", "Acceptance"),
+                                            task.acceptance_criteria.join(" / ")
+                                        )),
+                                )
+                            }),
                     );
                 }
 
                 // Explicit Approval Action Bar
                 if can_edit_and_approve {
+                    let qid_revise = quest.id.clone();
                     plan_box = plan_box.child(
                         div()
                             .h_flex()
@@ -1103,8 +1206,8 @@ impl SameAppView {
                                     .ghost()
                                     .disabled(running)
                                     .label(t(lang, "修正を依頼", "Request Revision"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_plan_revision(window, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_plan_revision(&qid_revise, window, cx);
                                         cx.notify();
                                     })),
                             )

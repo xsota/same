@@ -1053,6 +1053,11 @@ impl Storage {
         expected_project_id: &str,
         next_status: QuestStatus,
     ) -> Result<Quest> {
+        if next_status == QuestStatus::Approved {
+            anyhow::bail!(
+                "Cannot transition directly to 'approved'; approve a plan revision via approve_quest_plan"
+            );
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut quest = Self::get_quest_tx(&tx, quest_id)?
@@ -1061,6 +1066,25 @@ impl Storage {
             anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
         }
         validate_quest_status_transition(quest.status, next_status)?;
+        if next_status == QuestStatus::Running {
+            let approved_plan_id = quest.approved_plan_id.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot start quest '{quest_id}': no approved execution plan is attached"
+                )
+            })?;
+            let plan_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM quest_plans WHERE id = ?1 AND quest_id = ?2",
+                    params![approved_plan_id, quest_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if plan_status.as_deref() != Some("approved") {
+                anyhow::bail!(
+                    "Cannot start quest '{quest_id}': attached plan '{approved_plan_id}' is not approved"
+                );
+            }
+        }
         let now = Utc::now();
         quest.status = next_status;
         quest.updated_at = now;

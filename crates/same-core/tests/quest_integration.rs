@@ -259,31 +259,52 @@ fn quest_approval_invalidated_on_premise_change_but_preserved_on_context_note() 
 #[test]
 fn quest_invalid_status_transitions_are_rejected() {
     let storage = Storage::open_in_memory().unwrap();
-    let (pid, _) = setup_project_and_session(&storage);
+    let (pid, leader_sid) = setup_project_and_session(&storage);
 
     let quest = storage
         .create_quest_clarifying(&pid, "Lifecycle Test", "Verify transitions", "")
+        .unwrap();
+    storage
+        .set_quest_leader_session(&quest.id, &pid, &leader_sid)
         .unwrap();
 
     // Clarifying -> Running directly is forbidden
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::Running)
         .is_err());
-    // Clarifying -> Approved without AwaitingApproval is forbidden
+    // Clarifying -> Approved without approve_quest_plan is forbidden
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::Approved)
         .is_err());
 
-    // Valid: Clarifying -> Planning -> AwaitingApproval -> Approved -> Running -> AwaitingCompletion -> Completed
+    // Valid: Clarifying -> Planning -> AwaitingApproval
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::Planning)
         .is_ok());
-    assert!(storage
-        .transition_quest_status(&quest.id, &pid, QuestStatus::AwaitingApproval)
-        .is_ok());
+    let plan = storage
+        .propose_quest_plan(
+            &quest.id,
+            &pid,
+            Some(&leader_sid),
+            "Lifecycle plan".into(),
+            sample_members(),
+            sample_tasks(),
+        )
+        .unwrap();
+
+    // Direct transition_quest_status to Approved is forbidden even from AwaitingApproval
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::Approved)
-        .is_ok());
+        .is_err());
+    // Starting Running without approving the plan is forbidden
+    assert!(storage
+        .transition_quest_status(&quest.id, &pid, QuestStatus::Running)
+        .is_err());
+
+    // Proper approval via approve_quest_plan -> Running -> AwaitingCompletion -> Completed
+    storage
+        .approve_quest_plan(&quest.id, &pid, &plan.id, 1, None)
+        .unwrap();
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::Running)
         .is_ok());
