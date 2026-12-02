@@ -3291,7 +3291,7 @@ impl SameAppView {
                             NoteKind::Info
                         };
                         self.pending_notes.push((kind, msg));
-                        self.refresh_memory_state_on_open();
+                        self.refresh_memory_list_preserving_mode();
                     }
                     Err(err) => {
                         self.pending_notes.push((

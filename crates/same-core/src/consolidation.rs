@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 const MAX_SESSION_CONSOLIDATION_TOKENS: usize = 8_000;
-const MAX_EXISTING_MEMORIES_IN_PROMPT: usize = 60;
+const MAX_EXISTING_MEMORIES_IN_PROMPT: usize = 100;
 const MAX_PROPOSALS_PER_RUN: usize = 12;
 
 /// Standard `same-memory-consolidation` System Skill template.
@@ -193,7 +193,9 @@ pub fn build_session_consolidation_prompt(
             MessageRole::System => "SYSTEM",
         };
         let clean = ContextManager::sanitize_text(msg.content.trim());
-        let excerpt = truncate_chars(&clean, 1_600);
+        // Preserve full message text whenever it fits the batch budget (only truncate
+        // if a single message alone exceeds ~24,000 chars).
+        let excerpt = truncate_chars(&clean, 24_000);
         let entry = format!("[{role}]\n{excerpt}\n\n");
         let tokens = ContextManager::estimate_tokens(&entry);
         if used_tokens + tokens > MAX_SESSION_CONSOLIDATION_TOKENS && last_included_id.is_some() {
@@ -294,7 +296,8 @@ fn append_existing_memories_section(prompt: &mut String, existing_memories: &[Me
 struct RawConsolidationPlan {
     #[serde(default)]
     summary: String,
-    #[serde(default)]
+    // Require an explicit `proposals` array so malformed/empty `{}` outputs
+    // fail parsing instead of silently advancing the session cursor.
     proposals: Vec<RawProposal>,
 }
 

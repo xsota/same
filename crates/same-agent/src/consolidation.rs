@@ -450,6 +450,9 @@ async fn run_codex_oneshot(
     cwd: &Path,
     prompt: &str,
 ) -> Result<String> {
+    // Fail closed: disable every effective Codex MCP server before sending untrusted
+    // transcripts/memories to Codex so consolidation cannot invoke external MCP tools.
+    let lockdown = crate::mcp::McpDeliveryPlan::read_only_lockdown(provider, cwd, target).await?;
     let mut args = provider.args.clone();
     args.extend([
         "exec".to_string(),
@@ -459,6 +462,7 @@ async fn run_codex_oneshot(
         "-c".to_string(),
         "features.shell_tool=false".to_string(),
     ]);
+    args.extend(lockdown.codex_args);
     if let Some(m) = model {
         args.push("-m".to_string());
         args.push(m.to_string());
@@ -497,17 +501,26 @@ async fn run_acp_oneshot(
     cwd: &Path,
     prompt: &str,
 ) -> Result<String> {
-    let (client, mut rx) = AcpClient::spawn_read_only(AcpClientConfig {
-        command: provider.command.clone(),
-        args: provider.args.clone(),
-        env: provider.env.clone(),
-        cwd: cwd.to_path_buf(),
-        auto_approve: false,
-        target: target.clone(),
-    })
-    .await?;
-
     let deadline = tokio::time::Instant::now() + CONSOLIDATION_TIMEOUT;
+    let (client, mut rx) = tokio::time::timeout_at(
+        deadline,
+        AcpClient::spawn_read_only(AcpClientConfig {
+            command: provider.command.clone(),
+            args: provider.args.clone(),
+            env: provider.env.clone(),
+            cwd: cwd.to_path_buf(),
+            auto_approve: false,
+            target: target.clone(),
+        }),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "Memory consolidation timed out after {}s during ACP initialization",
+            CONSOLIDATION_TIMEOUT.as_secs()
+        )
+    })??;
+
     let session = match tokio::time::timeout_at(deadline, client.new_session(cwd)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {

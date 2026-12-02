@@ -121,6 +121,13 @@ impl SameAppView {
         self.refresh_memory_state_with_query(&query);
     }
 
+    /// Refreshes the memory list and pending proposal counter without resetting
+    /// an active Create/Edit/EditProposal form.
+    pub(super) fn refresh_memory_list_preserving_mode(&mut self) {
+        let query = self.memory_ui.last_search_query.clone();
+        self.refresh_memory_state_with_query(&query);
+    }
+
     pub(super) fn refresh_memory_state(&mut self, cx: &mut Context<Self>) {
         let query_text = self.memory_ui.search_input.read(cx).value().to_string();
         self.memory_ui.last_search_query = query_text.clone();
@@ -1352,16 +1359,21 @@ impl SameAppView {
                     )))
                     .child(Input::new(&self.memory_ui.tags_input).small()),
             )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(t(
-                        lang,
-                        "情報源（任意）",
-                        "Source Reference (optional)",
-                    )))
-                    .child(Input::new(&self.memory_ui.source_ref_input).small()),
+            .when(
+                self.memory_ui.mode != MemoryPanelMode::EditProposal,
+                |el| {
+                    el.child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                                lang,
+                                "情報源（任意）",
+                                "Source Reference (optional)",
+                            )))
+                            .child(Input::new(&self.memory_ui.source_ref_input).small()),
+                    )
+                },
             )
             .child(
                 div().h_flex().items_center().gap_2().child(
