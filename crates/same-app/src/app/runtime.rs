@@ -149,6 +149,8 @@ impl SameAppView {
                     t(lang, "クエストの実行を再開しました", "Resumed Quest execution"),
                 );
                 self.dispatch_ready_quest_tasks(&run.id, cx);
+                // Also deliver any Leader events still queued (e.g. AllTasksCompleted after restart).
+                self.deliver_pending_leader_events(&run.id, cx);
                 self.refresh_active_quest_state();
                 cx.notify();
             }
@@ -186,7 +188,7 @@ impl SameAppView {
 
     /// Evaluates the DAG scheduler for `run_id` and dispatches all eligible `Ready` tasks
     /// tasks up to concurrency and parallelism constraints.
-    pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, _cx: &mut Context<Self>) {
+    pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
             return;
         };
@@ -412,8 +414,27 @@ impl SameAppView {
             };
             let _ = self.storage.append_message(&user_msg);
 
-            let exec = self.exec_pref();
-            let exec_key = self.exec_mode_key();
+            let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
+            let explicit_skill_pairs: Vec<(String, PathBuf)> = if member.skills.is_empty() {
+                Vec::new()
+            } else {
+                let catalog = self.storage.list_skills().unwrap_or_default();
+                member
+                    .skills
+                    .iter()
+                    .filter_map(|req_name| {
+                        catalog
+                            .iter()
+                            .find(|s| {
+                                s.enabled
+                                    && (s.project_id.is_none()
+                                        || s.project_id.as_deref() == Some(project.id.as_str()))
+                                    && s.name.eq_ignore_ascii_case(req_name.trim())
+                            })
+                            .map(|s| (s.name.clone(), PathBuf::from(&s.path).join("SKILL.md")))
+                    })
+                    .collect()
+            };
             let run_record_id = Uuid::new_v4().to_string();
             let agent_run = AgentRun {
                 id: run_record_id.clone(),
@@ -464,7 +485,7 @@ impl SameAppView {
                     synchronizer: self.skills_ui.synchronizer.clone(),
                     project_id: Some(project.id.clone()),
                     resolution: self.skills_ui.resolution.clone(),
-                    explicit_skills: Vec::new(),
+                    explicit_skills: explicit_skill_pairs,
                 }),
                 mcp_context: Some(same_agent::PromptMcpContext {
                     storage: self.storage.clone(),
@@ -499,11 +520,20 @@ impl SameAppView {
                     || lower.contains("already running")
                     || lower.contains("max") && lower.contains("session");
                 if is_capacity_rejection {
-                    // Temporary admission limit: release attempt back to Ready so it dispatches
-                    // automatically once a concurrency slot frees up.
+                    // Temporary admission limit: release attempt back to Ready and schedule
+                    // an asynchronous retry independent of UI project selection.
                     let _ = self
                         .storage
                         .release_claimed_attempt_as_ready(&claimed_task.id, &attempt.id);
+                    if !self
+                        .quest_ui
+                        .deferred_dispatch_runs
+                        .iter()
+                        .any(|id| id == &run.id)
+                    {
+                        self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
+                    }
+                    self.schedule_deferred_dispatch_retry(cx);
                     break;
                 } else {
                     let kind = TaskFailureKind::classify_error(&err_str);
@@ -577,15 +607,33 @@ impl SameAppView {
             }
         }
 
-        // 3. Any other session finishing frees a global concurrency slot: try dispatching
-        //    deferred Ready tasks on the currently viewed running Quest if any.
-        if let Some(ref run) = self.quest_ui.latest_run {
-            if run.status == QuestRunStatus::Running {
-                let rid = run.id.clone();
-                self.dispatch_ready_quest_tasks(&rid, cx);
-                self.refresh_active_quest_state();
-            }
+        // 3. Any session finishing frees a global concurrency slot: retry all deferred runs
+        //    across all projects (independent of the currently selected UI project).
+        self.retry_deferred_quest_dispatches(cx);
+    }
+
+    fn schedule_deferred_dispatch_retry(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = cx.update(|cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.retry_deferred_quest_dispatches(cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn retry_deferred_quest_dispatches(&mut self, cx: &mut Context<Self>) {
+        if self.quest_ui.deferred_dispatch_runs.is_empty() {
+            return;
         }
+        let pending_runs = std::mem::take(&mut self.quest_ui.deferred_dispatch_runs);
+        for rid in pending_runs {
+            self.dispatch_ready_quest_tasks(&rid, cx);
+        }
+        self.refresh_active_quest_state();
+        cx.notify();
     }
 
     /// Delivers queued [`same_core::LeaderEvent`]s to the Quest's Party Leader session if it is
@@ -662,7 +710,16 @@ impl SameAppView {
             .storage
             .list_quest_questions(&quest.id, &project.id)
             .unwrap_or_default();
-        let leader_wd_read_only = self.session_workdir_mode(&leader_sid) == WorkdirMode::ReadOnly;
+        // Load Leader's persisted workdir directly from SQLite (never from UI cache) so
+        // project switches cannot drop ReadOnly restrictions or point to the wrong checkout.
+        let persisted_leader_wd = self
+            .storage
+            .get_session_workdir(&leader_sid)
+            .ok()
+            .flatten();
+        let leader_wd_read_only = persisted_leader_wd
+            .as_ref()
+            .is_some_and(|w| w.mode == WorkdirMode::ReadOnly);
         let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
             &quest,
             latest_plan.as_ref(),
@@ -671,14 +728,13 @@ impl SameAppView {
         );
         let full_prompt = format!("{quest_ctx}\n\n{event_prompt}");
 
-        let cwd = self
-            .session_workdirs
-            .get(&leader_sid)
+        let cwd = persisted_leader_wd
+            .as_ref()
+            .filter(|w| !w.path.is_empty())
             .map(|w| PathBuf::from(&w.path))
             .unwrap_or_else(|| PathBuf::from(&project.workdir));
         let norm_workdir = simplify_path(&cwd.to_string_lossy());
-        let exec = self.exec_pref();
-        let exec_key = self.exec_mode_key();
+        let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
 
         let user_msg = Message {
             id: Uuid::new_v4().to_string(),
@@ -787,6 +843,17 @@ impl SameAppView {
                     quest.id
                 ));
             }
+        }
+    }
+
+    fn quest_exec_pref_for_project(
+        &self,
+        project_workdir: &str,
+    ) -> (same_agent::ExecPreference, &'static str) {
+        match self.config.exec_mode_for(project_workdir) {
+            same_core::ExecMode::Auto => (same_agent::ExecPreference::Auto, "auto"),
+            same_core::ExecMode::Host => (same_agent::ExecPreference::Host, "host"),
+            same_core::ExecMode::Wsl => (same_agent::ExecPreference::Wsl, "wsl"),
         }
     }
 

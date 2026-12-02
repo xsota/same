@@ -676,6 +676,17 @@ impl TaskContextBuilder {
             escape_runtime_delimiters(&ContextManager::sanitize_text(&member.role)),
             escape_runtime_delimiters(&member.planned_member_id),
         ));
+        if !member.skills.is_empty() {
+            out.push_str(&format!(
+                "Approved Member Skills: {}\n",
+                member
+                    .skills
+                    .iter()
+                    .map(|s| escape_runtime_delimiters(&ContextManager::sanitize_text(s)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if !member.constraints.is_empty() {
             out.push_str("Member Constraints:\n");
             for c in &member.constraints {

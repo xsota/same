@@ -408,7 +408,13 @@ impl Storage {
             })?;
 
         let now = Utc::now();
-        let next_attempt_num = task.attempt_count + 1;
+        let max_attempt_num: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(attempt_number), 0) FROM task_attempts WHERE task_id = ?1",
+            params![task.id],
+            |r| r.get(0),
+        )?;
+        let next_attempt_num = (max_attempt_num.max(0) as u32) + 1;
+        let next_budget_used = task.attempt_count + 1;
         let attempt = TaskAttempt {
             id: Uuid::new_v4().to_string(),
             task_id: task.id.clone(),
@@ -454,7 +460,7 @@ impl Storage {
 
         task.status = QuestTaskStatus::Running;
         task.active_attempt_id = Some(attempt.id.clone());
-        task.attempt_count = next_attempt_num;
+        task.attempt_count = next_budget_used;
         task.blocker_reason = None;
         task.error = None;
         task.failure_kind = None;
@@ -936,8 +942,8 @@ impl Storage {
             }
             TurnFinishOutcome::Cancelled => {
                 // Distinguish interruption from Pending or Completed.
-                // Note: if pause raced with completion_reported and session was cancelled,
-                // keep it Interrupted so we never treat a cancelled turn as verified Completed.
+                // Do not charge pause/stop interruptions against the task's retry cap.
+                task.attempt_count = task.attempt_count.saturating_sub(1);
                 task.failure_kind = Some(TaskFailureKind::Cancelled);
                 insert_leader_event_tx(
                     &tx,
@@ -971,12 +977,13 @@ impl Storage {
 
         tx.execute(
             "UPDATE quest_tasks
-             SET status = ?2, active_attempt_id = NULL, blocker_reason = ?3,
-                 failure_kind = ?4, error = ?5, finished_at = ?6, updated_at = ?7
+             SET status = ?2, active_attempt_id = NULL, attempt_count = ?3, blocker_reason = ?4,
+                 failure_kind = ?5, error = ?6, finished_at = ?7, updated_at = ?8
              WHERE id = ?1",
             params![
                 task.id,
                 task.status.as_str(),
+                task.attempt_count as i64,
                 task.blocker_reason,
                 task.failure_kind.map(|f| f.as_str()),
                 task.error,
@@ -1335,7 +1342,8 @@ impl Storage {
         )?;
         tx.execute(
             "UPDATE quest_tasks
-             SET status = 'interrupted', active_attempt_id = NULL, updated_at = ?1
+             SET status = 'interrupted', active_attempt_id = NULL,
+                 attempt_count = MAX(attempt_count - 1, 0), updated_at = ?1
              WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
             params![now],
         )?;
@@ -1405,11 +1413,11 @@ impl Storage {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let (proj_id, leader_sid): (String, Option<String>) = tx
+        let (proj_id, quest_status_str, leader_sid): (String, String, Option<String>) = tx
             .query_row(
-                "SELECT project_id, leader_session_id FROM quests WHERE id = ?1",
+                "SELECT project_id, status, leader_session_id FROM quests WHERE id = ?1",
                 params![quest_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
@@ -1419,6 +1427,13 @@ impl Storage {
         if leader_sid.as_deref() != Some(acting_leader_session_id) {
             bail!(
                 "Session '{acting_leader_session_id}' is not the authorized Party Leader for quest '{quest_id}'"
+            );
+        }
+        let quest_status = QuestStatus::from_str(&quest_status_str);
+        if matches!(quest_status, QuestStatus::Completed | QuestStatus::Archived) {
+            bail!(
+                "Cannot submit evaluation for quest '{quest_id}' in terminal status '{}'",
+                quest_status.as_str()
             );
         }
 
@@ -1433,6 +1448,17 @@ impl Storage {
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("No execution run found for quest '{quest_id}'"))?;
+
+        if matches!(
+            run.status,
+            QuestRunStatus::Completed | QuestRunStatus::Failed | QuestRunStatus::Cancelled
+        ) {
+            bail!(
+                "Cannot submit evaluation for quest run '{}' in terminal status '{}'",
+                run.id,
+                run.status.as_str()
+            );
+        }
 
         let now = Utc::now();
         run.leader_summary = Some(clean_summary);

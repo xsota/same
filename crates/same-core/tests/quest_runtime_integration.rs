@@ -454,6 +454,11 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
     let q_done = reopened.get_quest_scoped(&qid, &pid).unwrap().unwrap();
     assert_eq!(q_done.status, QuestStatus::Completed);
 
+    // Submitting another evaluation after completion must NOT reopen the Completed quest
+    assert!(reopened
+        .record_leader_evaluation(&qid, &pid, &leader_id, "Late duplicate eval", true)
+        .is_err());
+
     drop(reopened);
     let _ = std::fs::remove_file(&db_path);
 }

@@ -28,6 +28,9 @@ pub(super) struct QuestUiState {
     /// Leader event IDs currently in flight per leader session; only marked delivered in SQLite
     /// after the corresponding Leader turn finishes with `Succeeded`.
     pub in_flight_leader_events: HashMap<String, Vec<String>>,
+    /// Quest run IDs that have tasks deferred due to temporary global concurrency limits,
+    /// tracked independently of the currently selected project in the UI.
+    pub deferred_dispatch_runs: Vec<String>,
     /// Editable per-plan copies of `party_members` keyed by `plan.id`, preserved across
     /// session switches until the plan is approved or superseded.
     pub draft_members_by_plan: HashMap<String, Vec<PlannedPartyMember>>,
@@ -52,6 +55,7 @@ impl QuestUiState {
             run_attempts: Vec::new(),
             pending_leader_events: Vec::new(),
             in_flight_leader_events: HashMap::new(),
+            deferred_dispatch_runs: Vec::new(),
             draft_members_by_plan: HashMap::new(),
             answering_question_id: None,
             question_answer_input,
