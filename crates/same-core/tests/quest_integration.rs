@@ -446,6 +446,14 @@ fn quest_leader_handover_blocks_old_session_and_builds_full_context() {
         .set_quest_leader_session(&quest.id, &pid, &leader2)
         .unwrap();
 
+    // Cross-quest leader assignment must be rejected (leader2 already belongs to `quest`)
+    let other_quest = storage
+        .create_quest_clarifying(&pid, "Other Quest", "Separate task", "")
+        .unwrap();
+    assert!(storage
+        .set_quest_leader_session(&other_quest.id, &pid, &leader2)
+        .is_err());
+
     // Old Leader 1 must be rejected on all mutating operations
     assert!(storage
         .update_quest_definition(

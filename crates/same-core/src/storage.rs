@@ -878,23 +878,36 @@ impl Storage {
         if quest.project_id != expected_project_id {
             anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
         }
-        let session_proj: Option<String> = tx
+        let session_row: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT project_id FROM sessions WHERE id = ?1",
+                "SELECT project_id, quest_id FROM sessions WHERE id = ?1",
                 params![leader_session_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        match session_proj {
-            Some(ref sp) if sp == expected_project_id => {}
+        match session_row {
+            Some((ref sp, ref sq)) if sp == expected_project_id => {
+                if let Some(other_qid) = sq.as_deref() {
+                    if other_qid != quest_id {
+                        anyhow::bail!(
+                            "Session '{leader_session_id}' is already attached to quest '{other_qid}'"
+                        );
+                    }
+                }
+            }
             _ => anyhow::bail!(
                 "Leader session '{leader_session_id}' does not belong to project '{expected_project_id}'"
             ),
         }
         let now = Utc::now();
+        // Adopting a legacy `Active` quest into Party Leader management moves it into the
+        // structured `Planning` lifecycle so deleting the leader later cannot undo the write gate.
+        if quest.status == QuestStatus::Active {
+            quest.status = QuestStatus::Planning;
+        }
         tx.execute(
-            "UPDATE quests SET leader_session_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![quest_id, leader_session_id, now.to_rfc3339()],
+            "UPDATE quests SET leader_session_id = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
+            params![quest_id, leader_session_id, quest.status.as_str(), now.to_rfc3339()],
         )?;
         tx.execute(
             "UPDATE sessions SET quest_id = ?2, updated_at = ?3 WHERE id = ?1",

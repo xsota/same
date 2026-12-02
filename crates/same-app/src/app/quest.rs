@@ -288,7 +288,7 @@ impl SameAppView {
         let inherited_workdir = self
             .session_workdirs
             .get(&session.id)
-            .filter(|w| w.is_worktree)
+            .filter(|w| w.is_worktree || w.mode == same_core::WorkdirMode::ReadOnly)
             .cloned();
 
         match self
