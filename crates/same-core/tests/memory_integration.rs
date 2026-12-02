@@ -750,8 +750,10 @@ fn memory_consolidation_prompt_parse_apply_dedup_and_cursor() -> Result<()> {
     );
     assert_eq!(storage.list_consolidation_runs(&p1, 10)?.len(), 1);
 
-    // Empty `{}` without explicit `proposals` array must fail parsing (preventing silent cursor advance).
+    // Empty `{}` without explicit `proposals` array, or malformed proposal objects,
+    // must fail parsing (preventing silent cursor advance).
     assert!(same_core::parse_consolidation_output("{}").is_err());
+    assert!(same_core::parse_consolidation_output(r#"{"proposals":[{}]}"#).is_err());
     assert!(same_core::parse_consolidation_output(r#"{"summary":"ok","proposals":[]}"#).is_ok());
 
     // Project consolidation requires at least 2 active memories.

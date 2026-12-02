@@ -345,17 +345,43 @@ fn resolve_model_override(provider: &ProviderConfig, model_override: Option<&str
         })
 }
 
+struct IsolatedTempDir(PathBuf);
+
+impl IsolatedTempDir {
+    fn create() -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("same-mem-cons-{}", Uuid::new_v4()));
+        // Atomic mkdir (fails if directory already exists).
+        std::fs::create_dir(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IsolatedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 async fn run_isolated_oneshot(
     provider: &ProviderConfig,
     model: Option<&str>,
     target: &ExecTarget,
     prompt: &str,
 ) -> Result<String> {
-    let isolated_dir = create_isolated_consolidation_dir()?;
-    let res = match provider.kind {
+    let isolated_dir = IsolatedTempDir::create()?;
+    match provider.kind {
         ProviderKind::ClaudeCli => tokio::time::timeout(
             CONSOLIDATION_TIMEOUT,
-            run_claude_oneshot(provider, model, target, &isolated_dir, prompt),
+            run_claude_oneshot(provider, model, target, isolated_dir.path(), prompt),
         )
         .await
         .map_err(|_| {
@@ -366,7 +392,7 @@ async fn run_isolated_oneshot(
         })?,
         ProviderKind::CodexCli => tokio::time::timeout(
             CONSOLIDATION_TIMEOUT,
-            run_codex_oneshot(provider, model, target, &isolated_dir, prompt),
+            run_codex_oneshot(provider, model, target, isolated_dir.path(), prompt),
         )
         .await
         .map_err(|_| {
@@ -378,23 +404,9 @@ async fn run_isolated_oneshot(
         // ACP manages its own internal timeout so `client.shutdown().await` always
         // terminates the child process and releases its reader tasks on timeout.
         ProviderKind::Acp => {
-            run_acp_oneshot(provider, model, target, &isolated_dir, prompt).await
+            run_acp_oneshot(provider, model, target, isolated_dir.path(), prompt).await
         }
-    };
-    let _ = std::fs::remove_dir_all(&isolated_dir);
-    res
-}
-
-fn create_isolated_consolidation_dir() -> Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "same-memory-consolidate-{}-{id}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    }
 }
 
 async fn run_claude_oneshot(
@@ -555,7 +567,7 @@ async fn run_acp_oneshot(
         }
     }
 
-    let collector = tokio::spawn(async move {
+    let mut collector = tokio::spawn(async move {
         let mut buf = String::new();
         while let Some(ev) = rx.recv().await {
             if let AcpEvent::SessionUpdate {
@@ -574,7 +586,15 @@ async fn run_acp_oneshot(
     client.shutdown().await;
     match prompt_res {
         Ok(Ok(_)) => {
-            let text = collector.await.unwrap_or_default();
+            // Bound post-shutdown output drain so a grandchild holding stdout open
+            // can never hang the UI indefinitely.
+            let text = match tokio::time::timeout(Duration::from_secs(2), &mut collector).await {
+                Ok(Ok(buf)) => buf,
+                _ => {
+                    collector.abort();
+                    bail!("Timed out draining ACP consolidation output after shutdown");
+                }
+            };
             Ok(text.trim().to_string())
         }
         Ok(Err(e)) => {

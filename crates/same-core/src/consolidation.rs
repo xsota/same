@@ -340,7 +340,9 @@ pub fn parse_consolidation_output(raw: &str) -> Result<ConsolidationPlan> {
         let title = ContextManager::sanitize_text(raw_p.title.trim());
         let content = ContextManager::sanitize_text(raw_p.content.trim());
         if title.is_empty() || content.is_empty() {
-            continue;
+            return Err(anyhow!(
+                "Malformed consolidation proposal: both 'title' and 'content' must be non-empty"
+            ));
         }
         let kind = ConsolidationKind::parse(&raw_p.kind);
         let category = MemoryCategory::parse(raw_p.category.trim()).unwrap_or(MemoryCategory::Other);
@@ -550,7 +552,12 @@ pub fn apply_consolidation_plan(
                     report.skipped_conflicts += 1;
                     continue;
                 }
-                let expected_rev = draft.expected_revision.unwrap_or(target.revision);
+                let Some(expected_rev) = draft.expected_revision else {
+                    // Require the revision observed in the prompt rather than substituting
+                    // the live post-generation revision (prevents bypassing concurrency checks).
+                    report.skipped_conflicts += 1;
+                    continue;
+                };
                 match storage.propose_memory_update_with_source(
                     project_id,
                     &tid,
