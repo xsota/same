@@ -943,15 +943,18 @@ fn execute_native_tool_blocking(
                         "approved_plan_id": quest.approved_plan_id,
                         "updated_at": quest.updated_at.to_rfc3339(),
                     },
-                    "latest_plan": latest_plan.map(|p| json!({
-                        "id": p.id,
-                        "revision": p.revision,
-                        "status": p.status.as_str(),
-                        "summary": ContextManager::sanitize_text(&p.summary),
-                        "party_members": p.party_members,
-                        "tasks": p.tasks,
-                        "approved_at": p.approved_at.map(|t| t.to_rfc3339()),
-                    })),
+                    "latest_plan": latest_plan.map(|p| {
+                        let clean = p.sanitized();
+                        json!({
+                            "id": clean.id,
+                            "revision": clean.revision,
+                            "status": clean.status.as_str(),
+                            "summary": clean.summary,
+                            "party_members": clean.party_members,
+                            "tasks": clean.tasks,
+                            "approved_at": clean.approved_at.map(|t| t.to_rfc3339()),
+                        })
+                    }),
                     "questions": questions.into_iter().map(|q| json!({
                         "id": q.id,
                         "question": ContextManager::sanitize_text(&q.question),
@@ -1067,6 +1070,18 @@ fn execute_native_tool_blocking(
                 m.name = ContextManager::sanitize_text(m.name.trim());
                 m.role = ContextManager::sanitize_text(m.role.trim());
                 m.description = ContextManager::sanitize_text(m.description.trim());
+                m.skills = m
+                    .skills
+                    .iter()
+                    .map(|s| ContextManager::sanitize_text(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                m.constraints = m
+                    .constraints
+                    .iter()
+                    .map(|s| ContextManager::sanitize_text(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
             }
 
             let Some(tasks_val) = args.get("tasks") else {
@@ -1085,6 +1100,12 @@ fn execute_native_tool_blocking(
                 t.title = ContextManager::sanitize_text(t.title.trim());
                 t.description = ContextManager::sanitize_text(t.description.trim());
                 t.assigned_member_id = t.assigned_member_id.trim().to_string();
+                t.acceptance_criteria = t
+                    .acceptance_criteria
+                    .iter()
+                    .map(|s| ContextManager::sanitize_text(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
             }
 
             match storage.propose_quest_plan(

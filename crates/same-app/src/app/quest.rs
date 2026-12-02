@@ -12,15 +12,16 @@ use same_core::{
     ApprovalMode, ContextManager, PlannedPartyMember, Quest, QuestPlan, QuestPlanStatus,
     QuestQuestion, QuestQuestionStatus, QuestStatus, Session,
 };
+use std::collections::HashMap;
 
 pub(super) struct QuestUiState {
     pub expanded: bool,
     pub active_quest_id: Option<String>,
     pub latest_plan: Option<QuestPlan>,
     pub questions: Vec<QuestQuestion>,
-    /// Editable copy of `latest_plan.party_members` while the plan is `Proposed`.
-    pub draft_plan_id: Option<String>,
-    pub draft_members: Vec<PlannedPartyMember>,
+    /// Editable per-plan copies of `party_members` keyed by `plan.id`, preserved across
+    /// session switches until the plan is approved or superseded.
+    pub draft_members_by_plan: HashMap<String, Vec<PlannedPartyMember>>,
     /// Currently selected question for free-text answer input.
     pub answering_question_id: Option<String>,
     pub question_answer_input: Entity<InputState>,
@@ -36,8 +37,7 @@ impl QuestUiState {
             active_quest_id: None,
             latest_plan: None,
             questions: Vec::new(),
-            draft_plan_id: None,
-            draft_members: Vec::new(),
+            draft_members_by_plan: HashMap::new(),
             answering_question_id: None,
             question_answer_input,
         }
@@ -87,8 +87,6 @@ impl SameAppView {
             self.quest_ui.active_quest_id = None;
             self.quest_ui.latest_plan = None;
             self.quest_ui.questions.clear();
-            self.quest_ui.draft_plan_id = None;
-            self.quest_ui.draft_members.clear();
             return;
         };
         if let Ok(list) = self.storage.list_quests(&pid) {
@@ -103,8 +101,6 @@ impl SameAppView {
         let Some(qid) = active_qid else {
             self.quest_ui.latest_plan = None;
             self.quest_ui.questions.clear();
-            self.quest_ui.draft_plan_id = None;
-            self.quest_ui.draft_members.clear();
             return;
         };
 
@@ -118,13 +114,15 @@ impl SameAppView {
             .list_quest_questions(&qid, &pid)
             .unwrap_or_default();
 
-        let next_plan_id = latest_plan.as_ref().map(|p| p.id.clone());
-        if next_plan_id != self.quest_ui.draft_plan_id {
-            self.quest_ui.draft_plan_id = next_plan_id;
-            self.quest_ui.draft_members = latest_plan
-                .as_ref()
-                .map(|p| p.party_members.clone())
-                .unwrap_or_default();
+        if let Some(ref plan) = latest_plan {
+            if plan.status == QuestPlanStatus::Proposed {
+                self.quest_ui
+                    .draft_members_by_plan
+                    .entry(plan.id.clone())
+                    .or_insert_with(|| plan.party_members.clone());
+            } else {
+                self.quest_ui.draft_members_by_plan.remove(&plan.id);
+            }
         }
         self.quest_ui.latest_plan = latest_plan;
         self.quest_ui.questions = questions;
@@ -165,9 +163,14 @@ impl SameAppView {
                     sess.effort = effort;
                 }
                 if let Some(src_wd) = inherited_workdir {
+                    let inherited_mode = if src_wd.mode == same_core::WorkdirMode::ReadOnly {
+                        same_core::WorkdirMode::ReadOnly
+                    } else {
+                        same_core::WorkdirMode::Shared
+                    };
                     let sw = same_core::SessionWorkdir {
                         session_id: sess.id.clone(),
-                        mode: same_core::WorkdirMode::Shared,
+                        mode: inherited_mode,
                         path: src_wd.path,
                         base_branch: src_wd.base_branch,
                         branch_name: src_wd.branch_name,
@@ -357,13 +360,12 @@ impl SameAppView {
         let Some(pid) = self.selected_project_id.clone() else {
             return;
         };
-        let members = if self.quest_ui.draft_plan_id.as_deref() == Some(plan_id)
-            && !self.quest_ui.draft_members.is_empty()
-        {
-            Some(self.quest_ui.draft_members.clone())
-        } else {
-            None
-        };
+        let members = self
+            .quest_ui
+            .draft_members_by_plan
+            .get(plan_id)
+            .filter(|m| !m.is_empty())
+            .cloned();
         match self.storage.approve_quest_plan(
             quest_id,
             &pid,
@@ -372,6 +374,7 @@ impl SameAppView {
             members,
         ) {
             Ok((_quest, approved_plan)) => {
+                self.quest_ui.draft_members_by_plan.remove(plan_id);
                 self.refresh_active_quest_state();
                 self.note(
                     NoteKind::Success,
@@ -493,8 +496,11 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn cycle_draft_member_provider(&mut self, member_idx: usize) {
-        let Some(member) = self.quest_ui.draft_members.get_mut(member_idx) else {
+    pub(super) fn cycle_draft_member_provider(&mut self, plan_id: &str, member_idx: usize) {
+        let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
+            return;
+        };
+        let Some(member) = members.get_mut(member_idx) else {
             return;
         };
         let ids: Vec<String> = self
@@ -521,8 +527,11 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn cycle_draft_member_approval_mode(&mut self, member_idx: usize) {
-        let Some(member) = self.quest_ui.draft_members.get_mut(member_idx) else {
+    pub(super) fn cycle_draft_member_approval_mode(&mut self, plan_id: &str, member_idx: usize) {
+        let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
+            return;
+        };
+        let Some(member) = members.get_mut(member_idx) else {
             return;
         };
         member.approval_mode = next_approval_mode(member.approval_mode);
@@ -981,10 +990,13 @@ impl SameAppView {
             if let Some(plan) = cached_plan {
                 let can_edit_and_approve = plan.status == QuestPlanStatus::Proposed
                     && quest.status == QuestStatus::AwaitingApproval;
-                let members_to_show = if can_edit_and_approve
-                    && !self.quest_ui.draft_members.is_empty()
-                {
-                    &self.quest_ui.draft_members
+                let members_to_show = if can_edit_and_approve {
+                    self.quest_ui
+                        .draft_members_by_plan
+                        .get(&plan.id)
+                        .filter(|m| !m.is_empty())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&plan.party_members)
                 } else {
                     &plan.party_members
                 };
@@ -1128,6 +1140,7 @@ impl SameAppView {
                                     .gap_1()
                                     .flex_shrink_0()
                                     .child(if can_edit_and_approve {
+                                        let pid_cycle = plan.id.clone();
                                         Button::new(("quest-member-provider", m_idx))
                                             .xsmall()
                                             .outline()
@@ -1138,7 +1151,9 @@ impl SameAppView {
                                                 "Click to cycle provider",
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.cycle_draft_member_provider(m_idx);
+                                                this.cycle_draft_member_provider(
+                                                    &pid_cycle, m_idx,
+                                                );
                                                 cx.notify();
                                             }))
                                             .into_any_element()
@@ -1150,6 +1165,7 @@ impl SameAppView {
                                             .into_any_element()
                                     })
                                     .child(if can_edit_and_approve {
+                                        let pid_mode = plan.id.clone();
                                         Button::new(("quest-member-mode", m_idx))
                                             .xsmall()
                                             .ghost()
@@ -1160,7 +1176,9 @@ impl SameAppView {
                                                 "Click to cycle permission mode",
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.cycle_draft_member_approval_mode(m_idx);
+                                                this.cycle_draft_member_approval_mode(
+                                                    &pid_mode, m_idx,
+                                                );
                                                 cx.notify();
                                             }))
                                             .into_any_element()
