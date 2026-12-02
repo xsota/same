@@ -4,6 +4,7 @@ mod memory;
 mod parallel;
 mod provider_updates;
 mod quest;
+mod quest_board;
 mod runtime;
 mod skills;
 mod token_stats;
@@ -505,6 +506,12 @@ enum UiAsyncMsg {
         request_id: u64,
         result: Result<same_agent::ConsolidationOutcome, String>,
     },
+    QuestMemoryConsolidationCompleted {
+        quest_id: String,
+        quest_title: String,
+        project_id: String,
+        result: Result<same_agent::ConsolidationOutcome, String>,
+    },
     WorkspaceFilesLoaded {
         generation: u64,
         root: PathBuf,
@@ -539,6 +546,7 @@ const MODELS_CACHE_FILE: &str = "models_cache.json";
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum MainView {
     Chat,
+    QuestBoard,
     Settings,
 }
 
@@ -680,6 +688,9 @@ pub struct SameAppView {
     /// Move focus to the root container at the next render after opening or
     /// switching a settings section so keyboard shortcuts stay active.
     pub(super) focus_settings_root: bool,
+    /// Move focus to the root container at the next render after opening
+    /// Quest Board so Escape and keyboard shortcuts stay active.
+    pub(super) focus_board_root: bool,
     /// Tracks a physical Escape press across backends (e.g. X11) that report
     /// `is_held: false` on auto-repeat keydown events.
     escape_held: bool,
@@ -829,6 +840,8 @@ pub struct SameAppView {
     memory_ui: memory::MemoryUiState,
     // Quest Foundation & Plan Approval UI
     quest_ui: quest::QuestUiState,
+    // Dedicated Quest Board workspace view
+    quest_board_ui: quest_board::QuestBoardUiState,
     /// Virtualized rows of the font dropdown, one per `font_rows` entry.
     /// Shared by both pickers (only one is open at a time).
     font_list: ListState,
@@ -884,7 +897,7 @@ impl SameAppView {
         // No agent process survives a restart: sessions persisted as running
         // would otherwise show a Stop button that can never do anything.
         let _ = storage.reset_active_sessions();
-        let _ = storage.recover_interrupted_runs_on_startup();
+        let startup_recovery = storage.recover_interrupted_runs_detailed().ok();
 
         apply_gpui_theme(&config, Some(window), cx);
         // Installed font families, for the font pickers in Settings.
@@ -1194,6 +1207,7 @@ impl SameAppView {
             focus_approval: false,
             settings_nav_focus: cx.focus_handle(),
             focus_settings_root: false,
+            focus_board_root: false,
             escape_held: false,
             window_active: true,
             pre_plan_mode: HashMap::new(),
@@ -1297,6 +1311,7 @@ impl SameAppView {
             mcp_ui,
             memory_ui,
             quest_ui: quest::QuestUiState::new(window, cx),
+            quest_board_ui: quest_board::QuestBoardUiState::new(window, cx),
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
             background_alerts: Vec::new(),
@@ -1315,6 +1330,7 @@ impl SameAppView {
         };
         app.agent_manager
             .set_max_concurrent_sessions(app.config.max_concurrent_sessions());
+        app.apply_startup_recovery_report(startup_recovery);
 
         if app.config.migrated_auto_approve {
             // Saved without the old key from now on.
@@ -1429,6 +1445,26 @@ impl SameAppView {
                 lang,
                 "ゴール (省略可・プロンプトに付与)",
                 "Goal (optional, sent with prompts)",
+            ),
+            window,
+            cx,
+        );
+        set_input(
+            &self.quest_ui.instruction_input,
+            t(
+                lang,
+                "追加指示を入力…",
+                "Type additional instruction…",
+            ),
+            window,
+            cx,
+        );
+        set_input(
+            &self.quest_ui.member_model_input,
+            t(
+                lang,
+                "モデル名 (空で既定)",
+                "Model (empty = default)",
             ),
             window,
             cx,
@@ -3352,6 +3388,19 @@ impl SameAppView {
                     }
                 }
             }
+            UiAsyncMsg::QuestMemoryConsolidationCompleted {
+                quest_id,
+                quest_title,
+                project_id,
+                result,
+            } => {
+                self.on_quest_memory_consolidation_completed(
+                    quest_id,
+                    quest_title,
+                    project_id,
+                    result,
+                );
+            }
             UiAsyncMsg::SkillsSynced { result, manual } => {
                 let lang = self.config.language;
                 self.skills_ui.syncing = false;
@@ -3858,13 +3907,10 @@ impl SameAppView {
                     && (tool_call.title.contains("memory_propose")
                         || tool_call.title.contains("memory_update_propose"));
                 let incoming_completed_quest_tool = tool_call.status == ToolCallStatus::Completed
-                    && (tool_call.title.contains("quest_update_objective")
-                        || tool_call.title.contains("quest_propose_plan")
-                        || tool_call.title.contains("quest_request_input")
-                        || tool_call.title.contains("quest_submit_evaluation")
-                        || tool_call.title.contains("task_report_progress")
-                        || tool_call.title.contains("task_complete")
-                        || tool_call.title.contains("task_report_blocked"));
+                    && runtime::is_quest_live_refresh_tool(&tool_call.title);
+                let incoming_dynamic_dispatch_title = (tool_call.status == ToolCallStatus::Completed
+                    && runtime::is_dynamic_runtime_dispatch_tool(&tool_call.title))
+                .then(|| tool_call.title.clone());
                 let Some(draft) = self.live_drafts.get_mut(&session_id) else {
                     let mut changed = false;
                     if incoming_completed_memory_tool
@@ -3873,50 +3919,60 @@ impl SameAppView {
                         self.refresh_memory_state(cx);
                         changed = true;
                     }
-                    if incoming_completed_quest_tool {
+                    if let Some(title) = incoming_dynamic_dispatch_title {
+                        self.on_leader_dynamic_runtime_tool_completed(&session_id, &title, cx);
+                        changed = true;
+                    } else if incoming_completed_quest_tool {
                         self.refresh_active_quest_state();
                         changed = true;
                     }
                     return (changed, false);
                 };
-                let (completed_memory_tool, completed_quest_tool) = if let Some(existing) =
-                    draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
-                {
-                    if !tool_call.title.is_empty() {
-                        existing.title = tool_call.title;
-                    }
-                    if tool_call.kind.is_some() {
-                        existing.kind = tool_call.kind;
-                    }
-                    existing.status = tool_call.status;
-                    if tool_call.input.is_some() {
-                        existing.input = tool_call.input;
-                    }
-                    if tool_call.output.is_some() {
-                        existing.output = tool_call.output;
-                    }
-                    let mem = existing.status == ToolCallStatus::Completed
-                        && (existing.title.contains("memory_propose")
-                            || existing.title.contains("memory_update_propose"));
-                    let qst = existing.status == ToolCallStatus::Completed
-                        && (existing.title.contains("quest_update_objective")
-                            || existing.title.contains("quest_propose_plan")
-                            || existing.title.contains("quest_request_input")
-                            || existing.title.contains("quest_submit_evaluation")
-                            || existing.title.contains("task_report_progress")
-                            || existing.title.contains("task_complete")
-                            || existing.title.contains("task_report_blocked"));
-                    (mem, qst)
-                } else {
-                    draft.tool_calls.push(tool_call);
-                    (incoming_completed_memory_tool, incoming_completed_quest_tool)
-                };
+                let (completed_memory_tool, completed_quest_tool, dynamic_dispatch_title) =
+                    if let Some(existing) = draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
+                    {
+                        let was_already_completed = existing.status == ToolCallStatus::Completed;
+                        if !tool_call.title.is_empty() {
+                            existing.title = tool_call.title;
+                        }
+                        if tool_call.kind.is_some() {
+                            existing.kind = tool_call.kind;
+                        }
+                        existing.status = tool_call.status;
+                        if tool_call.input.is_some() {
+                            existing.input = tool_call.input;
+                        }
+                        if tool_call.output.is_some() {
+                            existing.output = tool_call.output;
+                        }
+                        let newly_completed =
+                            !was_already_completed && existing.status == ToolCallStatus::Completed;
+                        let mem = newly_completed
+                            && (existing.title.contains("memory_propose")
+                                || existing.title.contains("memory_update_propose"));
+                        let qst =
+                            newly_completed && runtime::is_quest_live_refresh_tool(&existing.title);
+                        let dyn_title = (newly_completed
+                            && runtime::is_dynamic_runtime_dispatch_tool(&existing.title))
+                        .then(|| existing.title.clone());
+                        (mem, qst, dyn_title)
+                    } else {
+                        draft.tool_calls.push(tool_call);
+                        (
+                            incoming_completed_memory_tool,
+                            incoming_completed_quest_tool,
+                            incoming_dynamic_dispatch_title,
+                        )
+                    };
                 let mut changed = false;
                 if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
                     changed = true;
                 }
-                if completed_quest_tool {
+                if let Some(title) = dynamic_dispatch_title {
+                    self.on_leader_dynamic_runtime_tool_completed(&session_id, &title, cx);
+                    changed = true;
+                } else if completed_quest_tool {
                     self.refresh_active_quest_state();
                     changed = true;
                 }
@@ -4097,7 +4153,7 @@ impl SameAppView {
                     }
                 }
                 self.finalize_live_draft(&session_id, SessionStatus::Failed, Some(error), cx);
-                let failure_kind = same_core::TaskFailureKind::classify_error(&err_for_runtime);
+                let failure_kind = same_agent::classify_provider_error(&err_for_runtime);
                 self.on_quest_runtime_session_finished(
                     &session_id,
                     same_core::TurnFinishOutcome::Failed {
@@ -6132,18 +6188,47 @@ impl SameAppView {
                     .items_center()
                     .child(section_label(t(lang, "クエスト", "QUESTS"), &theme))
                     .child(
-                        Button::new("btn-new-quest")
-                            .xsmall()
-                            .ghost()
-                            .tooltip(t(lang, "クエストを作成", "New quest"))
-                            .label("+")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_new_quest_form = !this.show_new_quest_form;
-                                if this.show_new_quest_form {
-                                    this.new_quest_title.update(cx, |i, cx| i.focus(window, cx));
-                                }
-                                cx.notify();
-                            })),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                Button::new("btn-open-quest-board")
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(
+                                        lang,
+                                        "クエストボードを開く",
+                                        "Open Quest Board",
+                                    ))
+                                    .label(t(lang, "ボード", "Board"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let qid = this
+                                            .selected_quest_filter
+                                            .clone()
+                                            .or_else(|| {
+                                                this.current_session()
+                                                    .and_then(|s| s.quest_id.clone())
+                                            });
+                                        this.open_quest_board(qid, None);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-new-quest")
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(lang, "クエストを作成", "New quest"))
+                                    .label("+")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_new_quest_form = !this.show_new_quest_form;
+                                        if this.show_new_quest_form {
+                                            this.new_quest_title
+                                                .update(cx, |i, cx| i.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .when(self.show_new_quest_form, |el| {
@@ -11393,13 +11478,24 @@ impl SameAppView {
                     crumbs.push(p.name.clone());
                 }
             }
+            MainView::QuestBoard => {
+                if let Some(pid) = self.quest_board_viewing_project_id() {
+                    if let Some(p) = self.projects.iter().find(|p| p.id == pid) {
+                        crumbs.push(p.name.clone());
+                    }
+                }
+                crumbs.push(t(lang, "クエストボード", "Quest Board").into());
+                if let Some(q) = self.quest_board_selected_quest() {
+                    crumbs.push(q.title.clone());
+                }
+            }
             MainView::Settings => {
                 crumbs.push(t(lang, "設定", "Settings").into());
                 crumbs.push(self.settings_section.title(lang).into());
             }
         }
         let crumb_count = crumbs.len();
-        let in_settings = self.active_view == MainView::Settings;
+        let can_return_to_chat = self.active_view != MainView::Chat;
 
         TitleBar::new()
             .h(TITLE_BAR_HEIGHT)
@@ -11419,7 +11515,7 @@ impl SameAppView {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
-                            .when(in_settings, |el| {
+                            .when(can_return_to_chat, |el| {
                                 el.cursor_pointer()
                                     .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
                                         window.prevent_default();
@@ -11434,7 +11530,11 @@ impl SameAppView {
                                         .build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_settings(window, cx);
+                                        if this.active_view == MainView::QuestBoard {
+                                            this.close_quest_board(window, cx);
+                                        } else {
+                                            this.close_settings(window, cx);
+                                        }
                                         cx.notify();
                                     }))
                             })
@@ -11493,6 +11593,30 @@ impl SameAppView {
                         el.child(rings)
                             .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(theme.border))
                     })
+                    .child(
+                        Button::new("tb-quest-board")
+                            .xsmall()
+                            .when(self.active_view == MainView::QuestBoard, |b| b.primary())
+                            .when(self.active_view != MainView::QuestBoard, |b| b.ghost())
+                            .label(t(lang, "クエストボード", "Quest Board"))
+                            .tooltip(t(
+                                lang,
+                                "専用クエストボード画面を開閉",
+                                "Toggle dedicated Quest Board view",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.active_view == MainView::QuestBoard {
+                                    this.close_quest_board(window, cx);
+                                } else {
+                                    let qid = this
+                                        .current_session()
+                                        .and_then(|s| s.quest_id.clone())
+                                        .or_else(|| this.selected_quest_filter.clone());
+                                    this.open_quest_board(qid, None);
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .when(self.active_view == MainView::Chat, |el| {
                         el.child(
                             title_icon_button(
@@ -11511,6 +11635,28 @@ impl SameAppView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_right_panel = !this.show_right_panel;
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .when(self.active_view == MainView::QuestBoard, |el| {
+                        el.child(
+                            title_icon_button(
+                                "tb-quest-board-close",
+                                IconName::Close,
+                                false,
+                                &theme,
+                            )
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(t(
+                                    lang,
+                                    "クエストボードを閉じる (Esc)",
+                                    "Close Quest Board (Esc)",
+                                ))
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_quest_board(window, cx);
                                 cx.notify();
                             })),
                         )
@@ -11548,6 +11694,10 @@ impl Render for SameAppView {
             if !self.settings_nav_focus.contains_focused(window, cx) {
                 window.focus(&self.focus_handle, cx);
             }
+        }
+        if std::mem::take(&mut self.focus_board_root) && self.active_view == MainView::QuestBoard {
+            self.commit_rename(cx);
+            window.focus(&self.focus_handle, cx);
         }
         // Take keyboard answers on a new card, unless the user is typing.
         if std::mem::take(&mut self.focus_approval) && self.active_view == MainView::Chat {
@@ -11590,7 +11740,11 @@ impl Render for SameAppView {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusPrompt, window, cx| {
-                this.close_settings(window, cx);
+                if this.active_view == MainView::QuestBoard {
+                    this.close_quest_board(window, cx);
+                } else {
+                    this.close_settings(window, cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
@@ -11639,6 +11793,15 @@ impl Render for SameAppView {
                     {
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
+                    } else if this.active_view == MainView::QuestBoard {
+                        if this.quest_board_ui.dismiss_active_overlay()
+                            || this.quest_board_ui.selected_task_id.take().is_some()
+                        {
+                            window.focus(&this.focus_handle, cx);
+                        } else {
+                            this.close_quest_board(window, cx);
+                        }
+                        cx.notify();
                     } else if this.active_view == MainView::Settings {
                         if this.settings_section == SettingsSection::Mcp
                             && this.mcp_ui.mode != mcp::McpPanelMode::Detail
@@ -11672,6 +11835,11 @@ impl Render for SameAppView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.render_title_bar(cx))
+            .when(self.active_view == MainView::QuestBoard, |el| {
+                el.when_some(self.render_worktree_confirm_banner(cx), |e, banner| {
+                    e.child(banner)
+                })
+            })
             .child(
                 div()
                     .h_flex()
@@ -11683,6 +11851,9 @@ impl Render for SameAppView {
                     })
                     .child(match self.active_view {
                         MainView::Chat => self.render_chat_view(cx).into_any_element(),
+                        MainView::QuestBoard => {
+                            self.render_quest_board_view(cx).into_any_element()
+                        }
                         MainView::Settings => self.render_settings_view(cx).into_any_element(),
                     })
                     .when(

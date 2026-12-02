@@ -27,7 +27,7 @@ const QUOTA_REFRESH: Duration = Duration::from_secs(5 * 60);
 /// Otherwise (for the title bar rings), limits older than this.
 const QUOTA_REFRESH_BACKGROUND: Duration = Duration::from_secs(10 * 60);
 /// Opening the dashboard, or a finished turn, refetches limits older than this.
-const QUOTA_REFRESH_SOON: Duration = Duration::from_secs(60);
+pub(super) const QUOTA_REFRESH_SOON: Duration = Duration::from_secs(60);
 /// How often limits are checked for age and countdowns re-rendered.
 pub(super) const QUOTA_TICK: Duration = Duration::from_secs(60);
 
@@ -107,13 +107,14 @@ impl SameAppView {
         self.refresh_stats(QUOTA_REFRESH);
     }
 
-    /// Periodic refresh: often while the dashboard is open, rarely otherwise.
+    /// Periodic refresh: often while the dashboard or Quest Board is open, rarely otherwise.
     pub(super) fn tick_quotas(&mut self) {
         let on_usage = self.is_viewing_section(SettingsSection::Usage);
-        if on_usage {
+        let on_board = self.active_view == super::MainView::QuestBoard;
+        if on_usage || on_board {
             self.refresh_stats(QUOTA_REFRESH);
         }
-        let max_age = if on_usage {
+        let max_age = if on_usage || on_board {
             QUOTA_REFRESH
         } else {
             QUOTA_REFRESH_BACKGROUND
@@ -930,7 +931,7 @@ fn plan_label(plan: &str) -> String {
     }
 }
 
-fn fmt_pct(value: f64) -> String {
+pub(super) fn fmt_pct(value: f64) -> String {
     if (value - value.round()).abs() < 0.05 {
         format!("{}", value.round() as i64)
     } else {
@@ -939,7 +940,7 @@ fn fmt_pct(value: f64) -> String {
 }
 
 /// A coarse countdown: "2日3時間" / "2d 3h", "3時間12分" / "3h 12m".
-fn fmt_duration(secs: i64, lang: Language) -> String {
+pub(super) fn fmt_duration(secs: i64, lang: Language) -> String {
     let mins = secs.max(0) / 60;
     let (d, h, m) = (mins / 1440, (mins / 60) % 24, mins % 60);
     match lang {

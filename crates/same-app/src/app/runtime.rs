@@ -1,26 +1,208 @@
-use super::{parallel, LiveDraft, NoteKind, SameAppView};
+use super::{parallel, LiveDraft, NoteKind, SameAppView, UiAsyncMsg};
 use crate::i18n::t;
 use chrono::Utc;
 use gpui::Context;
 use same_agent::PromptRequest;
 use same_core::{
-    create_worktree, current_branch, current_head_commit, default_worktree_path, is_git_repo,
-    paths::simplify_path, repo_root, select_dispatchable_tasks, unique_worktree_branch, AgentRun,
-    AgentRunStatus, ApprovalMode, LeaderEventPromptBuilder, Message, MessageRole,
-    PartyMemberRuntime, QuestRunStatus, SessionWorkdir, TaskContextBuilder, TaskFailureKind,
-    TurnFinishOutcome, WorkdirMode,
+    create_worktree, current_branch, current_head_commit, default_worktree_path,
+    has_uncommitted_changes, is_git_repo, list_worktrees, paths::simplify_path, repo_root,
+    select_dispatchable_tasks, unique_worktree_branch, AgentRun, AgentRunStatus, ApprovalMode,
+    Language, LeaderEventPromptBuilder, MemberInstruction, Message, MessageRole,
+    PartyMemberModelOverride, PartyMemberRuntime, QuestCompletionReportInput, QuestRun,
+    QuestRunStatus, QuestTaskStatus, SessionWorkdir, StartupRecoveryReport, TaskContextBuilder,
+    TaskFailureKind, TurnFinishOutcome, WorkdirMode,
 };
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use uuid::Uuid;
 
+/// Summary of a Party Member's isolated Git worktree changes for user review prior to merge.
+#[derive(Debug, Clone)]
+pub(super) struct MemberWorktreeSummary {
+    pub path: PathBuf,
+    pub branch: String,
+    pub is_dirty: bool,
+    pub ahead_commits: usize,
+    pub diff_stat: String,
+}
+
+/// Returns `true` if a completed MCP tool call mutates Quest/Plan/Task/Party state and
+/// should immediately refresh active Quest & Quest Board UI caches.
+pub(super) fn is_quest_live_refresh_tool(title: &str) -> bool {
+    title.contains("quest_update_objective")
+        || title.contains("quest_propose_plan")
+        || title.contains("quest_request_input")
+        || title.contains("quest_submit_evaluation")
+        || title.contains("task_report_progress")
+        || title.contains("task_complete")
+        || title.contains("task_report_blocked")
+        || title.contains("task_create")
+        || title.contains("task_update")
+        || title.contains("task_cancel")
+        || title.contains("party_send_message")
+        || title.contains("party_propose_member")
+}
+
+/// Returns `true` if a completed Party Leader MCP tool call can introduce newly dispatchable
+/// tasks or queued member instructions that should be re-dispatched in real time.
+pub(super) fn is_dynamic_runtime_dispatch_tool(title: &str) -> bool {
+    title.contains("task_create")
+        || title.contains("task_update")
+        || title.contains("task_cancel")
+        || title.contains("party_send_message")
+}
+
+/// Formats localized recovery guidance when a provider quota/rate-limit failure pauses a Quest run.
+pub(super) fn format_quota_recovery_guidance(
+    lang: Language,
+    planned_task_id: &str,
+    member_name: &str,
+    provider_err: &str,
+) -> String {
+    let clean_err = same_core::ContextManager::sanitize_text(provider_err.trim());
+    let short_err: String = clean_err.chars().take(180).collect();
+    match lang {
+        Language::Ja => format!(
+            "利用枠・レート制限を検知したためクエスト実行を安全に一時停止しました（タスク [{planned_task_id}] / {member_name}）。\n\
+             復旧方法: (1) 対象メンバーのプロバイダ・モデルを切り替えて再試行、(2) 別プロバイダの承認済みメンバーへ再割り当て、(3) 利用枠リセット後に再開。\n\
+             詳細: {short_err}"
+        ),
+        Language::En => format!(
+            "Quest run was safely paused due to provider quota/rate limits (task [{planned_task_id}] / {member_name}).\n\
+             Recovery options: (1) switch this member's provider/model and retry, (2) reassign the task to another approved member on a different provider, or (3) wait for quota reset and resume.\n\
+             Details: {short_err}"
+        ),
+    }
+}
+
+/// Inspects a Party Member's isolated Git worktree (dirty status, commits ahead of `base_ref`,
+/// and concise `git diff --stat`) for user review before explicit merge confirmation.
+pub(super) fn inspect_member_worktree_summary(
+    member: &PartyMemberRuntime,
+    base_ref: Option<&str>,
+) -> Option<MemberWorktreeSummary> {
+    if !member.is_worktree {
+        return None;
+    }
+    let wd = member.workdir_path.as_deref()?;
+    let path = PathBuf::from(wd);
+    if !path.is_dir() || !is_git_repo(&path) {
+        return None;
+    }
+    let branch = current_branch(&path)
+        .or_else(|| member.branch_name.clone())
+        .unwrap_or_else(|| "HEAD".to_string());
+    let is_dirty = has_uncommitted_changes(&path).unwrap_or(false);
+
+    let (ahead_commits, diff_stat) = if let Some(base) = base_ref.filter(|b| !b.trim().is_empty()) {
+        let rev_range = format!("{base}..HEAD");
+        let ahead = Command::new("git")
+            .args(["rev-list", "--count", &rev_range])
+            .current_dir(&path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let diff_range = format!("{base}...HEAD");
+        let stat = Command::new("git")
+            .args(["diff", "--stat", &diff_range])
+            .current_dir(&path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        (ahead, stat)
+    } else {
+        (0, String::new())
+    };
+
+    Some(MemberWorktreeSummary {
+        path,
+        branch,
+        is_dirty,
+        ahead_commits,
+        diff_stat,
+    })
+}
+
 impl SameAppView {
+    /// Resolves the project scope currently viewed by the user (honoring Quest Board's
+    /// independent project selector when in `MainView::QuestBoard`).
+    pub(super) fn active_quest_scope_project_id(&self) -> Option<String> {
+        if self.active_view == super::MainView::QuestBoard {
+            self.quest_board_ui
+                .viewing_project_id
+                .clone()
+                .or_else(|| self.selected_project_id.clone())
+        } else {
+            self.selected_project_id.clone()
+        }
+    }
+
+    /// Applies the startup crash-recovery report returned by `recover_interrupted_runs_detailed()`,
+    /// logging details and surfacing a clear localized recovery notice without auto-restarting tasks.
+    pub(super) fn apply_startup_recovery_report(
+        &mut self,
+        report: Option<StartupRecoveryReport>,
+    ) {
+        let Some(report) = report else {
+            return;
+        };
+        if report.recovered_runs.is_empty() && report.interrupted_tasks_count == 0 {
+            return;
+        }
+        let run_count = report.recovered_runs.len();
+        let task_count = report.interrupted_tasks_count;
+        let attempt_count = report.interrupted_attempts_count;
+        let planned_ids: Vec<String> = report
+            .recovered_runs
+            .iter()
+            .flat_map(|r| r.interrupted_planned_task_ids.iter().cloned())
+            .collect();
+        self.logs.push(format!(
+            "[quest-runtime] Startup recovery safely paused {run_count} interrupted run(s) ({task_count} task(s), {attempt_count} attempt(s)){}.",
+            if planned_ids.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", planned_ids.join(", "))
+            }
+        ));
+        let lang = self.config.language;
+        let msg = match lang {
+            Language::Ja => format!(
+                "前回の未完了クエスト実行 {run_count} 件（中断タスク {task_count} 件）を安全に一時停止状態で復元しました。クエスト画面またはクエストボードから確認・再開できます。"
+            ),
+            Language::En => format!(
+                "Safely paused {run_count} interrupted Quest run(s) ({task_count} task(s)) on startup. Review and resume them from the Quest Panel or Quest Board."
+            ),
+        };
+        self.pending_notes.push((NoteKind::Warning, msg));
+        self.quest_ui.startup_recovery_report = Some(report);
+    }
+
+    pub(super) fn dismiss_startup_recovery_report(&mut self, cx: &mut Context<Self>) {
+        self.quest_ui.startup_recovery_report = None;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn list_recoverable_runs_for_active_project(&self) -> Vec<QuestRun> {
+        let pid = self.active_quest_scope_project_id();
+        self.storage
+            .list_recoverable_runs(pid.as_deref())
+            .unwrap_or_default()
+    }
+
     /// Explicitly starts execution of an `Approved` Quest from its approved immutable plan.
     pub(super) fn start_quest_execution(&mut self, quest_id: &str, cx: &mut Context<Self>) {
         let lang = self.config.language;
-        let Some(pid) = self.selected_project_id.clone() else {
+        let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
-        let Some(project) = self.current_project().cloned() else {
+        let Some(project) = self.projects.iter().find(|p| p.id == pid).cloned() else {
             return;
         };
         let Some(quest) = self
@@ -102,63 +284,14 @@ impl SameAppView {
     /// all member turns confirm termination.
     pub(super) fn pause_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let lang = self.config.language;
-        let Some(pid) = self.selected_project_id.clone() else {
+        let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
         match self.storage.request_pause_quest_run(run_id, &pid) {
             Ok((run, active_sessions)) => {
-                for sid in &active_sessions {
-                    let mgr = self.agent_manager.clone();
-                    let sid_owned = sid.clone();
-                    self.rt.spawn(async move {
-                        let _ = mgr.cancel_session(&sid_owned).await;
-                    });
-                }
-                // Keep re-sending cancel periodically while still Pausing so turns that were
-                // just admitted and register their cancel sender >150ms later still receive it.
+                self.cancel_sessions_async(&active_sessions);
                 if run.status == QuestRunStatus::Pausing && !active_sessions.is_empty() {
-                    let rid_owned = run.id.clone();
-                    let pid_owned = pid.clone();
-                    cx.spawn(async move |this, cx| {
-                        for _ in 0..30 {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(150))
-                                .await;
-                            let mut keep_polling = false;
-                            let _ = cx.update(|cx| {
-                                let _ = this.update(cx, |this, _cx| {
-                                    let still_pausing = this
-                                        .storage
-                                        .get_quest_run(&rid_owned)
-                                        .ok()
-                                        .flatten()
-                                        .is_some_and(|r| r.status == QuestRunStatus::Pausing);
-                                    if !still_pausing {
-                                        return;
-                                    }
-                                    if let Ok((still_run, still_active)) =
-                                        this.storage.request_pause_quest_run(&rid_owned, &pid_owned)
-                                    {
-                                        if still_run.status == QuestRunStatus::Pausing
-                                            && !still_active.is_empty()
-                                        {
-                                            keep_polling = true;
-                                            for sid in still_active {
-                                                let mgr = this.agent_manager.clone();
-                                                this.rt.spawn(async move {
-                                                    let _ = mgr.cancel_session(&sid).await;
-                                                });
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-                            if !keep_polling {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
+                    self.spawn_pause_cancel_poller(run.id.clone(), pid.clone(), cx);
                 }
                 let msg = if run.status == QuestRunStatus::Paused {
                     t(lang, "クエストを一時停止しました", "Quest run paused")
@@ -181,21 +314,119 @@ impl SameAppView {
         }
     }
 
+    /// Explicitly cancels an active/paused/awaiting Quest run (`Running`, `Pausing`, `Paused`,
+    /// or `AwaitingCompletion`), cancelling all in-flight member sessions and stopping future
+    /// dispatches. Never auto-restarts or destroys worktrees.
+    pub(super) fn cancel_quest_run_execution(
+        &mut self,
+        run_id: &str,
+        reason: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return;
+        };
+        let extra_running_member_sessions: Vec<String> = self
+            .storage
+            .list_party_members(run_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| m.session_id)
+            .filter(|sid| self.is_session_running(sid))
+            .collect();
+
+        match self.storage.cancel_quest_run(run_id, &pid, reason) {
+            Ok((run, mut active_sessions)) => {
+                for sid in extra_running_member_sessions {
+                    if !active_sessions.contains(&sid) {
+                        active_sessions.push(sid);
+                    }
+                }
+                self.quest_ui
+                    .deferred_dispatch_runs
+                    .retain(|id| id != &run.id);
+                self.quest_ui.quota_pause_guidance.remove(&run.id);
+                if let Some(ref mut report) = self.quest_ui.startup_recovery_report {
+                    report.recovered_runs.retain(|r| r.run_id != run.id);
+                    if report.recovered_runs.is_empty() {
+                        self.quest_ui.startup_recovery_report = None;
+                    }
+                }
+                self.cancel_sessions_async(&active_sessions);
+                if !active_sessions.is_empty() {
+                    let sids_poll = active_sessions.clone();
+                    cx.spawn(async move |this, cx| {
+                        for _ in 0..10 {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(150))
+                                .await;
+                            let mut any_still_running = false;
+                            cx.update(|cx| {
+                                let _ = this.update(cx, |this, _cx| {
+                                    for sid in &sids_poll {
+                                        if this.is_session_running(sid) {
+                                            any_still_running = true;
+                                            let mgr = this.agent_manager.clone();
+                                            let sid_owned = sid.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = mgr.cancel_session(&sid_owned).await;
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                            if !any_still_running {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+
+                self.deliver_pending_leader_events(&run.id, cx);
+                self.note(
+                    NoteKind::Info,
+                    t(
+                        lang,
+                        "クエストの実行を中止しました",
+                        "Quest run has been cancelled",
+                    ),
+                );
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
     /// Resumes a `Paused` Quest run on its approved plan, carrying over existing workdirs
     /// and member sessions.
     pub(super) fn resume_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let lang = self.config.language;
-        let Some(pid) = self.selected_project_id.clone() else {
+        let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
         match self.storage.resume_quest_run(run_id, &pid) {
             Ok(run) => {
+                self.quest_ui.quota_pause_guidance.remove(&run.id);
+                if let Some(ref mut report) = self.quest_ui.startup_recovery_report {
+                    report.recovered_runs.retain(|r| r.run_id != run.id);
+                    if report.recovered_runs.is_empty() {
+                        self.quest_ui.startup_recovery_report = None;
+                    }
+                }
                 self.note(
                     NoteKind::Success,
                     t(lang, "クエストの実行を再開しました", "Resumed Quest execution"),
                 );
                 self.dispatch_ready_quest_tasks(&run.id, cx);
-                // Also deliver any Leader events still queued (e.g. AllTasksCompleted after restart).
+                self.deliver_pending_member_instructions(&run.id, cx);
+                // Also deliver any Leader events still queued (e.g. AllTasksCompleted / RunInterrupted after restart).
                 self.deliver_pending_leader_events(&run.id, cx);
                 self.refresh_active_quest_state();
                 cx.notify();
@@ -209,18 +440,62 @@ impl SameAppView {
     }
 
     /// Explicitly marks an `AwaitingCompletion` Quest and its latest Run as `Completed`
-    /// upon user confirmation.
+    /// upon user confirmation, then asynchronously extracts `QuestExtracted` Project Memory
+    /// proposals (strictly Pending / Proposed for explicit user approval).
+    #[allow(dead_code)]
     pub(super) fn complete_quest_execution(&mut self, quest_id: &str, cx: &mut Context<Self>) {
+        self.complete_quest_execution_with_report(quest_id, None, true, cx);
+    }
+
+    /// Explicitly completes an `AwaitingCompletion` Quest with an optional user-edited
+    /// structured [`QuestCompletionReportInput`] and optionally launches async `QuestExtracted`
+    /// Project Memory consolidation.
+    pub(super) fn complete_quest_execution_with_report(
+        &mut self,
+        quest_id: &str,
+        final_report: Option<QuestCompletionReportInput>,
+        trigger_memory_extraction: bool,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.config.language;
-        let Some(pid) = self.selected_project_id.clone() else {
+        let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
-        match self.storage.complete_quest_run(quest_id, &pid) {
-            Ok(_) => {
-                self.note(
-                    NoteKind::Success,
-                    t(lang, "クエストを完了しました", "Quest marked as Completed"),
-                );
+        match self
+            .storage
+            .complete_quest_run_with_report(quest_id, &pid, final_report)
+        {
+            Ok(completed_run) => {
+                self.quest_ui.quota_pause_guidance.remove(&completed_run.id);
+                let mem_enabled = self.config.memory.is_project_enabled(&pid);
+                if trigger_memory_extraction && mem_enabled {
+                    let started = self.start_quest_memory_consolidation(
+                        pid.clone(),
+                        quest_id.to_string(),
+                        true,
+                        cx,
+                    );
+                    if started {
+                        self.note(
+                            NoteKind::Success,
+                            t(
+                                lang,
+                                "クエストを完了しました。プロジェクトメモリー候補をバックグラウンドで抽出しています…",
+                                "Quest marked as Completed. Extracting Project Memory proposals in the background…",
+                            ),
+                        );
+                    } else {
+                        self.note(
+                            NoteKind::Success,
+                            t(lang, "クエストを完了しました", "Quest marked as Completed"),
+                        );
+                    }
+                } else {
+                    self.note(
+                        NoteKind::Success,
+                        t(lang, "クエストを完了しました", "Quest marked as Completed"),
+                    );
+                }
                 self.refresh_active_quest_state();
                 cx.notify();
             }
@@ -232,20 +507,188 @@ impl SameAppView {
         }
     }
 
+    /// Starts asynchronous `QuestExtracted` Project Memory consolidation for a completed Quest
+    /// using `same-agent`'s isolated, read-only, tool-free consolidation runner.
+    /// All generated candidates are persisted strictly as `Pending` / `Proposed` for explicit
+    /// user approval. Returns `true` if the async job was spawned.
+    pub(super) fn start_quest_memory_consolidation(
+        &mut self,
+        project_id: String,
+        quest_id: String,
+        auto_triggered: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let lang = self.config.language;
+        if !self.config.memory.is_project_enabled(&project_id) {
+            if !auto_triggered {
+                self.note(
+                    NoteKind::Warning,
+                    t(
+                        lang,
+                        "このプロジェクトではプロジェクトメモリーが無効になっています。",
+                        "Project Memory is disabled for this project.",
+                    ),
+                );
+            }
+            return false;
+        }
+        if self.quest_ui.consolidating_quest_ids.contains(&quest_id) {
+            return false;
+        }
+        let (provider, model) = match self.resolve_consolidation_provider() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.logs
+                    .push(format!("[quest-memory] skipped consolidation for quest '{quest_id}': {msg}"));
+                if !auto_triggered {
+                    self.note(NoteKind::Warning, msg);
+                }
+                return false;
+            }
+        };
+        let quest_title = self
+            .storage
+            .get_quest_scoped(&quest_id, &project_id)
+            .ok()
+            .flatten()
+            .map(|q| q.title)
+            .unwrap_or_else(|| quest_id.clone());
+
+        self.quest_ui
+            .consolidating_quest_ids
+            .insert(quest_id.clone());
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        let (exec, project_workdir) = self.exec_pref_for_project(&project_id);
+
+        self.rt.spawn(async move {
+            let target = same_agent::exec::resolve_target(exec, &project_workdir).await;
+            let result = same_agent::consolidate_quest(
+                storage,
+                &provider,
+                model.as_deref(),
+                &target,
+                &project_id,
+                &quest_id,
+                lang,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiAsyncMsg::QuestMemoryConsolidationCompleted {
+                quest_id,
+                quest_title,
+                project_id,
+                result,
+            });
+        });
+
+        if !auto_triggered {
+            self.note(
+                NoteKind::Info,
+                t(
+                    lang,
+                    "クエストからメモリー候補（承認待ち）を抽出しています…",
+                    "Extracting pending Project Memory proposals from Quest…",
+                ),
+            );
+        }
+        cx.notify();
+        true
+    }
+
+    /// Handles completion of asynchronous `QuestExtracted` Project Memory consolidation.
+    pub(super) fn on_quest_memory_consolidation_completed(
+        &mut self,
+        quest_id: String,
+        quest_title: String,
+        _project_id: String,
+        result: Result<same_agent::ConsolidationOutcome, String>,
+    ) {
+        let lang = self.config.language;
+        self.quest_ui.consolidating_quest_ids.remove(&quest_id);
+        match result {
+            Ok(outcome) => {
+                let (kind, msg) = if outcome.proposals_created > 0 {
+                    (
+                        NoteKind::Success,
+                        match lang {
+                            Language::Ja => format!(
+                                "クエスト「{quest_title}」から {} 件のメモリー候補を「承認待ち」に追加しました。設定 → メモリーで確認・承認してください。",
+                                outcome.proposals_created
+                            ),
+                            Language::En => format!(
+                                "Added {} pending Project Memory proposal(s) from Quest '{quest_title}'. Review and approve in Settings → Memory.",
+                                outcome.proposals_created
+                            ),
+                        },
+                    )
+                } else {
+                    (
+                        NoteKind::Info,
+                        match lang {
+                            Language::Ja => format!(
+                                "クエスト「{quest_title}」から新しいメモリー候補は見つかりませんでした。"
+                            ),
+                            Language::En => format!(
+                                "No new Project Memory proposals were extracted from Quest '{quest_title}'."
+                            ),
+                        },
+                    )
+                };
+                self.pending_notes.push((kind, msg));
+                self.refresh_memory_list_preserving_mode();
+                self.refresh_active_quest_state();
+            }
+            Err(err) => {
+                self.logs.push(format!(
+                    "[quest-memory] consolidation failed for quest '{quest_id}': {err}"
+                ));
+                self.pending_notes.push((
+                    NoteKind::Warning,
+                    match lang {
+                        Language::Ja => format!(
+                            "クエスト「{quest_title}」のメモリー候補抽出に失敗しました: {err}"
+                        ),
+                        Language::En => format!(
+                            "Failed to extract memory proposals from Quest '{quest_title}': {err}"
+                        ),
+                    },
+                ));
+            }
+        }
+    }
+
     /// Retries a `Failed` (or member-blocked) Quest task within its retry budget,
     /// re-evaluating downstream dependency blockers and dispatching if the run is `Running`.
+    /// For tasks that failed due to `QuotaExhausted`, delegates to quota-recovery so the
+    /// quota-failed attempt does not consume retry budget and a paused run can resume cleanly.
     pub(super) fn retry_quest_task_execution(&mut self, task_id: &str, cx: &mut Context<Self>) {
         let lang = self.config.language;
-        let Some(pid) = self.selected_project_id.clone() else {
+        let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
+        let is_quota_failure = self
+            .quest_ui
+            .run_tasks
+            .iter()
+            .chain(self.quest_board_ui.run_tasks.iter())
+            .find(|t| t.id == task_id)
+            .is_some_and(|t| t.failure_kind == Some(TaskFailureKind::QuotaExhausted));
+        if is_quota_failure {
+            self.recover_quota_exceeded_task_execution(task_id, None, None, true, cx);
+            return;
+        }
         match self.storage.retry_failed_task(task_id, &pid) {
             Ok((run, task)) => {
                 self.note(
                     NoteKind::Info,
                     format!(
                         "{} [{}]",
-                        t(lang, "タスクを再試行キューに戻しました", "Re-queued task for retry"),
+                        t(
+                            lang,
+                            "タスクを再試行キューに戻しました",
+                            "Re-queued task for retry"
+                        ),
                         task.planned_task_id
                     ),
                 );
@@ -263,8 +706,662 @@ impl SameAppView {
         }
     }
 
+    /// Cancels a single non-terminal Quest task in the active/paused run, stopping its
+    /// bound member session if currently running, re-evaluating downstream DAG dependencies,
+    /// and notifying the Party Leader.
+    pub(super) fn cancel_quest_task_execution(
+        &mut self,
+        task_id: &str,
+        reason: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return;
+        };
+        match self.storage.cancel_runtime_task(task_id, &pid, None, reason) {
+            Ok((run, task, session_to_cancel)) => {
+                if let Some(sid) = session_to_cancel {
+                    self.cancel_sessions_async(&[sid]);
+                }
+                self.note(
+                    NoteKind::Info,
+                    format!(
+                        "{} [{}]",
+                        t(lang, "タスクを中止しました", "Cancelled task"),
+                        task.planned_task_id
+                    ),
+                );
+                if run.status == QuestRunStatus::Running {
+                    self.dispatch_ready_quest_tasks(&run.id, cx);
+                }
+                self.deliver_pending_leader_events(&run.id, cx);
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Pauses an active `Running` Quest run so a pending `Proposed` plan / member-addition
+    /// proposal can be safely approved. If no member turns are currently in flight and the
+    /// run pauses immediately, approves the proposed plan in one step.
+    pub(super) fn pause_and_approve_quest_plan(
+        &mut self,
+        quest_id: &str,
+        run_id: &str,
+        plan_id: &str,
+        expected_revision: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return;
+        };
+        match self.storage.request_pause_quest_run(run_id, &pid) {
+            Ok((run, active_sessions)) => {
+                self.cancel_sessions_async(&active_sessions);
+                if run.status == QuestRunStatus::Paused {
+                    self.approve_active_quest_plan(quest_id, plan_id, expected_revision, cx);
+                } else {
+                    if run.status == QuestRunStatus::Pausing && !active_sessions.is_empty() {
+                        self.spawn_pause_cancel_poller(run.id.clone(), pid, cx);
+                    }
+                    self.note(
+                        NoteKind::Info,
+                        match lang {
+                            Language::Ja => format!(
+                                "実行中のメンバー停止後に計画案 v{expected_revision} を承認できます（一時停止中…）"
+                            ),
+                            Language::En => format!(
+                                "Pausing active member turns — approve proposed plan v{expected_revision} once paused."
+                            ),
+                        },
+                    );
+                    self.refresh_active_quest_state();
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Explicitly rejects a pending `Proposed` plan revision (including mid-run new member or
+    /// permission change proposals), keeping any existing approved plan and party intact.
+    pub(super) fn reject_quest_plan_proposal(
+        &mut self,
+        quest_id: &str,
+        plan_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return;
+        };
+        match self.storage.reject_quest_plan(quest_id, &pid, plan_id) {
+            Ok((_quest, plan)) => {
+                self.quest_ui.draft_members_by_plan.remove(plan_id);
+                self.note(
+                    NoteKind::Info,
+                    format!(
+                        "{} (v{})",
+                        t(
+                            lang,
+                            "提案された計画 / メンバー変更案を却下しました",
+                            "Rejected proposed plan / member change",
+                        ),
+                        plan.revision
+                    ),
+                );
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Recovers a task that failed with [`TaskFailureKind::QuotaExhausted`], optionally
+    /// reassigning it to another already-approved member and/or overriding the target
+    /// member's provider/model (strictly preserving approved permissions), and optionally
+    /// resuming the run if it was paused on quota exhaustion.
+    pub(super) fn recover_quota_exceeded_task_execution(
+        &mut self,
+        task_id: &str,
+        new_member_id: Option<&str>,
+        model_override: Option<PartyMemberModelOverride>,
+        resume_run_if_paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return;
+        };
+        if let Some(Some(ref new_provider_id)) =
+            model_override.as_ref().and_then(|o| o.provider_id.as_ref())
+        {
+            if !self
+                .config
+                .find_provider(new_provider_id)
+                .is_some_and(|p| p.enabled)
+            {
+                self.note(
+                    NoteKind::Warning,
+                    match lang {
+                        Language::Ja => format!(
+                            "指定されたプロバイダ '{new_provider_id}' は無効または未設定です。"
+                        ),
+                        Language::En => format!(
+                            "Selected provider '{new_provider_id}' is disabled or not configured."
+                        ),
+                    },
+                );
+                return;
+            }
+        }
+
+        match self.storage.recover_quota_exceeded_task(
+            task_id,
+            &pid,
+            None,
+            new_member_id,
+            model_override,
+            resume_run_if_paused,
+        ) {
+            Ok((run, task, updated_member)) => {
+                self.sync_member_session_cache(&updated_member);
+                self.quest_ui.quota_pause_guidance.remove(&run.id);
+                self.note(
+                    NoteKind::Success,
+                    match lang {
+                        Language::Ja => format!(
+                            "利用枠超過タスク [{}] を復旧しました（担当: {}）。",
+                            task.planned_task_id, updated_member.name
+                        ),
+                        Language::En => format!(
+                            "Recovered quota-exceeded task [{}] (assigned to {}).",
+                            task.planned_task_id, updated_member.name
+                        ),
+                    },
+                );
+                if run.status == QuestRunStatus::Running {
+                    self.dispatch_ready_quest_tasks(&run.id, cx);
+                    self.deliver_pending_member_instructions(&run.id, cx);
+                }
+                self.deliver_pending_leader_events(&run.id, cx);
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Overrides the provider and/or model of an existing approved [`PartyMemberRuntime`]
+    /// without altering its approved role, skills, constraints, or permission mode.
+    pub(super) fn override_quest_member_model(
+        &mut self,
+        run_id: &str,
+        member_id: &str,
+        provider_id: Option<Option<String>>,
+        model: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return;
+        };
+        if let Some(Some(ref new_provider_id)) = provider_id {
+            let trimmed = new_provider_id.trim();
+            if !trimmed.is_empty()
+                && !self.config.find_provider(trimmed).is_some_and(|p| p.enabled)
+            {
+                self.note(
+                    NoteKind::Warning,
+                    match lang {
+                        Language::Ja => {
+                            format!("プロバイダ '{trimmed}' は無効または未設定です。")
+                        }
+                        Language::En => {
+                            format!("Provider '{trimmed}' is disabled or not configured.")
+                        }
+                    },
+                );
+                return;
+            }
+        }
+
+        match self.storage.override_party_member_model(
+            run_id,
+            member_id,
+            &pid,
+            PartyMemberModelOverride { provider_id, model },
+        ) {
+            Ok(updated) => {
+                self.sync_member_session_cache(&updated);
+                let is_running = updated
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|sid| self.is_session_running(sid));
+                let prov_str = updated.provider_id.as_deref().unwrap_or("default");
+                let model_str = updated.model.as_deref().unwrap_or("default");
+                let msg = if is_running {
+                    match lang {
+                        Language::Ja => format!(
+                            "{} のモデル設定を {prov_str} / {model_str} に更新しました（次回ターン・再試行から反映されます）。",
+                            updated.name
+                        ),
+                        Language::En => format!(
+                            "Updated {} to {prov_str} / {model_str} (applies on the next turn or retry).",
+                            updated.name
+                        ),
+                    }
+                } else {
+                    match lang {
+                        Language::Ja => format!(
+                            "{} のモデル設定を {prov_str} / {model_str} に変更しました（権限は維持）。",
+                            updated.name
+                        ),
+                        Language::En => format!(
+                            "Switched {} to {prov_str} / {model_str} (permissions preserved).",
+                            updated.name
+                        ),
+                    }
+                };
+                self.note(NoteKind::Success, msg);
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Queues an additional user instruction for an approved Party Member during a run
+    /// (also recording a `LeaderEventKind::AdditionalInstruction` event so the Leader stays
+    /// aligned) and immediately dispatches it if the run is `Running` and the member is idle.
+    pub(super) fn send_additional_instruction_to_member(
+        &mut self,
+        run_id: &str,
+        member_id: &str,
+        task_id: Option<&str>,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return false;
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "追加指示の内容を入力してください。",
+                    "Please enter an instruction message.",
+                ),
+            );
+            return false;
+        }
+        match self
+            .storage
+            .enqueue_member_instruction(run_id, member_id, &pid, None, task_id, trimmed)
+        {
+            Ok(_inst) => {
+                let run_running = self
+                    .storage
+                    .get_quest_run(run_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.status == QuestRunStatus::Running);
+                if run_running {
+                    self.deliver_pending_member_instructions(run_id, cx);
+                    self.deliver_pending_leader_events(run_id, cx);
+                    self.note(
+                        NoteKind::Success,
+                        t(
+                            lang,
+                            "メンバーへの追加指示を登録しました（待機中なら即時送信、実行中ならターン完了後に自動反映されます）。",
+                            "Queued additional instruction for the member (dispatched immediately if idle, or automatically after their current turn).",
+                        ),
+                    );
+                } else {
+                    self.note(
+                        NoteKind::Info,
+                        t(
+                            lang,
+                            "メンバーへの追加指示をキューに保存しました。実行再開時に反映されます。",
+                            "Saved additional instruction to queue; it will be delivered when execution resumes.",
+                        ),
+                    );
+                }
+                self.refresh_active_quest_state();
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Sends an additional user instruction directly to the Quest's Party Leader.
+    /// If the Leader is currently busy, durably queues the instruction in memory for automatic
+    /// non-overlapping delivery as soon as the Leader's current turn finishes.
+    pub(super) fn send_additional_instruction_to_leader(
+        &mut self,
+        quest_id: &str,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return false;
+        };
+        let clean = same_core::ContextManager::sanitize_text(content.trim());
+        if clean.is_empty() {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "Party Leader への指示内容を入力してください。",
+                    "Please enter an instruction for the Party Leader.",
+                ),
+            );
+            return false;
+        }
+        let Some(quest) = self
+            .storage
+            .get_quest_scoped(quest_id, &pid)
+            .ok()
+            .flatten()
+        else {
+            self.note(
+                NoteKind::Warning,
+                t(lang, "対象のクエストが見つかりません。", "Target Quest not found."),
+            );
+            return false;
+        };
+        let Some(leader_sid) = quest.leader_session_id.clone() else {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "このクエストには Party Leader セッションが割り当てられていません。",
+                    "No Party Leader session is assigned to this Quest.",
+                ),
+            );
+            return false;
+        };
+
+        if self.is_session_running(&leader_sid)
+            || self
+                .quest_ui
+                .in_flight_leader_events
+                .contains_key(&leader_sid)
+        {
+            self.quest_ui
+                .pending_leader_instructions
+                .entry(leader_sid)
+                .or_default()
+                .push(clean);
+            self.note(
+                NoteKind::Info,
+                t(
+                    lang,
+                    "Party Leader は実行中のため追加指示をキューに追加しました。現在のターン終了後に自動送信されます。",
+                    "Party Leader is busy; queued your additional instruction for automatic delivery after the current turn.",
+                ),
+            );
+            cx.notify();
+            return true;
+        }
+
+        if self.dispatch_leader_user_instruction(&quest, &clean, cx) {
+            self.note(
+                NoteKind::Success,
+                t(
+                    lang,
+                    "Party Leader へ追加指示を送信しました。",
+                    "Sent additional instruction to Party Leader.",
+                ),
+            );
+            self.refresh_active_quest_state();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Requests explicit user confirmation to merge a Party Member's isolated Git worktree
+    /// branch into the project's main checkout, reusing SAME's safe worktree confirmation flow.
+    /// Never auto-merges without explicit user confirmation.
+    pub(super) fn request_merge_member_worktree(
+        &mut self,
+        run_id: &str,
+        member_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(pid) = self.active_quest_scope_project_id() else {
+            return;
+        };
+        let Some(project) = self.projects.iter().find(|p| p.id == pid).cloned() else {
+            return;
+        };
+        let members = self.storage.list_party_members(run_id).unwrap_or_default();
+        let Some(member) = members
+            .into_iter()
+            .find(|m| m.id == member_id || m.planned_member_id == member_id)
+        else {
+            self.note(
+                NoteKind::Warning,
+                t(lang, "対象メンバーが見つかりません。", "Target party member not found."),
+            );
+            return;
+        };
+        if !member.is_worktree {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "このメンバーは独立した Worktree を使用していません。",
+                    "This member is not using an isolated Git worktree.",
+                ),
+            );
+            return;
+        }
+        if member
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| self.is_session_running(sid))
+        {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "メンバーが実行中のため Worktree をマージできません。完了または一時停止を待ってください。",
+                    "Cannot merge worktree while the member is still running. Wait for completion or pause first.",
+                ),
+            );
+            return;
+        }
+        let Some(wd) = member.workdir_path.as_deref() else {
+            return;
+        };
+        let src_dir = PathBuf::from(wd);
+        if !src_dir.is_dir() || !is_git_repo(&src_dir) {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "メンバーの Worktree ディレクトリが見つかりません。",
+                    "Member worktree directory does not exist.",
+                ),
+            );
+            return;
+        }
+
+        let actual_src_branch = current_branch(&src_dir)
+            .or_else(|| member.branch_name.clone())
+            .unwrap_or_default();
+        if actual_src_branch.is_empty() {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "Worktree のブランチ名を特定できないためマージできません。",
+                    "Cannot determine source worktree branch name for merge.",
+                ),
+            );
+            return;
+        }
+
+        let base_ref = self
+            .storage
+            .get_quest_run(run_id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.base_commit);
+        if let Some(summary) = inspect_member_worktree_summary(&member, base_ref.as_deref()) {
+            if !summary.diff_stat.is_empty() {
+                self.logs.push(format!(
+                    "[quest-runtime] Worktree merge preview '{}' ({} | {} commit(s) ahead):\n{}",
+                    summary.path.display(),
+                    summary.branch,
+                    summary.ahead_commits,
+                    summary.diff_stat
+                ));
+            }
+            if summary.is_dirty && summary.ahead_commits == 0 {
+                self.note(
+                    NoteKind::Warning,
+                    match lang {
+                        Language::Ja => format!(
+                            "Worktree ({}) に未コミットの変更のみがあり、マージ可能なコミットがありません。先にメンバーセッションまたは Worktree でコミットしてください。",
+                            summary.branch
+                        ),
+                        Language::En => format!(
+                            "Worktree ({}) has only uncommitted changes and no commits to merge yet. Commit changes in the worktree first.",
+                            summary.branch
+                        ),
+                    },
+                );
+                return;
+            }
+            if summary.is_dirty {
+                self.note(
+                    NoteKind::Warning,
+                    match lang {
+                        Language::Ja => format!(
+                            "注意: Worktree ({}) に未コミットの変更があります。コミット済みの {} 件のみがマージ対象になります。",
+                            summary.branch, summary.ahead_commits
+                        ),
+                        Language::En => format!(
+                            "Note: Worktree ({}) has uncommitted changes. Only its {} committed change(s) will be merged.",
+                            summary.branch, summary.ahead_commits
+                        ),
+                    },
+                );
+            }
+        }
+
+        let project_path = PathBuf::from(&project.workdir);
+        let main_wt = list_worktrees(&project_path)
+            .ok()
+            .and_then(|wts| wts.into_iter().find(|w| w.is_main));
+        let target_dir = main_wt
+            .as_ref()
+            .map(|w| w.path.clone())
+            .unwrap_or(project_path);
+        let target_branch = main_wt
+            .and_then(|w| w.branch)
+            .or_else(|| current_branch(&target_dir))
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        self.pending_worktree_confirm = Some(parallel::PendingWorktreeConfirm::Merge {
+            source_dir: src_dir,
+            branch: actual_src_branch,
+            target_dir,
+            target_branch,
+        });
+        cx.notify();
+    }
+
+    /// Reveals a Party Member's worktree directory in the OS file manager for inspection.
+    pub(super) fn open_member_worktree_in_file_manager(&mut self, member: &PartyMemberRuntime) {
+        let lang = self.config.language;
+        let Some(wd) = member.workdir_path.as_deref() else {
+            return;
+        };
+        let path = Path::new(wd);
+        if !path.is_dir() {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "作業ディレクトリが見つかりません。",
+                    "Working directory does not exist.",
+                ),
+            );
+            return;
+        }
+        crate::workspace_fs::reveal_in_file_manager(path, true);
+    }
+
+    /// Invoked in real time when a Party Leader completes a dynamic runtime MCP tool call
+    /// (`task_create`, `task_update`, `task_cancel`, `party_send_message`), immediately
+    /// dispatching newly ready tasks and pending member instructions without waiting for the
+    /// Leader's turn to finish.
+    pub(super) fn on_leader_dynamic_runtime_tool_completed(
+        &mut self,
+        session_id: &str,
+        tool_title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(Some((quest_id, project_id))) = self.storage.get_quest_by_leader_session(session_id)
+        else {
+            return;
+        };
+        let Ok(Some(run)) = self.storage.get_latest_quest_run(&quest_id, &project_id) else {
+            return;
+        };
+        self.logs.push(format!(
+            "[quest-runtime] Leader dynamic tool '{tool_title}' completed for run '{}'; triggering live re-dispatch.",
+            run.id
+        ));
+        if run.status == QuestRunStatus::Running {
+            self.dispatch_ready_quest_tasks(&run.id, cx);
+            self.deliver_pending_member_instructions(&run.id, cx);
+        }
+        self.refresh_active_quest_state();
+    }
+
     /// Evaluates the DAG scheduler for `run_id` and dispatches all eligible `Ready` tasks
-    /// tasks up to concurrency and parallelism constraints.
+    /// up to concurrency and parallelism constraints. Also injects any pending durable
+    /// [`MemberInstruction`]s into the dispatched task prompt.
     pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
             return;
@@ -324,7 +1421,13 @@ impl SameAppView {
 
             // Reuse existing member session on resume, or create a dedicated member session.
             let session_id = match member.session_id.as_deref() {
-                Some(sid) if self.storage.list_sessions(&project.id).ok().is_some_and(|ls| ls.iter().any(|s| s.id == sid)) => {
+                Some(sid)
+                    if self
+                        .storage
+                        .list_sessions(&project.id)
+                        .ok()
+                        .is_some_and(|ls| ls.iter().any(|s| s.id == sid)) =>
+                {
                     sid.to_string()
                 }
                 _ => {
@@ -375,20 +1478,12 @@ impl SameAppView {
                 base_mode
             };
 
-            // If the target member session is already running (e.g. an interactive user turn
-            // or a just-finished turn whose AgentManager active-session guard is still dropping),
-            // defer this task BEFORE claiming or touching live_drafts/active_runs and schedule
-            // a follow-up retry so it is never stranded.
+            // If the target member session is already running (e.g. an interactive user turn,
+            // follow-up instruction turn, or a just-finished turn whose AgentManager guard is
+            // still dropping), defer this task BEFORE claiming or touching live_drafts/active_runs
+            // and schedule a follow-up retry so it is never stranded.
             if self.is_session_running(&session_id) {
-                if !self
-                    .quest_ui
-                    .deferred_dispatch_runs
-                    .iter()
-                    .any(|id| id == &run.id)
-                {
-                    self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
-                }
-                self.schedule_deferred_dispatch_retry(cx);
+                self.enqueue_deferred_dispatch_run(&run.id, cx);
                 continue;
             }
 
@@ -432,8 +1527,8 @@ impl SameAppView {
                             // never cause a silent fallback to the worktree root.
                             let canon_project = std::fs::canonicalize(&project_dir)
                                 .unwrap_or_else(|_| project_dir.clone());
-                            let canon_repo = std::fs::canonicalize(repo)
-                                .unwrap_or_else(|_| repo.clone());
+                            let canon_repo =
+                                std::fs::canonicalize(repo).unwrap_or_else(|_| repo.clone());
                             let Ok(rel) = canon_project.strip_prefix(&canon_repo) else {
                                 let msg = format!(
                                     "プロジェクトディレクトリ ({}) とリポジトリルート ({}) の相対パスを解決できないためタスク [{}] を開始できません",
@@ -556,7 +1651,7 @@ impl SameAppView {
                 .filter(|t| claimed_task.depends_on.contains(&t.planned_task_id))
                 .cloned()
                 .collect();
-            let prompt = TaskContextBuilder::build_member_task_prompt(
+            let mut prompt = TaskContextBuilder::build_member_task_prompt(
                 &quest,
                 &run,
                 &claimed_member,
@@ -566,6 +1661,25 @@ impl SameAppView {
                 &members,
                 is_read_only,
             );
+
+            // Inject any queued additional mid-run instructions for this member / task.
+            let pending_instructions: Vec<MemberInstruction> = self
+                .storage
+                .list_pending_member_instructions(&run.id, &claimed_member.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|inst| {
+                    inst.task_id.is_none()
+                        || inst.task_id.as_deref() == Some(claimed_task.id.as_str())
+                })
+                .collect();
+            let pending_inst_ids: Vec<String> =
+                pending_instructions.iter().map(|i| i.id.clone()).collect();
+            if !pending_instructions.is_empty() {
+                let extra = TaskContextBuilder::format_additional_instructions(&pending_instructions);
+                prompt.push_str("\n\n");
+                prompt.push_str(&extra);
+            }
 
             let user_msg = Message {
                 id: Uuid::new_v4().to_string(),
@@ -583,26 +1697,7 @@ impl SameAppView {
             };
 
             let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
-            let explicit_skill_pairs: Vec<(String, PathBuf)> = if member.skills.is_empty() {
-                Vec::new()
-            } else {
-                let catalog = self.storage.list_skills().unwrap_or_default();
-                member
-                    .skills
-                    .iter()
-                    .filter_map(|req_name| {
-                        catalog
-                            .iter()
-                            .find(|s| {
-                                s.enabled
-                                    && (s.project_id.is_none()
-                                        || s.project_id.as_deref() == Some(project.id.as_str()))
-                                    && s.name.eq_ignore_ascii_case(req_name.trim())
-                            })
-                            .map(|s| (s.name.clone(), PathBuf::from(&s.path).join("SKILL.md")))
-                    })
-                    .collect()
-            };
+            let explicit_skill_pairs = self.resolve_member_explicit_skills(member, &project.id);
             let run_record_id = Uuid::new_v4().to_string();
             let agent_run = AgentRun {
                 id: run_record_id.clone(),
@@ -678,10 +1773,14 @@ impl SameAppView {
 
             match start_res {
                 Ok(()) => {
-                    // Only persist message and AgentRun after admission succeeds so capacity
-                    // retries never accumulate duplicate messages or failed run records.
+                    // Only persist message, AgentRun, and in-flight instructions after admission succeeds.
                     let _ = self.storage.append_message(&user_msg);
                     let _ = self.storage.insert_agent_run(&agent_run);
+                    if !pending_inst_ids.is_empty() {
+                        self.quest_ui
+                            .in_flight_member_instructions
+                            .insert(session_id.clone(), (run.id.clone(), pending_inst_ids));
+                    }
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.messages.push(user_msg);
                         cx.notify();
@@ -692,36 +1791,294 @@ impl SameAppView {
                     self.active_runs.remove(&session_id);
                     let err_str = format!("{err:#}");
                     let lower = err_str.to_lowercase();
-                    let is_temporary_rejection = is_transient_admission_error(&lower);
-                    if is_temporary_rejection {
+                    if is_transient_admission_error(&lower) {
                         // Temporary admission limit: release attempt back to Ready and schedule
                         // an asynchronous retry independent of UI project selection.
                         let _ = self
                             .storage
                             .release_claimed_attempt_as_ready(&claimed_task.id, &attempt.id);
-                        if !self
-                            .quest_ui
-                            .deferred_dispatch_runs
-                            .iter()
-                            .any(|id| id == &run.id)
-                        {
-                            self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
-                        }
-                        self.schedule_deferred_dispatch_retry(cx);
+                        self.enqueue_deferred_dispatch_run(&run.id, cx);
                         break;
                     } else {
-                        let kind = TaskFailureKind::classify_error(&err_str);
-                        let _ = self.storage.finalize_task_turn(
-                            &claimed_task.id,
-                            &attempt.id,
-                            TurnFinishOutcome::Failed {
-                                kind,
-                                error: err_str,
-                            },
-                        );
-                        // Deliver queued failure event to the Party Leader since no session
-                        // terminal event will fire for a synchronous start failure.
-                        self.deliver_pending_leader_events(&run.id, cx);
+                        let kind = same_agent::classify_provider_error(&err_str);
+                        if kind == TaskFailureKind::QuotaExhausted {
+                            self.handle_member_quota_exceeded(
+                                &claimed_task.id,
+                                &claimed_task.planned_task_id,
+                                &claimed_member.name,
+                                &project.id,
+                                &session_id,
+                                &err_str,
+                                cx,
+                            );
+                            break;
+                        } else {
+                            let _ = self.storage.finalize_task_turn(
+                                &claimed_task.id,
+                                &attempt.id,
+                                TurnFinishOutcome::Failed {
+                                    kind,
+                                    error: err_str,
+                                },
+                            );
+                            self.deliver_pending_leader_events(&run.id, cx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Delivers queued [`MemberInstruction`]s to idle Party Members who already have an active
+    /// member session and have no `Ready` or in-flight task waiting to absorb the instruction.
+    /// Never overlaps turns and strictly preserves each member's approved permission mode.
+    pub(super) fn deliver_pending_member_instructions(
+        &mut self,
+        run_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
+            return;
+        };
+        if run.status != QuestRunStatus::Running {
+            return;
+        }
+        let pending_all = self
+            .storage
+            .list_run_member_instructions(&run.id, false)
+            .unwrap_or_default();
+        if pending_all.is_empty() {
+            return;
+        }
+        let Some(quest) = self.storage.get_quest(&run.quest_id).ok().flatten() else {
+            return;
+        };
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|p| p.id == quest.project_id)
+            .cloned()
+        else {
+            return;
+        };
+        let members = self.storage.list_party_members(&run.id).unwrap_or_default();
+        let tasks = self.storage.list_quest_tasks(&run.id).unwrap_or_default();
+
+        let mut by_member: BTreeMap<String, Vec<MemberInstruction>> = BTreeMap::new();
+        for inst in pending_all {
+            by_member
+                .entry(inst.party_member_id.clone())
+                .or_default()
+                .push(inst);
+        }
+
+        for (member_id, instructions) in by_member {
+            let Some(member) = members.iter().find(|m| m.id == member_id) else {
+                continue;
+            };
+            // If this member has an in-flight or Ready task, let task dispatch/completion handle it.
+            let has_active_or_ready_task = tasks.iter().any(|t| {
+                t.assigned_party_member_id == member.id
+                    && (t.active_attempt_id.is_some()
+                        || t.status.is_in_flight()
+                        || (t.status == QuestTaskStatus::Ready && t.attempt_count <= t.max_retries))
+            });
+            if has_active_or_ready_task {
+                continue;
+            }
+            // Only send direct follow-up turns once the member already has a bound session & workdir;
+            // otherwise keep queued until their first task claims a session/worktree.
+            let (Some(session_id), Some(workdir_path)) =
+                (member.session_id.clone(), member.workdir_path.clone())
+            else {
+                continue;
+            };
+            if !Path::new(&workdir_path).is_dir() {
+                continue;
+            }
+            if self
+                .quest_ui
+                .in_flight_member_instructions
+                .contains_key(&session_id)
+            {
+                continue;
+            }
+            if self.is_session_running(&session_id) {
+                self.enqueue_deferred_dispatch_run(&run.id, cx);
+                continue;
+            }
+
+            let provider = match self.resolve_member_provider(member) {
+                Ok(p) => p,
+                Err(msg) => {
+                    self.logs
+                        .push(format!("[quest-runtime] cannot deliver instruction to '{}': {msg}", member.name));
+                    continue;
+                }
+            };
+            let base_mode = member
+                .approval_mode
+                .unwrap_or(self.config.default_approval_mode);
+            let persisted_member_wd = self
+                .storage
+                .get_session_workdir(&session_id)
+                .ok()
+                .flatten();
+            let wd_read_only = persisted_member_wd
+                .as_ref()
+                .map(|w| w.mode == WorkdirMode::ReadOnly)
+                .unwrap_or(self.config.default_workdir_mode == WorkdirMode::ReadOnly);
+            let is_read_only = base_mode == ApprovalMode::Plan || wd_read_only;
+            let mode = if is_read_only {
+                ApprovalMode::Plan
+            } else {
+                base_mode
+            };
+
+            let inst_block = TaskContextBuilder::format_additional_instructions(&instructions);
+            let mut prompt = format!(
+                "[Quest: {} | Run: {} | Member: {} ({})]\nWorkdir: {}\n\n{}\n\
+                 Please process these additional instructions strictly within your approved scope and permissions. \
+                 Do not push, merge, or perform destructive actions outside the approved plan.",
+                same_core::ContextManager::sanitize_text(&quest.title),
+                run.id,
+                same_core::ContextManager::sanitize_text(&member.name),
+                same_core::ContextManager::sanitize_text(&member.role),
+                workdir_path,
+                inst_block
+            );
+            if is_read_only {
+                prompt.push_str("\nYou are operating in Read Only mode.");
+            }
+
+            let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
+            let norm_workdir = simplify_path(&workdir_path);
+            let external_session_id = self
+                .storage
+                .get_active_provider_session(&session_id, &provider.id, exec_key, &norm_workdir)
+                .ok()
+                .flatten()
+                .map(|ps| ps.external_session_id);
+            let fallback_handoff = external_session_id.as_ref().map(|_| prompt.clone());
+
+            let user_msg = Message {
+                id: Uuid::new_v4().to_string(),
+                session_id: session_id.clone(),
+                role: MessageRole::User,
+                content: format!(
+                    "[Additional Instruction: {} message(s)] {}",
+                    instructions.len(),
+                    instructions
+                        .last()
+                        .map(|i| i.content.as_str())
+                        .unwrap_or("")
+                ),
+                thinking: None,
+                tool_calls: Vec::new(),
+                provider_id: Some(provider.id.clone()),
+                model: member.model.clone(),
+                created_at: Utc::now(),
+            };
+
+            let run_record_id = Uuid::new_v4().to_string();
+            let agent_run = AgentRun {
+                id: run_record_id.clone(),
+                session_id: session_id.clone(),
+                provider_session_id: None,
+                provider_id: provider.id.clone(),
+                model: member.model.clone(),
+                status: AgentRunStatus::Running,
+                started_at: Utc::now(),
+                finished_at: None,
+                error: None,
+            };
+            self.active_runs.insert(
+                session_id.clone(),
+                parallel::ActiveRunInfo {
+                    run_id: run_record_id.clone(),
+                    provider_session_id: None,
+                    exec_mode_key: exec_key.to_string(),
+                    workdir: norm_workdir,
+                },
+            );
+            let mut draft = LiveDraft::new();
+            draft.exec_context = self.exec_label();
+            self.live_drafts.insert(session_id.clone(), draft);
+
+            let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+            let global_mem_enabled = self
+                .config
+                .memory
+                .is_global_enabled_for_project(&project.id);
+            let explicit_skill_pairs = self.resolve_member_explicit_skills(member, &project.id);
+
+            let start_res = self.agent_manager.try_start_prompt(PromptRequest {
+                session_id: session_id.clone(),
+                external_session_id,
+                provider,
+                model: member.model.clone(),
+                effort: None,
+                cwd: PathBuf::from(&workdir_path),
+                prompt,
+                attachments: Vec::new(),
+                exec,
+                mode,
+                read_only: is_read_only,
+                fallback_handoff_prompt: fallback_handoff,
+                skill_delivery: None,
+                skill_sync: Some(same_agent::PromptSkillSync {
+                    synchronizer: self.skills_ui.synchronizer.clone(),
+                    project_id: Some(project.id.clone()),
+                    resolution: same_core::skills::resolve_skills(
+                        Some(project.id.as_str()),
+                        &self.skills_ui.skills,
+                        &self.skills_ui.assignments,
+                        &self.skills_ui.external_skills,
+                    ),
+                    explicit_skills: explicit_skill_pairs,
+                }),
+                mcp_context: Some(same_agent::PromptMcpContext {
+                    storage: self.storage.clone(),
+                    db_path: self.paths.db_file.clone(),
+                    workspace_id: Some(project.workspace_id.clone()),
+                    project_id: Some(project.id.clone()),
+                    quest_id: Some(quest.id.clone()),
+                    native_mcp_enabled: true,
+                    native_role: same_mcp::NativeMcpRole::PartyMember,
+                    allow_project_memory: proj_mem_enabled,
+                    allow_personal_memory_read: global_mem_enabled,
+                    allow_quest_planning_mutations: false,
+                    task_id: None,
+                    attempt_id: None,
+                    allow_task_reporting_in_read_only: false,
+                }),
+            });
+
+            match start_res {
+                Ok(()) => {
+                    let _ = self.storage.append_message(&user_msg);
+                    let _ = self.storage.insert_agent_run(&agent_run);
+                    let ids: Vec<String> = instructions.into_iter().map(|i| i.id).collect();
+                    self.quest_ui
+                        .in_flight_member_instructions
+                        .insert(session_id.clone(), (run.id.clone(), ids));
+                    if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                        self.messages.push(user_msg);
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    self.live_drafts.remove(&session_id);
+                    self.active_runs.remove(&session_id);
+                    let err_str = format!("{err:#}");
+                    if is_transient_admission_error(&err_str.to_lowercase()) {
+                        self.enqueue_deferred_dispatch_run(&run.id, cx);
+                        break;
+                    } else {
+                        self.logs.push(format!(
+                            "[quest-runtime] failed to deliver member instructions to '{}': {err_str}",
+                            member.name
+                        ));
                     }
                 }
             }
@@ -730,10 +2087,14 @@ impl SameAppView {
 
     /// Called by `handle_event` whenever any session finishes (`SessionCompleted`, `SessionFailed`,
     /// or `SessionCancelled`).
-    /// - If `session_id` belongs to an active Party Member attempt, finalizes the task turn,
-    ///   dispatches newly ready tasks, and delivers queued events to the Party Leader.
-    /// - If `session_id` is a Party Leader session, drains any queued events as the next
-    ///   non-overlapping Leader turn.
+    /// - Marks in-flight member instructions delivered ONLY on `Succeeded`.
+    /// - If `session_id` belongs to an active Party Member attempt:
+    ///   - On `QuotaExhausted`, safely pauses the run via `record_quota_exceeded` + recovery guidance.
+    ///   - Otherwise finalizes the task turn, dispatches ready tasks & pending instructions,
+    ///     and delivers queued events to the Party Leader.
+    /// - If `session_id` is a Party Leader session, acknowledges delivered events on `Succeeded`,
+    ///   drains any queued user Leader instructions or pending runtime events, and dispatches
+    ///   any newly ready tasks / member instructions.
     pub(super) fn on_quest_runtime_session_finished(
         &mut self,
         session_id: &str,
@@ -741,9 +2102,52 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) {
         let succeeded = matches!(outcome, TurnFinishOutcome::Succeeded);
+        let in_flight_inst = self
+            .quest_ui
+            .in_flight_member_instructions
+            .remove(session_id);
+        if let Some((_, ref inst_ids)) = in_flight_inst {
+            if succeeded {
+                let _ = self.storage.mark_member_instructions_delivered(inst_ids);
+            }
+        }
 
         // 1. Party Member attempt completion path
         if let Ok(Some((task, attempt))) = self.storage.get_active_attempt_for_session(session_id) {
+            if let TurnFinishOutcome::Failed {
+                kind: TaskFailureKind::QuotaExhausted,
+                ref error,
+            } = outcome
+            {
+                let project_id = self
+                    .storage
+                    .get_quest(&task.quest_id)
+                    .ok()
+                    .flatten()
+                    .map(|q| q.project_id);
+                let member_name = self
+                    .storage
+                    .list_party_members(&task.run_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|m| m.id == task.assigned_party_member_id)
+                    .map(|m| m.name)
+                    .unwrap_or_else(|| "Member".to_string());
+                if let Some(pid) = project_id {
+                    self.handle_member_quota_exceeded(
+                        &task.id,
+                        &task.planned_task_id,
+                        &member_name,
+                        &pid,
+                        session_id,
+                        error,
+                        cx,
+                    );
+                    self.retry_deferred_quest_dispatches(cx);
+                    return;
+                }
+            }
+
             match self
                 .storage
                 .finalize_task_turn(&task.id, &attempt.id, outcome)
@@ -751,6 +2155,7 @@ impl SameAppView {
                 Ok((run, _updated_task)) => {
                     if run.status == QuestRunStatus::Running {
                         self.dispatch_ready_quest_tasks(&run.id, cx);
+                        self.deliver_pending_member_instructions(&run.id, cx);
                     }
                     self.deliver_pending_leader_events(&run.id, cx);
                     self.refresh_active_quest_state();
@@ -765,9 +2170,34 @@ impl SameAppView {
             return;
         }
 
+        // 1b. Standalone follow-up instruction turn for a Party Member
+        if let Some((run_id, _)) = in_flight_inst {
+            if let TurnFinishOutcome::Failed {
+                kind: TaskFailureKind::QuotaExhausted,
+                ref error,
+            } = outcome
+            {
+                let lang = self.config.language;
+                let msg = format_quota_recovery_guidance(lang, "instruction", session_id, error);
+                self.quest_ui
+                    .quota_pause_guidance
+                    .insert(run_id.clone(), msg.clone());
+                self.note(NoteKind::Warning, msg);
+                self.refresh_quota_after_turn(session_id);
+            } else if let Ok(Some(run)) = self.storage.get_quest_run(&run_id) {
+                if run.status == QuestRunStatus::Running {
+                    self.dispatch_ready_quest_tasks(&run.id, cx);
+                    self.deliver_pending_member_instructions(&run.id, cx);
+                }
+                self.deliver_pending_leader_events(&run.id, cx);
+                self.refresh_active_quest_state();
+            }
+            self.retry_deferred_quest_dispatches(cx);
+            return;
+        }
+
         // 2. Party Leader turn completion path: acknowledge delivered events ONLY on Succeeded,
         //    and resolve Quest from SQLite so project switches never orphan pending events.
-        //    If an unrelated manual Leader turn failed/cancelled, still drain queued events.
         let was_event_delivery = self.quest_ui.in_flight_leader_events.remove(session_id);
         let should_drain_leader_queue = match was_event_delivery {
             Some(in_flight_ids) => {
@@ -782,20 +2212,211 @@ impl SameAppView {
         };
         if let Ok(Some((quest_id, project_id))) = self.storage.get_quest_by_leader_session(session_id)
         {
+            if let TurnFinishOutcome::Failed {
+                kind: TaskFailureKind::QuotaExhausted,
+                ref error,
+            } = outcome
+            {
+                let lang = self.config.language;
+                let clean_err = same_core::ContextManager::sanitize_text(error.trim());
+                self.logs.push(format!(
+                    "[quest-runtime] Party Leader hit provider quota for quest '{quest_id}': {clean_err}"
+                ));
+                self.note(
+                    NoteKind::Warning,
+                    match lang {
+                        Language::Ja => format!(
+                            "Party Leader が利用枠・レート制限に達しました。モデル/プロバイダの切り替えまたは Leader 交代を検討してください: {clean_err}"
+                        ),
+                        Language::En => format!(
+                            "Party Leader reached provider quota/rate limits. Consider switching the Leader's model/provider or performing a Leader handover: {clean_err}"
+                        ),
+                    },
+                );
+                self.refresh_quota_after_turn(session_id);
+            }
+
             if let Ok(Some(run)) = self.storage.get_latest_quest_run(&quest_id, &project_id) {
                 if run.status == QuestRunStatus::Running {
                     self.dispatch_ready_quest_tasks(&run.id, cx);
+                    self.deliver_pending_member_instructions(&run.id, cx);
                 }
-                if should_drain_leader_queue {
+                // Drain queued user additional instructions for the Leader before runtime events
+                // (or fall through to runtime events if none queued).
+                let delivered_user_inst = succeeded
+                    && self.drain_next_pending_leader_instruction(&quest_id, session_id, cx);
+                if !delivered_user_inst && should_drain_leader_queue {
                     self.deliver_pending_leader_events(&run.id, cx);
                 }
                 self.refresh_active_quest_state();
+            } else if succeeded {
+                let _ = self.drain_next_pending_leader_instruction(&quest_id, session_id, cx);
             }
         }
 
         // 3. Any session finishing frees a global concurrency slot: retry all deferred runs
         //    across all projects (independent of the currently selected UI project).
         self.retry_deferred_quest_dispatches(cx);
+    }
+
+    /// Handles a Party Member `QuotaExhausted` error by recording the quota failure,
+    /// safely pausing the Quest run, cancelling any sibling in-flight member turns,
+    /// persisting recovery guidance, and notifying both the user and the Party Leader.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_member_quota_exceeded(
+        &mut self,
+        task_id: &str,
+        planned_task_id: &str,
+        member_name: &str,
+        project_id: &str,
+        session_id: &str,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let guidance =
+            format_quota_recovery_guidance(lang, planned_task_id, member_name, error);
+        match self
+            .storage
+            .record_quota_exceeded(task_id, project_id, error, true)
+        {
+            Ok((run, _failed_task, sessions_to_cancel)) => {
+                self.cancel_sessions_async(&sessions_to_cancel);
+                if run.status == QuestRunStatus::Pausing && !sessions_to_cancel.is_empty() {
+                    self.spawn_pause_cancel_poller(run.id.clone(), project_id.to_string(), cx);
+                }
+                self.quest_ui
+                    .quota_pause_guidance
+                    .insert(run.id.clone(), guidance.clone());
+                self.logs.push(format!(
+                    "[quest-runtime] QuotaExceeded on task [{planned_task_id}] ({member_name}) -> run '{}' transitioned to '{}': {}",
+                    run.id,
+                    run.status.as_str(),
+                    same_core::ContextManager::sanitize_text(error.trim())
+                ));
+                self.note(NoteKind::Warning, guidance.clone());
+                self.push_background_alert(
+                    session_id,
+                    NoteKind::Warning,
+                    t(
+                        lang,
+                        "利用枠超過によりクエストを一時停止しました",
+                        "Quest paused due to provider quota limit",
+                    )
+                    .to_string(),
+                );
+                self.refresh_quota_after_turn(session_id);
+                self.deliver_pending_leader_events(&run.id, cx);
+                self.refresh_active_quest_state();
+            }
+            Err(err) => {
+                self.logs.push(format!(
+                    "[quest-runtime] record_quota_exceeded fallback error for task '{task_id}': {err:#}"
+                ));
+                self.note(NoteKind::Warning, guidance);
+            }
+        }
+    }
+
+    fn cancel_sessions_async(&self, session_ids: &[String]) {
+        for sid in session_ids {
+            let mgr = self.agent_manager.clone();
+            let sid_owned = sid.clone();
+            self.rt.spawn(async move {
+                let _ = mgr.cancel_session(&sid_owned).await;
+            });
+        }
+    }
+
+    fn spawn_pause_cancel_poller(
+        &mut self,
+        rid_owned: String,
+        pid_owned: String,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep re-sending cancel periodically while still Pausing so turns that were
+        // just admitted and register their cancel sender >150ms later still receive it.
+        cx.spawn(async move |this, cx| {
+            for _ in 0..30 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let mut keep_polling = false;
+                cx.update(|cx| {
+                    let _ = this.update(cx, |this, _cx| {
+                        let still_pausing = this
+                            .storage
+                            .get_quest_run(&rid_owned)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.status == QuestRunStatus::Pausing);
+                        if !still_pausing {
+                            return;
+                        }
+                        if let Ok((still_run, still_active)) =
+                            this.storage.request_pause_quest_run(&rid_owned, &pid_owned)
+                        {
+                            if still_run.status == QuestRunStatus::Pausing
+                                && !still_active.is_empty()
+                            {
+                                keep_polling = true;
+                                for sid in still_active {
+                                    let mgr = this.agent_manager.clone();
+                                    this.rt.spawn(async move {
+                                        let _ = mgr.cancel_session(&sid).await;
+                                    });
+                                }
+                            }
+                        }
+                    });
+                });
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn sync_member_session_cache(&mut self, updated: &PartyMemberRuntime) {
+        let Some(ref sid) = updated.session_id else {
+            return;
+        };
+        let mut provider_changed = false;
+        if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == sid) {
+            provider_changed = updated
+                .provider_id
+                .as_deref()
+                .is_some_and(|p| p != sess.provider_id);
+            if let Some(ref new_pid) = updated.provider_id {
+                sess.provider_id = new_pid.clone();
+            }
+            sess.model = updated.model.clone();
+            if provider_changed {
+                sess.external_session_id = None;
+            }
+        } else if updated.provider_id.is_some() {
+            provider_changed = true;
+        }
+        if provider_changed {
+            let _ = self
+                .storage
+                .update_session_meta(sid, None, None, None, Some(None), None);
+        }
+    }
+
+    fn enqueue_deferred_dispatch_run(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if !self
+            .quest_ui
+            .deferred_dispatch_runs
+            .iter()
+            .any(|id| id == run_id)
+        {
+            self.quest_ui
+                .deferred_dispatch_runs
+                .push(run_id.to_string());
+        }
+        self.schedule_deferred_dispatch_retry(cx);
     }
 
     fn schedule_deferred_dispatch_retry(&mut self, cx: &mut Context<Self>) {
@@ -807,7 +2428,7 @@ impl SameAppView {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.quest_ui.deferred_retry_scheduled = false;
                     this.retry_deferred_quest_dispatches(cx);
@@ -824,10 +2445,252 @@ impl SameAppView {
         let pending_runs = std::mem::take(&mut self.quest_ui.deferred_dispatch_runs);
         for rid in pending_runs {
             self.dispatch_ready_quest_tasks(&rid, cx);
+            self.deliver_pending_member_instructions(&rid, cx);
             self.deliver_pending_leader_events(&rid, cx);
         }
         self.refresh_active_quest_state();
         cx.notify();
+    }
+
+    fn drain_next_pending_leader_instruction(
+        &mut self,
+        quest_id: &str,
+        leader_sid: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next_inst = match self.quest_ui.pending_leader_instructions.get_mut(leader_sid) {
+            Some(queue) if !queue.is_empty() => queue.remove(0),
+            _ => return false,
+        };
+        if self
+            .quest_ui
+            .pending_leader_instructions
+            .get(leader_sid)
+            .is_some_and(Vec::is_empty)
+        {
+            self.quest_ui.pending_leader_instructions.remove(leader_sid);
+        }
+        let Some(quest) = self.storage.get_quest(quest_id).ok().flatten() else {
+            return false;
+        };
+        if !self.dispatch_leader_user_instruction(&quest, &next_inst, cx) {
+            // Re-insert at front so a transient busy/admission failure never drops the instruction.
+            self.quest_ui
+                .pending_leader_instructions
+                .entry(leader_sid.to_string())
+                .or_default()
+                .insert(0, next_inst);
+            return false;
+        }
+        true
+    }
+
+    fn dispatch_leader_user_instruction(
+        &mut self,
+        quest: &same_core::Quest,
+        instruction: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(leader_sid) = quest.leader_session_id.clone() else {
+            return false;
+        };
+        if self.is_session_running(&leader_sid)
+            || self
+                .quest_ui
+                .in_flight_leader_events
+                .contains_key(&leader_sid)
+        {
+            return false;
+        }
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|p| p.id == quest.project_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let leader_session = self
+            .sessions
+            .iter()
+            .find(|s| s.id == leader_sid)
+            .cloned()
+            .or_else(|| {
+                self.storage
+                    .list_sessions(&project.id)
+                    .ok()
+                    .and_then(|ls| ls.into_iter().find(|s| s.id == leader_sid))
+            });
+        let Some(leader_session) = leader_session else {
+            return false;
+        };
+        let Some(provider) = self
+            .config
+            .find_provider(&leader_session.provider_id)
+            .filter(|p| p.enabled)
+            .cloned()
+        else {
+            return false;
+        };
+
+        let latest_plan = self
+            .storage
+            .get_latest_quest_plan(&quest.id, &project.id)
+            .ok()
+            .flatten();
+        let questions = self
+            .storage
+            .list_quest_questions(&quest.id, &project.id)
+            .unwrap_or_default();
+        let persisted_leader_wd = self
+            .storage
+            .get_session_workdir(&leader_sid)
+            .ok()
+            .flatten();
+        let leader_wd_read_only = persisted_leader_wd
+            .as_ref()
+            .is_some_and(|w| w.mode == WorkdirMode::ReadOnly);
+        let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
+            quest,
+            latest_plan.as_ref(),
+            &questions,
+            leader_wd_read_only,
+        );
+        let full_prompt = format!(
+            "{quest_ctx}\n\n[User Additional Instruction]\n{instruction}\n\n\
+             Respond to the user's instruction and coordinate party tasks within the approved plan (`party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`) or propose changes requiring explicit approval (`party_propose_member`, `quest_request_input`)."
+        );
+
+        let cwd = persisted_leader_wd
+            .as_ref()
+            .filter(|w| !w.path.is_empty())
+            .map(|w| PathBuf::from(&w.path))
+            .unwrap_or_else(|| PathBuf::from(&project.workdir));
+        let norm_workdir = simplify_path(&cwd.to_string_lossy());
+        let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
+        let external_session_id = self
+            .storage
+            .get_active_provider_session(&leader_sid, &provider.id, exec_key, &norm_workdir)
+            .ok()
+            .flatten()
+            .map(|ps| ps.external_session_id);
+        let fallback_handoff = external_session_id.as_ref().map(|_| full_prompt.clone());
+
+        let user_msg = Message {
+            id: Uuid::new_v4().to_string(),
+            session_id: leader_sid.clone(),
+            role: MessageRole::User,
+            content: instruction.to_string(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            provider_id: Some(provider.id.clone()),
+            model: leader_session.model.clone(),
+            created_at: Utc::now(),
+        };
+
+        let run_record_id = Uuid::new_v4().to_string();
+        let agent_run = AgentRun {
+            id: run_record_id.clone(),
+            session_id: leader_sid.clone(),
+            provider_session_id: None,
+            provider_id: provider.id.clone(),
+            model: leader_session.model.clone(),
+            status: AgentRunStatus::Running,
+            started_at: Utc::now(),
+            finished_at: None,
+            error: None,
+        };
+        self.active_runs.insert(
+            leader_sid.clone(),
+            parallel::ActiveRunInfo {
+                run_id: run_record_id.clone(),
+                provider_session_id: None,
+                exec_mode_key: exec_key.to_string(),
+                workdir: norm_workdir,
+            },
+        );
+        let mut draft = LiveDraft::new();
+        draft.exec_context = self.exec_label();
+        self.live_drafts.insert(leader_sid.clone(), draft);
+
+        let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+        let global_mem_enabled = self
+            .config
+            .memory
+            .is_global_enabled_for_project(&project.id);
+
+        let start_res = self.agent_manager.try_start_prompt(PromptRequest {
+            session_id: leader_sid.clone(),
+            external_session_id,
+            provider,
+            model: leader_session.model.clone(),
+            effort: leader_session.effort.clone(),
+            cwd,
+            prompt: full_prompt,
+            attachments: Vec::new(),
+            exec,
+            mode: ApprovalMode::Plan,
+            read_only: true,
+            fallback_handoff_prompt: fallback_handoff,
+            skill_delivery: None,
+            skill_sync: Some(same_agent::PromptSkillSync {
+                synchronizer: self.skills_ui.synchronizer.clone(),
+                project_id: Some(project.id.clone()),
+                resolution: same_core::skills::resolve_skills(
+                    Some(project.id.as_str()),
+                    &self.skills_ui.skills,
+                    &self.skills_ui.assignments,
+                    &self.skills_ui.external_skills,
+                ),
+                explicit_skills: Vec::new(),
+            }),
+            mcp_context: Some(same_agent::PromptMcpContext {
+                storage: self.storage.clone(),
+                db_path: self.paths.db_file.clone(),
+                workspace_id: Some(project.workspace_id.clone()),
+                project_id: Some(project.id.clone()),
+                quest_id: Some(quest.id.clone()),
+                native_mcp_enabled: true,
+                native_role: same_mcp::NativeMcpRole::PartyLeader,
+                allow_project_memory: proj_mem_enabled,
+                allow_personal_memory_read: global_mem_enabled,
+                allow_quest_planning_mutations: !leader_wd_read_only,
+                task_id: None,
+                attempt_id: None,
+                allow_task_reporting_in_read_only: false,
+            }),
+        });
+
+        match start_res {
+            Ok(()) => {
+                let _ = self.storage.append_message(&user_msg);
+                let _ = self.storage.insert_agent_run(&agent_run);
+                if self.selected_session_id.as_deref() == Some(leader_sid.as_str()) {
+                    self.messages.push(user_msg);
+                    cx.notify();
+                }
+                true
+            }
+            Err(err) => {
+                self.live_drafts.remove(&leader_sid);
+                self.active_runs.remove(&leader_sid);
+                let err_str = format!("{err:#}");
+                self.logs.push(format!(
+                    "[quest-runtime] failed to send user instruction to leader for quest '{}': {err_str}",
+                    quest.id
+                ));
+                if is_transient_admission_error(&err_str.to_lowercase()) {
+                    if let Ok(Some(run)) =
+                        self.storage.get_latest_quest_run(&quest.id, &project.id)
+                    {
+                        self.enqueue_deferred_dispatch_run(&run.id, cx);
+                    }
+                } else {
+                    self.note(NoteKind::Warning, err_str);
+                }
+                false
+            }
+        }
     }
 
     /// Delivers queued [`same_core::LeaderEvent`]s to the Quest's Party Leader session if it is
@@ -863,15 +2726,7 @@ impl SameAppView {
             .contains_key(&leader_sid);
         if self.is_session_running(&leader_sid) || in_flight_tracked {
             if !in_flight_tracked {
-                if !self
-                    .quest_ui
-                    .deferred_dispatch_runs
-                    .iter()
-                    .any(|id| id == &run.id)
-                {
-                    self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
-                }
-                self.schedule_deferred_dispatch_retry(cx);
+                self.enqueue_deferred_dispatch_run(&run.id, cx);
             }
             return;
         }
@@ -950,10 +2805,7 @@ impl SameAppView {
             id: Uuid::new_v4().to_string(),
             session_id: leader_sid.clone(),
             role: MessageRole::User,
-            content: format!(
-                "[Quest Runtime Update: {} event(s)]",
-                pending.len()
-            ),
+            content: format!("[Quest Runtime Update: {} event(s)]", pending.len()),
             thinking: None,
             tool_calls: Vec::new(),
             provider_id: Some(provider.id.clone()),
@@ -1055,15 +2907,7 @@ impl SameAppView {
                 let err_str = format!("{err:#}");
                 let lower = err_str.to_lowercase();
                 if is_transient_admission_error(&lower) {
-                    if !self
-                        .quest_ui
-                        .deferred_dispatch_runs
-                        .iter()
-                        .any(|id| id == &run.id)
-                    {
-                        self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
-                    }
-                    self.schedule_deferred_dispatch_retry(cx);
+                    self.enqueue_deferred_dispatch_run(&run.id, cx);
                 } else {
                     self.logs.push(format!(
                         "[quest-runtime] failed to deliver leader events for quest '{}': {err_str}",
@@ -1072,6 +2916,34 @@ impl SameAppView {
                 }
             }
         }
+    }
+
+    fn resolve_member_explicit_skills(
+        &self,
+        member: &PartyMemberRuntime,
+        project_id: &str,
+    ) -> Vec<(String, PathBuf)> {
+        if member.skills.is_empty() {
+            return Vec::new();
+        }
+        let catalog = self.storage.list_skills().unwrap_or_default();
+        let mut seen = HashSet::new();
+        member
+            .skills
+            .iter()
+            .filter_map(|req_name| {
+                catalog
+                    .iter()
+                    .find(|s| {
+                        s.enabled
+                            && (s.project_id.is_none()
+                                || s.project_id.as_deref() == Some(project_id))
+                            && s.name.eq_ignore_ascii_case(req_name.trim())
+                    })
+                    .filter(|s| seen.insert(s.name.to_lowercase()))
+                    .map(|s| (s.name.clone(), PathBuf::from(&s.path).join("SKILL.md")))
+            })
+            .collect()
     }
 
     fn quest_exec_pref_for_project(
@@ -1102,7 +2974,7 @@ impl SameAppView {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "Approved provider '{}' for member '{}' is disabled or unavailable; re-enable it or approve a revised plan.",
+                        "Approved provider '{}' for member '{}' is disabled or unavailable; re-enable it or override the member's provider.",
                         pid, member.name
                     )
                 });
@@ -1156,4 +3028,132 @@ fn sanitize_git_branch_segment(raw: &str, fallback: &str) -> String {
 #[allow(dead_code)]
 fn _path_exists(p: &str) -> bool {
     Path::new(p).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_refresh_and_dynamic_dispatch_tool_matchers_cover_leader_mcp_tools() {
+        for tool in [
+            "same__task_create",
+            "mcp__same__task_update",
+            "task_cancel",
+            "party_send_message",
+        ] {
+            assert!(is_quest_live_refresh_tool(tool), "refresh expected for {tool}");
+            assert!(
+                is_dynamic_runtime_dispatch_tool(tool),
+                "dispatch expected for {tool}"
+            );
+        }
+        assert!(is_quest_live_refresh_tool("same__party_propose_member"));
+        assert!(!is_dynamic_runtime_dispatch_tool("same__party_propose_member"));
+        assert!(is_quest_live_refresh_tool("quest_submit_evaluation"));
+        assert!(!is_dynamic_runtime_dispatch_tool("quest_submit_evaluation"));
+        assert!(!is_quest_live_refresh_tool("Read"));
+        assert!(!is_dynamic_runtime_dispatch_tool("Bash"));
+    }
+
+    #[test]
+    fn quota_recovery_guidance_supports_ja_and_en() {
+        let ja = format_quota_recovery_guidance(
+            Language::Ja,
+            "t2",
+            "Backend Dev",
+            "429 Too Many Requests",
+        );
+        assert!(ja.contains("t2"));
+        assert!(ja.contains("Backend Dev"));
+        assert!(ja.contains("一時停止"));
+        assert!(ja.contains("429 Too Many Requests"));
+
+        let en = format_quota_recovery_guidance(
+            Language::En,
+            "t2",
+            "Backend Dev",
+            "RESOURCE_EXHAUSTED",
+        );
+        assert!(en.contains("t2"));
+        assert!(en.contains("Backend Dev"));
+        assert!(en.contains("safely paused"));
+        assert!(en.contains("RESOURCE_EXHAUSTED"));
+    }
+
+    #[test]
+    fn sanitize_git_branch_segment_produces_safe_slugs() {
+        assert_eq!(sanitize_git_branch_segment("Backend Dev #1", "fb"), "backend-dev-1");
+        assert_eq!(sanitize_git_branch_segment("!!!", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn inspect_member_worktree_summary_reports_commits_diff_and_dirty_state() {
+        let dir = std::env::temp_dir().join(format!("same-rt-wt-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&dir, &["init"]);
+        run_git(&dir, &["config", "user.email", "same@example.com"]);
+        run_git(&dir, &["config", "user.name", "SAME Test"]);
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-m", "initial"]);
+        let base_sha = current_head_commit(&dir).unwrap();
+
+        let wt_dir = dir.parent().unwrap().join(format!("same-rt-wt-branch-{}", Uuid::new_v4()));
+        let wt_info = create_worktree(&dir, &wt_dir, "quest-member-test", Some(&base_sha)).unwrap();
+
+        std::fs::write(wt_info.path.join("feature.txt"), "hello world\n").unwrap();
+        run_git(&wt_info.path, &["add", "feature.txt"]);
+        run_git(&wt_info.path, &["commit", "-m", "add feature"]);
+
+        let member = PartyMemberRuntime {
+            id: "m1".to_string(),
+            run_id: "r1".to_string(),
+            quest_id: "q1".to_string(),
+            planned_member_id: "dev".to_string(),
+            name: "Dev".to_string(),
+            role: "Developer".to_string(),
+            description: String::new(),
+            provider_id: Some("claude".to_string()),
+            model: None,
+            skills: Vec::new(),
+            approval_mode: Some(ApprovalMode::AcceptEdits),
+            constraints: Vec::new(),
+            session_id: Some("s1".to_string()),
+            workdir_path: Some(wt_info.path.to_string_lossy().to_string()),
+            branch_name: wt_info.branch.clone(),
+            is_worktree: true,
+            current_task_id: None,
+            current_attempt_id: None,
+            status: same_core::PartyMemberStatus::Idle,
+            updated_at: Utc::now(),
+        };
+
+        let clean_summary = inspect_member_worktree_summary(&member, Some(&base_sha)).unwrap();
+        assert_eq!(clean_summary.branch, "quest-member-test");
+        assert!(!clean_summary.is_dirty);
+        assert_eq!(clean_summary.ahead_commits, 1);
+        assert!(clean_summary.diff_stat.contains("feature.txt"));
+
+        std::fs::write(wt_info.path.join("scratch.txt"), "uncommitted\n").unwrap();
+        let dirty_summary = inspect_member_worktree_summary(&member, Some(&base_sha)).unwrap();
+        assert!(dirty_summary.is_dirty);
+        assert_eq!(dirty_summary.ahead_commits, 1);
+
+        let _ = same_core::remove_worktree(&dir, &wt_info.path, true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

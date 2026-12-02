@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// The periods offered, in days (1 = today).
-const PERIODS: [u32; 3] = [1, 7, 30];
+pub(super) const PERIODS: [u32; 3] = [1, 7, 30];
 pub(super) const DEFAULT_STATS_DAYS: u32 = 7;
 const CHART_HEIGHT: f32 = 160.0;
 /// Models listed by name; the rest fold into one "Other" row.
@@ -75,7 +75,7 @@ pub(super) fn fmt_tokens(n: u64) -> String {
     }
 }
 
-fn period_label(days: u32, lang: Language) -> String {
+pub(super) fn period_label(days: u32, lang: Language) -> String {
     match (days, lang) {
         (1, _) => t(lang, "今日", "Today").to_string(),
         (d, Language::Ja) => format!("{d}日間"),
@@ -92,7 +92,7 @@ struct Series<'a> {
 
 impl SameAppView {
     /// The counted figure: everything, or without prompt-cache tokens.
-    fn stats_metric(&self, c: &TokenCounts) -> u64 {
+    pub(super) fn stats_metric(&self, c: &TokenCounts) -> u64 {
         if self.stats_include_cache {
             c.total()
         } else {

@@ -121,6 +121,17 @@ impl SameAppView {
         self.refresh_memory_state_with_query(&query);
     }
 
+    /// Opens Settings → Memory directly filtered to pending `Proposed` Project Memory items
+    /// for `project_id` (used after Quest Clear / QuestExtracted consolidation).
+    pub(super) fn open_project_pending_memory(&mut self, project_id: &str) {
+        self.memory_ui.viewing_project_id = Some(project_id.to_string());
+        self.memory_ui.scope_filter = MemoryScope::Project;
+        self.memory_ui.status_filter = MemoryStatus::Proposed;
+        self.memory_ui.category_filter = None;
+        self.memory_ui.last_search_query.clear();
+        self.open_settings(SettingsSection::Memory);
+    }
+
     /// Refreshes the memory list and pending proposal counter without resetting
     /// an active Create/Edit/EditProposal form.
     pub(super) fn refresh_memory_list_preserving_mode(&mut self) {
@@ -284,7 +295,7 @@ impl SameAppView {
         cx.notify();
     }
 
-    fn resolve_consolidation_provider(&self) -> Result<(ProviderConfig, Option<String>), String> {
+    pub(super) fn resolve_consolidation_provider(&self) -> Result<(ProviderConfig, Option<String>), String> {
         let lang = self.config.language;
         let provider = if let Some(explicit_id) = self
             .config
@@ -341,7 +352,7 @@ impl SameAppView {
         Ok((provider, model))
     }
 
-    fn exec_pref_for_project(&self, project_id: &str) -> (ExecPreference, PathBuf) {
+    pub(super) fn exec_pref_for_project(&self, project_id: &str) -> (ExecPreference, PathBuf) {
         let workdir_str = self
             .projects
             .iter()
