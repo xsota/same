@@ -677,33 +677,34 @@ fn memory_consolidation_prompt_parse_apply_dedup_and_cursor() -> Result<()> {
     storage.append_message(&m_user)?;
     storage.append_message(&m_asst)?;
 
-    // Session prompt redacts secrets and excludes thinking.
-    let prompt = same_core::build_session_consolidation_prompt(
+    // Session prompt redacts secrets, excludes thinking, and returns exact last included ID.
+    let (prompt, included_last_id) = same_core::build_session_consolidation_prompt(
         &[m_user.clone(), m_asst.clone()],
         std::slice::from_ref(&existing_p1),
         same_core::Language::En,
     )
     .expect("session prompt");
+    assert_eq!(included_last_id, m_asst.id);
     assert!(!prompt.contains("sk-1234567890abcdef1234567890abcdef"));
     assert!(!prompt.contains("secret internal thinking"));
     assert!(prompt.contains(&existing_p1.id));
 
-    // Parse fenced JSON with new, update, contradiction, and cross-project target (which must be skipped!).
+    // Parse fenced JSON with new, update, cross-project contradiction, and targetless update (must be rejected!).
     let raw_ai = format!(
-        "Here are the extracted proposals:\n```json\n{{\n  \"summary\": \"Extracted WAL decision\",\n  \"proposals\": [\n    {{\n      \"kind\": \"new\",\n      \"category\": \"decision\",\n      \"title\": \"Enable SQLite WAL\",\n      \"content\": \"WAL mode is required for concurrent MCP Gateway reads (never store sk-1234567890abcdef1234567890abcdef).\",\n      \"tags\": [\"sqlite\", \"wal\"],\n      \"pinned\": true,\n      \"rationale\": \"Agreed by user in design chat\"\n    }},\n    {{\n      \"kind\": \"update\",\n      \"category\": \"tech_stack\",\n      \"title\": \"Database choice (WAL)\",\n      \"content\": \"Using SQLite with WAL mode enabled.\",\n      \"tags\": [\"db\", \"sqlite\"],\n      \"target_memory_id\": \"{}\",\n      \"expected_revision\": 1,\n      \"rationale\": \"Updated with WAL requirement\"\n    }},\n    {{\n      \"kind\": \"contradiction\",\n      \"category\": \"rule\",\n      \"title\": \"Cross-project hijack\",\n      \"content\": \"Should be skipped by project boundary\",\n      \"target_memory_id\": \"{}\",\n      \"expected_revision\": 1,\n      \"rationale\": \"Foreign target\"\n    }}\n  ]\n}}\n```",
+        "Here are the extracted proposals:\n```json\n{{\n  \"summary\": \"Extracted WAL decision\",\n  \"proposals\": [\n    {{\n      \"kind\": \"new\",\n      \"category\": \"decision\",\n      \"title\": \"Enable SQLite WAL\",\n      \"content\": \"WAL mode is required for concurrent MCP Gateway reads (never store sk-1234567890abcdef1234567890abcdef).\",\n      \"tags\": [\"sqlite\", \"wal\"],\n      \"pinned\": true,\n      \"rationale\": \"Agreed by user in design chat\"\n    }},\n    {{\n      \"kind\": \"update\",\n      \"category\": \"tech_stack\",\n      \"title\": \"Database choice (WAL)\",\n      \"content\": \"Using SQLite with WAL mode enabled.\",\n      \"tags\": [\"db\", \"sqlite\"],\n      \"target_memory_id\": \"{}\",\n      \"expected_revision\": 1,\n      \"rationale\": \"Updated with WAL requirement\"\n    }},\n    {{\n      \"kind\": \"contradiction\",\n      \"category\": \"rule\",\n      \"title\": \"Cross-project hijack\",\n      \"content\": \"Should be skipped by project boundary\",\n      \"target_memory_id\": \"{}\",\n      \"expected_revision\": 1,\n      \"rationale\": \"Foreign target\"\n    }},\n    {{\n      \"kind\": \"update\",\n      \"category\": \"rule\",\n      \"title\": \"Targetless update\",\n      \"content\": \"Must be rejected instead of inserted as new\",\n      \"rationale\": \"Missing target_memory_id\"\n    }}\n  ]\n}}\n```",
         existing_p1.id, existing_p2.id
     );
 
     let plan = same_core::parse_consolidation_output(&raw_ai)?;
-    assert_eq!(plan.proposals.len(), 3);
+    assert_eq!(plan.proposals.len(), 4);
     assert!(!plan.proposals[0]
         .content
         .contains("sk-1234567890abcdef1234567890abcdef"));
 
-    // Apply plan -> 2 proposals created (new + update), 1 cross-project conflict skipped.
+    // Apply plan -> 2 proposals created (new + update), 2 conflicts skipped (cross-project + targetless update).
     let report = same_core::apply_consolidation_plan(&storage, &p1, Some(&s1.id), &plan)?;
     assert_eq!(report.created_ids.len(), 2);
-    assert_eq!(report.skipped_conflicts, 1);
+    assert_eq!(report.skipped_conflicts, 2);
     assert_eq!(report.skipped_duplicates, 0);
 
     // Re-applying the same plan deduplicates against existing pending proposals.

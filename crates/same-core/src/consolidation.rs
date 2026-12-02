@@ -119,13 +119,17 @@ pub struct ConsolidationApplyReport {
     pub summary: String,
 }
 
-/// Builds a read-only, tool-free prompt for extracting durable project memories
-/// from unsynced session messages while reconciling against existing active memories.
+/// Builds a read-only prompt for extracting durable project memories from
+/// unsynced session messages while reconciling against existing active memories.
+///
+/// Processes messages **oldest-first** within [`MAX_SESSION_CONSOLIDATION_TOKENS`]
+/// and returns `(prompt, included_last_message_id)` so the caller advances the
+/// consolidation cursor only to the last message actually included in this batch.
 pub fn build_session_consolidation_prompt(
     messages: &[Message],
     existing_memories: &[MemoryItem],
     language: Language,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let meaningful: Vec<&Message> = messages
         .iter()
         .filter(|m| {
@@ -180,9 +184,9 @@ pub fn build_session_consolidation_prompt(
 
     prompt.push_str("<session_transcript untrusted_data=\"true\">\n");
     let mut used_tokens = 0usize;
-    let mut selected_lines: Vec<String> = Vec::new();
-    // Walk newest-first so we always preserve the most recent decisions within budget.
-    for msg in meaningful.iter().rev() {
+    let mut last_included_id: Option<String> = None;
+    // Process oldest-first so bounded batches never permanently skip earlier unsynced messages.
+    for msg in meaningful {
         let role = match msg.role {
             MessageRole::User => "USER",
             MessageRole::Assistant => "ASSISTANT",
@@ -192,18 +196,15 @@ pub fn build_session_consolidation_prompt(
         let excerpt = truncate_chars(&clean, 1_600);
         let entry = format!("[{role}]\n{excerpt}\n\n");
         let tokens = ContextManager::estimate_tokens(&entry);
-        if used_tokens + tokens > MAX_SESSION_CONSOLIDATION_TOKENS && !selected_lines.is_empty() {
+        if used_tokens + tokens > MAX_SESSION_CONSOLIDATION_TOKENS && last_included_id.is_some() {
             break;
         }
         used_tokens += tokens;
-        selected_lines.push(entry);
-    }
-    selected_lines.reverse();
-    for line in selected_lines {
-        prompt.push_str(&line);
+        prompt.push_str(&entry);
+        last_included_id = Some(msg.id.clone());
     }
     prompt.push_str("</session_transcript>\n");
-    Some(prompt)
+    Some((prompt, last_included_id?))
 }
 
 /// Builds a read-only, tool-free prompt for reviewing existing active Project Memories
@@ -461,7 +462,13 @@ pub fn apply_consolidation_plan(
         let target_id = if draft.kind == ConsolidationKind::New {
             None
         } else {
-            draft.target_memory_id.clone()
+            let Some(tid) = draft.target_memory_id.clone() else {
+                // Reject update/merge/contradiction proposals missing a target ID
+                // rather than silently creating a duplicate standalone memory.
+                report.skipped_conflicts += 1;
+                continue;
+            };
+            Some(tid)
         };
         let dedup_key = (clean_title.to_lowercase(), target_id.clone());
         if !pending_keys.insert(dedup_key) {
@@ -474,12 +481,26 @@ pub fn apply_consolidation_plan(
             ConsolidationKind::New => {}
             ConsolidationKind::Update => note_parts.push("[Update]".to_string()),
             ConsolidationKind::Merge => {
-                if draft.duplicate_memory_ids.is_empty() {
-                    note_parts.push("[Merge]".to_string());
+                // Validate duplicate IDs belong to this project and are active before displaying.
+                let valid_dups: Vec<String> = draft
+                    .duplicate_memory_ids
+                    .iter()
+                    .filter(|did| Some(did.as_str()) != target_id.as_deref())
+                    .filter(|did| {
+                        storage
+                            .get_memory_scoped(did, Some(project_id), false)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| m.status == MemoryStatus::Active)
+                    })
+                    .cloned()
+                    .collect();
+                if valid_dups.is_empty() {
+                    note_parts.push("[Merge update]".to_string());
                 } else {
                     note_parts.push(format!(
-                        "[Merge duplicates: {}]",
-                        draft.duplicate_memory_ids.join(", ")
+                        "[Merge update — after approving, archive duplicate(s): {}]",
+                        valid_dups.join(", ")
                     ));
                 }
             }

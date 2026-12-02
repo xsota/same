@@ -277,21 +277,52 @@ impl SameAppView {
         cx.notify();
     }
 
-    fn resolve_consolidation_provider(&self) -> Option<(ProviderConfig, Option<String>)> {
-        let wanted_id = self
+    fn resolve_consolidation_provider(&self) -> Result<(ProviderConfig, Option<String>), String> {
+        let lang = self.config.language;
+        let provider = if let Some(explicit_id) = self
             .config
             .memory
             .consolidation_provider_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.config.default_provider_id);
-        let provider = self
-            .config
-            .providers
-            .iter()
-            .find(|p| p.enabled && p.id == wanted_id)
-            .or_else(|| self.config.providers.iter().find(|p| p.enabled))?
-            .clone();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match self
+                .config
+                .providers
+                .iter()
+                .find(|p| p.enabled && p.id == explicit_id)
+            {
+                Some(p) => p.clone(),
+                None => {
+                    return Err(match lang {
+                        Language::Ja => format!(
+                            "メモリー整理用に指定されたプロバイダ '{}' は無効または削除されています。設定 → メモリーから整理用プロバイダを再選択してください。",
+                            explicit_id
+                        ),
+                        Language::En => format!(
+                            "Configured consolidation provider '{}' is disabled or missing. Please select a replacement in Settings → Memory.",
+                            explicit_id
+                        ),
+                    });
+                }
+            }
+        } else {
+            self.config
+                .providers
+                .iter()
+                .find(|p| p.enabled && p.id == self.config.default_provider_id)
+                .or_else(|| self.config.providers.iter().find(|p| p.enabled))
+                .cloned()
+                .ok_or_else(|| {
+                    t(
+                        lang,
+                        "有効な AI プロバイダが設定されていません。",
+                        "No enabled AI provider is configured.",
+                    )
+                    .to_string()
+                })?
+        };
         let model = self
             .config
             .memory
@@ -300,7 +331,23 @@ impl SameAppView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        Some((provider, model))
+        Ok((provider, model))
+    }
+
+    fn exec_pref_for_project(&self, project_id: &str) -> (ExecPreference, PathBuf) {
+        let workdir_str = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.workdir.as_str())
+            .unwrap_or(".");
+        let mode = self.config.exec_mode_for(workdir_str);
+        let pref = match mode {
+            ExecMode::Auto => ExecPreference::Auto,
+            ExecMode::Host => ExecPreference::Host,
+            ExecMode::Wsl => ExecPreference::Wsl,
+        };
+        (pref, PathBuf::from(workdir_str))
     }
 
     pub(super) fn start_session_consolidation(
@@ -313,16 +360,12 @@ impl SameAppView {
         if self.memory_ui.consolidating {
             return;
         }
-        let Some((provider, model)) = self.resolve_consolidation_provider() else {
-            self.note(
-                NoteKind::Warning,
-                t(
-                    lang,
-                    "有効な AI プロバイダが設定されていません。",
-                    "No enabled AI provider is configured.",
-                ),
-            );
-            return;
+        let (provider, model) = match self.resolve_consolidation_provider() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.note(NoteKind::Warning, msg);
+                return;
+            }
         };
         self.memory_ui.consolidating = true;
         self.memory_ui.consolidation_request_id =
@@ -330,13 +373,7 @@ impl SameAppView {
         let request_id = self.memory_ui.consolidation_request_id;
         let storage = self.storage.clone();
         let tx = self.ui_tx.clone();
-        let exec = self.exec_pref();
-        let project_workdir = self
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| PathBuf::from(&p.workdir))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let (exec, project_workdir) = self.exec_pref_for_project(&project_id);
 
         self.rt.spawn(async move {
             let target = same_agent::exec::resolve_target(exec, &project_workdir).await;
@@ -364,16 +401,12 @@ impl SameAppView {
         if self.memory_ui.consolidating {
             return;
         }
-        let Some((provider, model)) = self.resolve_consolidation_provider() else {
-            self.note(
-                NoteKind::Warning,
-                t(
-                    lang,
-                    "有効な AI プロバイダが設定されていません。",
-                    "No enabled AI provider is configured.",
-                ),
-            );
-            return;
+        let (provider, model) = match self.resolve_consolidation_provider() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.note(NoteKind::Warning, msg);
+                return;
+            }
         };
         self.memory_ui.consolidating = true;
         self.memory_ui.consolidation_request_id =
@@ -381,13 +414,7 @@ impl SameAppView {
         let request_id = self.memory_ui.consolidation_request_id;
         let storage = self.storage.clone();
         let tx = self.ui_tx.clone();
-        let exec = self.exec_pref();
-        let project_workdir = self
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| PathBuf::from(&p.workdir))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let (exec, project_workdir) = self.exec_pref_for_project(&project_id);
 
         self.rt.spawn(async move {
             let target = same_agent::exec::resolve_target(exec, &project_workdir).await;

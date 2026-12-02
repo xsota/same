@@ -1,8 +1,8 @@
-//! Isolated, read-only, tool-free Memory Consolidation runner for Phase 2.
+//! Isolated, read-only / tool-restricted Memory Consolidation runner for Phase 2.
 //!
-//! Supports both session-level knowledge extraction (incremental via cursor)
-//! and project-wide memory deduplication / contradiction checks using any
-//! configured provider and optional model override.
+//! Supports both session-level knowledge extraction (incremental via cursor,
+//! honoring Fresh handoff cutoffs) and project-wide memory deduplication /
+//! contradiction checks using any configured provider and optional model override.
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -51,29 +51,42 @@ pub async fn consolidate_session(
     let pid = project_id.to_string();
     let sid = session_id.to_string();
 
-    let (unsynced_messages, existing_memories, last_message_id) = {
+    let (unsynced_messages, existing_memories) = {
         let storage = storage.clone();
         let pid = pid.clone();
         let sid = sid.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
             let all_msgs = storage.list_messages(&sid)?;
+            let session = storage.get_session(&sid)?;
+            // 1. Honor the session's persisted Fresh history cutoff first so pre-Fresh
+            //    messages are NEVER disclosed during consolidation.
+            let post_fresh_slice: &[same_core::Message] = match session
+                .as_ref()
+                .and_then(|s| s.handoff_cutoff_message_id.as_deref())
+            {
+                Some(cutoff_id) => match all_msgs.iter().position(|m| m.id == cutoff_id) {
+                    Some(pos) => &all_msgs[pos + 1..],
+                    None => &all_msgs,
+                },
+                None => &all_msgs,
+            };
+            // 2. Apply incremental consolidation cursor only if it falls after the Fresh cutoff.
             let cursor = storage.get_last_session_consolidation_cursor(&pid, &sid)?;
             let slice = match cursor.as_deref() {
-                Some(cid) => match all_msgs.iter().position(|m| m.id == cid) {
-                    Some(pos) => all_msgs[pos + 1..].to_vec(),
-                    None => all_msgs,
+                Some(cid) => match post_fresh_slice.iter().position(|m| m.id == cid) {
+                    Some(pos) => post_fresh_slice[pos + 1..].to_vec(),
+                    None => post_fresh_slice.to_vec(),
                 },
-                None => all_msgs,
+                None => post_fresh_slice.to_vec(),
             };
-            let last_id = slice.last().map(|m| m.id.clone());
             let existing =
                 storage.list_memories_for_injection(MemoryScope::Project, Some(&pid), 100)?;
-            Ok((slice, existing, last_id))
+            Ok((slice, existing))
         })
         .await??
     };
 
-    let Some(prompt) =
+    let Some((prompt, included_last_message_id)) =
         build_session_consolidation_prompt(&unsynced_messages, &existing_memories, language)
     else {
         return Ok(ConsolidationOutcome {
@@ -88,6 +101,7 @@ pub async fn consolidate_session(
             nothing_to_process: true,
         });
     };
+    let last_message_id = Some(included_last_message_id);
 
     let raw_res = run_isolated_oneshot(provider, model.as_deref(), target, &prompt).await;
     let raw = match raw_res {
@@ -300,7 +314,7 @@ async fn apply_and_record(
             error: None,
             created_at: Utc::now(),
         };
-        let _ = storage.insert_consolidation_run(&run);
+        storage.insert_consolidation_run(&run)?;
         Ok(report)
     })
     .await?
@@ -335,27 +349,37 @@ async fn run_isolated_oneshot(
     prompt: &str,
 ) -> Result<String> {
     let isolated_dir = create_isolated_consolidation_dir()?;
-    let fut = async {
-        match provider.kind {
-            ProviderKind::ClaudeCli => {
-                run_claude_oneshot(provider, model, target, &isolated_dir, prompt).await
-            }
-            ProviderKind::CodexCli => {
-                run_codex_oneshot(provider, model, target, &isolated_dir, prompt).await
-            }
-            ProviderKind::Acp => {
-                run_acp_oneshot(provider, model, target, &isolated_dir, prompt).await
-            }
+    let res = match provider.kind {
+        ProviderKind::ClaudeCli => tokio::time::timeout(
+            CONSOLIDATION_TIMEOUT,
+            run_claude_oneshot(provider, model, target, &isolated_dir, prompt),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Memory consolidation timed out after {}s",
+                CONSOLIDATION_TIMEOUT.as_secs()
+            )
+        })?,
+        ProviderKind::CodexCli => tokio::time::timeout(
+            CONSOLIDATION_TIMEOUT,
+            run_codex_oneshot(provider, model, target, &isolated_dir, prompt),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Memory consolidation timed out after {}s",
+                CONSOLIDATION_TIMEOUT.as_secs()
+            )
+        })?,
+        // ACP manages its own internal timeout so `client.shutdown().await` always
+        // terminates the child process and releases its reader tasks on timeout.
+        ProviderKind::Acp => {
+            run_acp_oneshot(provider, model, target, &isolated_dir, prompt).await
         }
     };
-    let res = tokio::time::timeout(CONSOLIDATION_TIMEOUT, fut).await;
     let _ = std::fs::remove_dir_all(&isolated_dir);
-    res.map_err(|_| {
-        anyhow!(
-            "Memory consolidation timed out after {}s",
-            CONSOLIDATION_TIMEOUT.as_secs()
-        )
-    })?
+    res
 }
 
 fn create_isolated_consolidation_dir() -> Result<PathBuf> {
@@ -384,6 +408,8 @@ async fn run_claude_oneshot(
         "text".to_string(),
         "--permission-mode".to_string(),
         "plan".to_string(),
+        "--tools".to_string(),
+        String::new(),
         "--mcp-config".to_string(),
         r#"{"mcpServers":{}}"#.to_string(),
         "--strict-mcp-config".to_string(),
@@ -430,6 +456,8 @@ async fn run_codex_oneshot(
         "--sandbox".to_string(),
         "read-only".to_string(),
         "--skip-git-repo-check".to_string(),
+        "-c".to_string(),
+        "features.shell_tool=false".to_string(),
     ]);
     if let Some(m) = model {
         args.push("-m".to_string());
@@ -479,16 +507,42 @@ async fn run_acp_oneshot(
     })
     .await?;
 
-    let session = match client.new_session(cwd).await {
-        Ok(s) => s,
-        Err(e) => {
+    let deadline = tokio::time::Instant::now() + CONSOLIDATION_TIMEOUT;
+    let session = match tokio::time::timeout_at(deadline, client.new_session(cwd)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             client.shutdown().await;
             return Err(e);
+        }
+        Err(_) => {
+            client.shutdown().await;
+            bail!(
+                "Memory consolidation timed out after {}s",
+                CONSOLIDATION_TIMEOUT.as_secs()
+            );
         }
     };
 
     if let Some(m) = model {
-        let _ = client.set_model(&session.session_id, None, m).await;
+        let set_res = tokio::time::timeout_at(
+            deadline,
+            client.set_model(&session.session_id, session.model_state.as_ref(), m),
+        )
+        .await;
+        match set_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                client.shutdown().await;
+                return Err(e).with_context(|| format!("Failed to select ACP model '{m}'"));
+            }
+            Err(_) => {
+                client.shutdown().await;
+                bail!(
+                    "Memory consolidation timed out after {}s while selecting model '{m}'",
+                    CONSOLIDATION_TIMEOUT.as_secs()
+                );
+            }
+        }
     }
 
     let collector = tokio::spawn(async move {
@@ -505,13 +559,28 @@ async fn run_acp_oneshot(
         buf
     });
 
-    let prompt_res = client.prompt(&session.session_id, prompt).await;
+    let prompt_res =
+        tokio::time::timeout_at(deadline, client.prompt(&session.session_id, prompt)).await;
     client.shutdown().await;
-    let text = collector.await.unwrap_or_default();
-    if let Err(e) = prompt_res {
-        if text.trim().is_empty() {
-            return Err(e);
+    match prompt_res {
+        Ok(Ok(_)) => {
+            let text = collector.await.unwrap_or_default();
+            Ok(text.trim().to_string())
+        }
+        Ok(Err(e)) => {
+            let text = collector.await.unwrap_or_default();
+            if text.trim().is_empty() {
+                Err(e)
+            } else {
+                Ok(text.trim().to_string())
+            }
+        }
+        Err(_) => {
+            collector.abort();
+            bail!(
+                "Memory consolidation timed out after {}s",
+                CONSOLIDATION_TIMEOUT.as_secs()
+            );
         }
     }
-    Ok(text.trim().to_string())
 }
