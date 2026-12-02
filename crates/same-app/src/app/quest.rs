@@ -140,10 +140,49 @@ impl SameAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Session> {
-        let (provider_id, model, effort) = self
+        let (mut provider_id, mut model, mut effort) = self
             .current_session()
             .map(|s| (s.provider_id.clone(), s.model.clone(), s.effort.clone()))
             .unwrap_or_else(|| (self.config.default_provider_id.clone(), None, None));
+        let is_planning_compatible = |id: &str| {
+            self.config
+                .find_provider(id)
+                .is_some_and(|p| same_agent::AgentManager::capabilities_for(p.kind).supports_read_only)
+        };
+        if !is_planning_compatible(&provider_id) {
+            let lang = self.config.language;
+            if let Some(fallback) = self
+                .config
+                .providers
+                .iter()
+                .find(|p| p.enabled && same_agent::AgentManager::capabilities_for(p.kind).supports_read_only)
+            {
+                provider_id = fallback.id.clone();
+                model = None;
+                effort = None;
+                self.note(
+                    NoteKind::Info,
+                    format!(
+                        "{}: {}",
+                        t(
+                            lang,
+                            "計画策定に対応したプロバイダへ自動切替しました",
+                            "Switched Party Leader to a planning-compatible provider",
+                        ),
+                        fallback.name
+                    ),
+                );
+            } else {
+                self.note(
+                    NoteKind::Warning,
+                    t(
+                        lang,
+                        "現在のプロバイダは計画策定（Read Only / Plan モード）に非対応の可能性があります。設定で対応プロバイダを有効にしてください。",
+                        "The selected provider may not support planning (Read Only / Plan mode). Switch to a compatible provider in settings.",
+                    ),
+                );
+            }
+        }
         let title = format!("Leader: {}", quest.title);
         match self.storage.create_session(
             pid,
@@ -333,6 +372,21 @@ impl SameAppView {
         let Some(quest) = self.quests.iter().find(|q| q.id == quest_id).cloned() else {
             return;
         };
+        let any_quest_session_running = self
+            .sessions
+            .iter()
+            .any(|s| s.quest_id.as_deref() == Some(quest_id) && self.is_session_running(&s.id));
+        if any_quest_session_running {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "このクエストで実行中のセッションが終了してから Leader を交代してください",
+                    "Stop all running sessions in this Quest before handing over the Party Leader",
+                ),
+            );
+            return;
+        }
         let inherited_workdir = quest.leader_session_id.as_deref().and_then(|old_lid| {
             self.session_workdirs
                 .get(old_lid)
@@ -585,6 +639,10 @@ impl SameAppView {
         };
 
         let qid_handover = quest.id.clone();
+        let any_quest_session_running = self
+            .sessions
+            .iter()
+            .any(|s| s.quest_id.as_deref() == Some(qid) && self.is_session_running(&s.id));
 
         let mut panel = div()
             .v_flex()
@@ -709,7 +767,7 @@ impl SameAppView {
                                 Button::new("quest-handover-leader-btn")
                                     .xsmall()
                                     .ghost()
-                                    .disabled(running)
+                                    .disabled(running || any_quest_session_running)
                                     .label(t(lang, "Leader 交代", "Handover Leader"))
                                     .tooltip(t(
                                         lang,

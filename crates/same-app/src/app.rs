@@ -2513,6 +2513,8 @@ impl SameAppView {
                     self.scroll_feed_to_end();
                 }
             }
+        } else {
+            self.refresh_active_quest_state();
         }
     }
 
