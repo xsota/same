@@ -1,0 +1,517 @@
+//! Isolated, read-only, tool-free Memory Consolidation runner for Phase 2.
+//!
+//! Supports both session-level knowledge extraction (incremental via cursor)
+//! and project-wide memory deduplication / contradiction checks using any
+//! configured provider and optional model override.
+
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::Utc;
+use same_acp::exec::{build_command, ExecTarget};
+use same_acp::{AcpClient, AcpClientConfig, AcpEvent, SessionUpdate};
+use same_core::{
+    apply_consolidation_plan, build_project_consolidation_prompt,
+    build_session_consolidation_prompt, parse_consolidation_output, ConsolidationApplyReport,
+    ConsolidationRunRecord, ContextManager, Language, MemoryScope, ProviderConfig, ProviderKind,
+    Storage,
+};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+const CONSOLIDATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone)]
+pub struct ConsolidationOutcome {
+    pub project_id: String,
+    pub session_id: Option<String>,
+    pub provider_id: String,
+    pub model: Option<String>,
+    pub proposals_created: usize,
+    pub skipped_duplicates: usize,
+    pub skipped_conflicts: usize,
+    pub summary: String,
+    pub nothing_to_process: bool,
+}
+
+/// Extracts durable Project Memory proposals from unsynced messages in `session_id`.
+/// All created proposals are saved as `Pending` / `Proposed` for explicit user review.
+pub async fn consolidate_session(
+    storage: Arc<Storage>,
+    provider: &ProviderConfig,
+    model_override: Option<&str>,
+    target: &ExecTarget,
+    project_id: &str,
+    session_id: &str,
+    language: Language,
+) -> Result<ConsolidationOutcome> {
+    let model = resolve_model_override(provider, model_override);
+    let pid = project_id.to_string();
+    let sid = session_id.to_string();
+
+    let (unsynced_messages, existing_memories, last_message_id) = {
+        let storage = storage.clone();
+        let pid = pid.clone();
+        let sid = sid.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let all_msgs = storage.list_messages(&sid)?;
+            let cursor = storage.get_last_session_consolidation_cursor(&pid, &sid)?;
+            let slice = match cursor.as_deref() {
+                Some(cid) => match all_msgs.iter().position(|m| m.id == cid) {
+                    Some(pos) => all_msgs[pos + 1..].to_vec(),
+                    None => all_msgs,
+                },
+                None => all_msgs,
+            };
+            let last_id = slice.last().map(|m| m.id.clone());
+            let existing =
+                storage.list_memories_for_injection(MemoryScope::Project, Some(&pid), 100)?;
+            Ok((slice, existing, last_id))
+        })
+        .await??
+    };
+
+    let Some(prompt) =
+        build_session_consolidation_prompt(&unsynced_messages, &existing_memories, language)
+    else {
+        return Ok(ConsolidationOutcome {
+            project_id: pid,
+            session_id: Some(sid),
+            provider_id: provider.id.clone(),
+            model,
+            proposals_created: 0,
+            skipped_duplicates: 0,
+            skipped_conflicts: 0,
+            summary: String::new(),
+            nothing_to_process: true,
+        });
+    };
+
+    let raw_res = run_isolated_oneshot(provider, model.as_deref(), target, &prompt).await;
+    let raw = match raw_res {
+        Ok(text) => text,
+        Err(err) => {
+            let err_str = ContextManager::sanitize_text(&format!("{err:#}"));
+            record_run_blocking(
+                storage,
+                ConsolidationRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: pid,
+                    session_id: Some(sid),
+                    provider_id: provider.id.clone(),
+                    model,
+                    last_message_id: None,
+                    proposals_created: 0,
+                    summary: String::new(),
+                    status: "error".to_string(),
+                    error: Some(err_str),
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let plan = match parse_consolidation_output(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            let err_str = ContextManager::sanitize_text(&format!("{err:#}"));
+            record_run_blocking(
+                storage,
+                ConsolidationRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: pid,
+                    session_id: Some(sid),
+                    provider_id: provider.id.clone(),
+                    model,
+                    last_message_id: None,
+                    proposals_created: 0,
+                    summary: String::new(),
+                    status: "error".to_string(),
+                    error: Some(err_str),
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let report = apply_and_record(
+        storage,
+        pid.clone(),
+        Some(sid.clone()),
+        provider.id.clone(),
+        model.clone(),
+        last_message_id,
+        plan,
+    )
+    .await?;
+
+    Ok(ConsolidationOutcome {
+        project_id: pid,
+        session_id: Some(sid),
+        provider_id: provider.id.clone(),
+        model,
+        proposals_created: report.created_ids.len(),
+        skipped_duplicates: report.skipped_duplicates,
+        skipped_conflicts: report.skipped_conflicts,
+        summary: report.summary,
+        nothing_to_process: false,
+    })
+}
+
+/// Reviews existing active Project Memories to detect duplicates, contradictions,
+/// or consolidation opportunities and queues pending proposals for user review.
+pub async fn consolidate_project_memories(
+    storage: Arc<Storage>,
+    provider: &ProviderConfig,
+    model_override: Option<&str>,
+    target: &ExecTarget,
+    project_id: &str,
+    language: Language,
+) -> Result<ConsolidationOutcome> {
+    let model = resolve_model_override(provider, model_override);
+    let pid = project_id.to_string();
+
+    let existing_memories = {
+        let storage = storage.clone();
+        let pid = pid.clone();
+        tokio::task::spawn_blocking(move || {
+            storage.list_memories_for_injection(MemoryScope::Project, Some(&pid), 100)
+        })
+        .await??
+    };
+
+    let Some(prompt) = build_project_consolidation_prompt(&existing_memories, language) else {
+        return Ok(ConsolidationOutcome {
+            project_id: pid,
+            session_id: None,
+            provider_id: provider.id.clone(),
+            model,
+            proposals_created: 0,
+            skipped_duplicates: 0,
+            skipped_conflicts: 0,
+            summary: String::new(),
+            nothing_to_process: true,
+        });
+    };
+
+    let raw_res = run_isolated_oneshot(provider, model.as_deref(), target, &prompt).await;
+    let raw = match raw_res {
+        Ok(text) => text,
+        Err(err) => {
+            let err_str = ContextManager::sanitize_text(&format!("{err:#}"));
+            record_run_blocking(
+                storage,
+                ConsolidationRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: pid,
+                    session_id: None,
+                    provider_id: provider.id.clone(),
+                    model,
+                    last_message_id: None,
+                    proposals_created: 0,
+                    summary: String::new(),
+                    status: "error".to_string(),
+                    error: Some(err_str),
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let plan = match parse_consolidation_output(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            let err_str = ContextManager::sanitize_text(&format!("{err:#}"));
+            record_run_blocking(
+                storage,
+                ConsolidationRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: pid,
+                    session_id: None,
+                    provider_id: provider.id.clone(),
+                    model,
+                    last_message_id: None,
+                    proposals_created: 0,
+                    summary: String::new(),
+                    status: "error".to_string(),
+                    error: Some(err_str),
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let report = apply_and_record(
+        storage,
+        pid.clone(),
+        None,
+        provider.id.clone(),
+        model.clone(),
+        None,
+        plan,
+    )
+    .await?;
+
+    Ok(ConsolidationOutcome {
+        project_id: pid,
+        session_id: None,
+        provider_id: provider.id.clone(),
+        model,
+        proposals_created: report.created_ids.len(),
+        skipped_duplicates: report.skipped_duplicates,
+        skipped_conflicts: report.skipped_conflicts,
+        summary: report.summary,
+        nothing_to_process: false,
+    })
+}
+
+async fn apply_and_record(
+    storage: Arc<Storage>,
+    project_id: String,
+    session_id: Option<String>,
+    provider_id: String,
+    model: Option<String>,
+    last_message_id: Option<String>,
+    plan: same_core::ConsolidationPlan,
+) -> Result<ConsolidationApplyReport> {
+    tokio::task::spawn_blocking(move || {
+        let report =
+            apply_consolidation_plan(&storage, &project_id, session_id.as_deref(), &plan)?;
+        let run = ConsolidationRunRecord {
+            id: Uuid::new_v4().to_string(),
+            project_id,
+            session_id,
+            provider_id,
+            model,
+            last_message_id,
+            proposals_created: report.created_ids.len(),
+            summary: report.summary.clone(),
+            status: "ok".to_string(),
+            error: None,
+            created_at: Utc::now(),
+        };
+        let _ = storage.insert_consolidation_run(&run);
+        Ok(report)
+    })
+    .await?
+}
+
+async fn record_run_blocking(storage: Arc<Storage>, run: ConsolidationRunRecord) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = storage.insert_consolidation_run(&run);
+    })
+    .await;
+}
+
+fn resolve_model_override(provider: &ProviderConfig, model_override: Option<&str>) -> Option<String> {
+    model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            provider
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+async fn run_isolated_oneshot(
+    provider: &ProviderConfig,
+    model: Option<&str>,
+    target: &ExecTarget,
+    prompt: &str,
+) -> Result<String> {
+    let isolated_dir = create_isolated_consolidation_dir()?;
+    let fut = async {
+        match provider.kind {
+            ProviderKind::ClaudeCli => {
+                run_claude_oneshot(provider, model, target, &isolated_dir, prompt).await
+            }
+            ProviderKind::CodexCli => {
+                run_codex_oneshot(provider, model, target, &isolated_dir, prompt).await
+            }
+            ProviderKind::Acp => {
+                run_acp_oneshot(provider, model, target, &isolated_dir, prompt).await
+            }
+        }
+    };
+    let res = tokio::time::timeout(CONSOLIDATION_TIMEOUT, fut).await;
+    let _ = std::fs::remove_dir_all(&isolated_dir);
+    res.map_err(|_| {
+        anyhow!(
+            "Memory consolidation timed out after {}s",
+            CONSOLIDATION_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+fn create_isolated_consolidation_dir() -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "same-memory-consolidate-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+async fn run_claude_oneshot(
+    provider: &ProviderConfig,
+    model: Option<&str>,
+    target: &ExecTarget,
+    cwd: &Path,
+    prompt: &str,
+) -> Result<String> {
+    let mut args = provider.args.clone();
+    args.extend([
+        "-p".to_string(),
+        "--output-format".to_string(),
+        "text".to_string(),
+        "--permission-mode".to_string(),
+        "plan".to_string(),
+        "--mcp-config".to_string(),
+        r#"{"mcpServers":{}}"#.to_string(),
+        "--strict-mcp-config".to_string(),
+    ]);
+    if let Some(m) = model {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
+    let mut cmd = build_command(target, &provider.command, &args, cwd, &provider.env).await;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to start '{}'", provider.command))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(prompt.as_bytes()).await?;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child.wait_with_output().await?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() && stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!(
+            "Claude CLI consolidation failed ({}): {}",
+            out.status.code().unwrap_or(-1),
+            stderr
+        );
+    }
+    Ok(stdout)
+}
+
+async fn run_codex_oneshot(
+    provider: &ProviderConfig,
+    model: Option<&str>,
+    target: &ExecTarget,
+    cwd: &Path,
+    prompt: &str,
+) -> Result<String> {
+    let mut args = provider.args.clone();
+    args.extend([
+        "exec".to_string(),
+        "--sandbox".to_string(),
+        "read-only".to_string(),
+        "--skip-git-repo-check".to_string(),
+    ]);
+    if let Some(m) = model {
+        args.push("-m".to_string());
+        args.push(m.to_string());
+    }
+    args.push("-".to_string());
+
+    let mut cmd = build_command(target, &provider.command, &args, cwd, &provider.env).await;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to start '{}'", provider.command))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(prompt.as_bytes()).await?;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child.wait_with_output().await?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() && stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!(
+            "Codex CLI consolidation failed ({}): {}",
+            out.status.code().unwrap_or(-1),
+            stderr
+        );
+    }
+    Ok(stdout)
+}
+
+async fn run_acp_oneshot(
+    provider: &ProviderConfig,
+    model: Option<&str>,
+    target: &ExecTarget,
+    cwd: &Path,
+    prompt: &str,
+) -> Result<String> {
+    let (client, mut rx) = AcpClient::spawn_read_only(AcpClientConfig {
+        command: provider.command.clone(),
+        args: provider.args.clone(),
+        env: provider.env.clone(),
+        cwd: cwd.to_path_buf(),
+        auto_approve: false,
+        target: target.clone(),
+    })
+    .await?;
+
+    let session = match client.new_session(cwd).await {
+        Ok(s) => s,
+        Err(e) => {
+            client.shutdown().await;
+            return Err(e);
+        }
+    };
+
+    if let Some(m) = model {
+        let _ = client.set_model(&session.session_id, None, m).await;
+    }
+
+    let collector = tokio::spawn(async move {
+        let mut buf = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let AcpEvent::SessionUpdate {
+                update: SessionUpdate::AgentMessageChunk { text },
+                ..
+            } = ev
+            {
+                buf.push_str(&text);
+            }
+        }
+        buf
+    });
+
+    let prompt_res = client.prompt(&session.session_id, prompt).await;
+    client.shutdown().await;
+    let text = collector.await.unwrap_or_default();
+    if let Err(e) = prompt_res {
+        if text.trim().is_empty() {
+            return Err(e);
+        }
+    }
+    Ok(text.trim().to_string())
+}

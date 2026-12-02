@@ -6029,6 +6029,7 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod claude;
 pub mod codex;
+pub mod consolidation;
 pub mod diff;
 pub mod discovery;
 pub mod manager;
@@ -12,6 +13,9 @@ pub mod quota;
 pub mod skills;
 pub mod stats;
 
+pub use consolidation::{
+    consolidate_project_memories, consolidate_session, ConsolidationOutcome,
+};
 pub use manager::{
     is_claude_subscription_error, AgentManager, InteractiveLoginEvent, InteractiveLoginHandle,
     PromptRequest, PromptSkillSync, ProviderAuthStatus, ProviderCheckResult, ProviderSetup,
