@@ -346,6 +346,18 @@ fn quest_invalid_status_transitions_are_rejected() {
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::Running)
         .is_ok());
+    // Material premise edits are rejected while Running to keep execution approval consistent
+    assert!(storage
+        .update_quest_definition(
+            &quest.id,
+            &pid,
+            Some(&leader_sid),
+            QuestDefinitionUpdate {
+                goal: Some("Mutated mid-execution".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::AwaitingCompletion)
         .is_ok());

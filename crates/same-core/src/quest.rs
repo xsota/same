@@ -540,13 +540,17 @@ impl QuestContextBuilder {
             out.push_str("Planned Party Members:\n");
             for m in &clean.party_members {
                 let model_info = match (&m.provider_id, &m.model) {
-                    (Some(p), Some(md)) => format!(" [{p}/{md}]"),
-                    (Some(p), None) => format!(" [{p}]"),
+                    (Some(p), Some(md)) => format!(
+                        " [{}/{}]",
+                        escape_quest_delimiters(p),
+                        escape_quest_delimiters(md)
+                    ),
+                    (Some(p), None) => format!(" [{}]", escape_quest_delimiters(p)),
                     _ => String::new(),
                 };
                 out.push_str(&format!(
                     "- {} ({}): {}{}\n",
-                    m.id,
+                    escape_quest_delimiters(&m.id),
                     escape_quest_delimiters(&m.role),
                     escape_quest_delimiters(&m.name),
                     model_info,
@@ -557,12 +561,16 @@ impl QuestContextBuilder {
                 let deps = if t.depends_on.is_empty() {
                     "none".to_string()
                 } else {
-                    t.depends_on.join(", ")
+                    t.depends_on
+                        .iter()
+                        .map(|d| escape_quest_delimiters(d))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
                 out.push_str(&format!(
                     "- {} [member={} | parallel={} | deps={}]: {}\n",
-                    t.id,
-                    t.assigned_member_id,
+                    escape_quest_delimiters(&t.id),
+                    escape_quest_delimiters(&t.assigned_member_id),
                     t.can_run_parallel,
                     deps,
                     escape_quest_delimiters(&t.title),

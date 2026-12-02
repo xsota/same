@@ -992,6 +992,15 @@ impl Storage {
         let now = Utc::now();
         let mut invalidated = false;
         if premise_changed {
+            if matches!(
+                quest.status,
+                QuestStatus::Running | QuestStatus::AwaitingCompletion
+            ) {
+                anyhow::bail!(
+                    "Cannot change quest objective, success criteria, or constraints while quest is '{}'; pause execution first",
+                    quest.status.as_str()
+                );
+            }
             let had_approved = quest.approved_plan_id.is_some();
             if let Some(ref pid) = quest.approved_plan_id {
                 tx.execute(

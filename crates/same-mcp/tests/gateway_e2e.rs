@@ -703,10 +703,17 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
     assert_eq!(ui_questions.len(), 1);
     assert_eq!(ui_questions[0].question, "Proceed with SQLite WAL?");
 
-    // 3. Handover to leader2 -> old leader1's live Gateway must be rejected on mutations
+    // 3. Handover to leader2 -> old leader1's live Gateway must be rejected on reads AND mutations
     ui_storage
         .set_quest_leader_session(&quest.id, &proj.id, &leader2.id)
         .unwrap();
+
+    let stale_get_res = leader_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_get"))
+        .await
+        .unwrap();
+    assert_eq!(stale_get_res.is_error, Some(true));
 
     let mut hijack_args = Map::new();
     hijack_args.insert("goal".into(), json!("Hijacked by old leader"));
@@ -799,6 +806,66 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
     ro_client.cancel().await.unwrap();
     let _ = roh.await;
     ro_gw.shutdown().await;
+
+    // 5. Pre-approval planning gate: read_only = true locks down external/memory writes,
+    //    while allow_quest_planning_mutations = true keeps structured Quest planning tools usable.
+    let gate_policy = resolve_mcp_policy(
+        &gw_storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader2.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            disable_project_memory: false,
+            allow_personal_memory_read: false,
+        },
+    )
+    .unwrap();
+    let gate_gw = McpGatewayServer::new(
+        "prof-quest-gate".into(),
+        Some(leader2.id.clone()),
+        gate_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(gw_storage.clone()),
+        None,
+    );
+    let (gc, gs) = tokio::io::duplex(64 * 1024);
+    let gh = tokio::spawn({
+        let gw = gate_gw.clone();
+        async move {
+            let r = gw.serve(gs).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let gate_client = TestClient.serve(gc).await.unwrap();
+    let gate_names: Vec<String> = gate_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(gate_names.contains(&"quest_update_objective".to_string()));
+    assert!(!gate_names.contains(&"memory_propose".to_string()));
+
+    let mut gate_upd = Map::new();
+    gate_upd.insert("context_summary".into(), json!("Gathered during planning gate"));
+    let gate_upd_res = gate_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_update_objective").with_arguments(gate_upd))
+        .await
+        .unwrap();
+    assert_ne!(gate_upd_res.is_error, Some(true));
+
+    gate_client.cancel().await.unwrap();
+    let _ = gh.await;
+    gate_gw.shutdown().await;
     drop(ui_storage);
     drop(gw_storage);
     let _ = std::fs::remove_file(&db_path);

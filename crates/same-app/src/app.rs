@@ -4967,7 +4967,7 @@ impl SameAppView {
             attachments,
             exec,
             mode,
-            read_only,
+            read_only: read_only || quest_pre_approval_gate,
             fallback_handoff_prompt,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
@@ -4990,6 +4990,7 @@ impl SameAppView {
                 },
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
+                allow_quest_planning_mutations: !read_only && quest_pre_approval_gate,
             }),
         });
         if let Err(err) = start_res {

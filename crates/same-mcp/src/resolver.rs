@@ -28,6 +28,9 @@ pub struct McpScopeContext {
     pub allow_personal_memory_read: bool,
     /// Session role for server-side Native MCP authorization.
     pub native_role: NativeMcpRole,
+    /// Permits Party Leader planning mutations (`quest_*`) even when `read_only`
+    /// is enabled to lock down workspace writes and external MCP mutations before plan approval.
+    pub allow_quest_planning_mutations: bool,
 }
 
 /// Complete, immutable policy snapshot stored inside an `McpProfile`.
@@ -224,6 +227,8 @@ pub fn resolve_from_parts(
             && !ctx.disable_project_memory
             && ctx.project_id.is_some(),
         allow_project_memory: !ctx.disable_project_memory,
+        allow_quest_mutations_in_read_only: ctx.allow_quest_planning_mutations
+            && ctx.native_role == NativeMcpRole::PartyLeader,
     };
 
     ResolvedMcpPolicy {

@@ -62,6 +62,11 @@ pub struct NativeMcpPolicy {
     pub allow_memory_read: bool,
     #[serde(default)]
     pub allow_memory_propose: bool,
+    /// Permits Party Leader structured planning mutations (`quest_update_objective`,
+    /// `quest_propose_plan`, `quest_request_input`) while the surrounding workspace and
+    /// external MCP servers remain locked in Read Only mode before plan approval.
+    #[serde(default)]
+    pub allow_quest_mutations_in_read_only: bool,
 }
 
 impl Default for NativeMcpPolicy {
@@ -76,6 +81,7 @@ impl Default for NativeMcpPolicy {
             allow_personal_read: false,
             allow_memory_read: false,
             allow_memory_propose: false,
+            allow_quest_mutations_in_read_only: false,
         }
     }
 }
@@ -95,6 +101,10 @@ impl NativeMcpPolicy {
             && self.project_id.is_some()
             && self.quest_id.is_some()
             && self.session_id.is_some()
+    }
+
+    pub fn can_mutate_quest(&self, read_only: bool) -> bool {
+        self.has_quest_tools() && (!read_only || self.allow_quest_mutations_in_read_only)
     }
 
     pub fn has_any_tools(&self, read_only: bool) -> bool {
@@ -307,7 +317,7 @@ pub fn list_native_tools(policy: &NativeMcpPolicy, read_only: bool) -> Vec<Tool>
             }),
         ));
 
-        if !read_only {
+        if policy.can_mutate_quest(read_only) {
             tools.push(make_tool(
                 "quest_update_objective",
                 "[SAME Native / Party Leader] Update the clarified Quest objective, background, success criteria, constraints, and collected context/sources. Changing goal, success criteria, or constraints invalidates any existing plan approval.",
@@ -901,6 +911,12 @@ fn execute_native_tool_blocking(
                     return (err_text(&msg), "error", Some(msg));
                 }
             };
+            if quest.leader_session_id.as_deref() != Some(session_id) {
+                let msg = format!(
+                    "Session '{session_id}' is no longer the authorized Party Leader for quest '{quest_id}'"
+                );
+                return (err_text(&msg), "denied", Some(msg));
+            }
             let latest_plan = storage
                 .get_latest_quest_plan(quest_id, project_id)
                 .ok()
@@ -908,11 +924,10 @@ fn execute_native_tool_blocking(
             let questions = storage
                 .list_quest_questions(quest_id, project_id)
                 .unwrap_or_default();
-            let is_current_leader = quest.leader_session_id.as_deref() == Some(session_id);
             (
                 ok_json(json!({
                     "trust_notice": TRUST_NOTICE,
-                    "is_current_leader": is_current_leader,
+                    "is_current_leader": true,
                     "quest": {
                         "id": quest.id,
                         "title": ContextManager::sanitize_text(&quest.title),
@@ -951,7 +966,7 @@ fn execute_native_tool_blocking(
         }
 
         "quest_update_objective" => {
-            if read_only || !policy.has_quest_tools() {
+            if !policy.can_mutate_quest(read_only) {
                 let msg =
                     "quest_update_objective is disabled in Read Only mode or outside Party Leader scope"
                         .to_string();
@@ -1014,7 +1029,7 @@ fn execute_native_tool_blocking(
         }
 
         "quest_propose_plan" => {
-            if read_only || !policy.has_quest_tools() {
+            if !policy.can_mutate_quest(read_only) {
                 let msg =
                     "quest_propose_plan is disabled in Read Only mode or outside Party Leader scope"
                         .to_string();
@@ -1107,7 +1122,7 @@ fn execute_native_tool_blocking(
         }
 
         "quest_request_input" => {
-            if read_only || !policy.has_quest_tools() {
+            if !policy.can_mutate_quest(read_only) {
                 let msg =
                     "quest_request_input is disabled in Read Only mode or outside Party Leader scope"
                         .to_string();
