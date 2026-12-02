@@ -685,9 +685,12 @@ async fn handle_agent_request(
     let read_only = tool_policy != ClientToolPolicy::Full;
     let no_tools = tool_policy == ClientToolPolicy::NoTools;
     let result = match method {
-        "session/request_permission" if read_only => Ok(json!({
+        "session/request_permission" if no_tools => Ok(json!({
             "outcome": { "outcome": "cancelled" }
         })),
+        "session/request_permission" if read_only => {
+            Ok(handle_read_only_permission_request(&params))
+        }
         "session/request_permission" => {
             handle_permission_request(params, auto_approve, event_tx).await
         }
@@ -736,6 +739,77 @@ async fn handle_agent_request(
             }),
         },
     }
+}
+
+/// Returns `true` when an ACP `session/request_permission` request is safe to
+/// auto-allow in `ClientToolPolicy::ReadOnly` mode:
+/// - Read-only inspection kinds (`read`, `search`, `think`).
+/// - SAME MCP Gateway tools (`mcp_same_*`, `mcp__same__*`, `same__*`), where
+///   `same mcp serve` independently enforces `read_only`, `NativeMcpRole`, and
+///   project/quest/task boundaries server-side.
+///
+/// Write/exec/delete/move tools and arbitrary external tools remain denied.
+fn is_allowed_in_read_only_acp(params: &Value) -> bool {
+    let Some(tool_call) = params.get("toolCall") else {
+        return false;
+    };
+    let kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(kind, "read" | "search" | "think") {
+        return true;
+    }
+    if kind == "other" {
+        let title = tool_call
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let candidate = title.strip_prefix("Run ").unwrap_or(title).trim();
+        let is_same_gateway_tool = |name: &str| {
+            !name.is_empty()
+                && !name.chars().any(char::is_whitespace)
+                && (name.starts_with("mcp_same_")
+                    || name.starts_with("mcp__same__")
+                    || name.starts_with("same__"))
+        };
+        if is_same_gateway_tool(candidate) {
+            return true;
+        }
+        if let Some(raw_name) = tool_call
+            .get("toolName")
+            .or_else(|| tool_call.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            if is_same_gateway_tool(raw_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn handle_read_only_permission_request(params: &Value) -> Value {
+    if is_allowed_in_read_only_acp(params) {
+        let options: Vec<AcpPermissionOption> = params
+            .get("options")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        if let Some(opt) = options.iter().find(|o| o.kind == "allow_once") {
+            return json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": opt.option_id
+                }
+            });
+        }
+    }
+    json!({
+        "outcome": { "outcome": "cancelled" }
+    })
 }
 
 async fn handle_permission_request(
@@ -1324,5 +1398,51 @@ mod file_uri_tests {
             file_uri(r"\\server\share\a b.txt"),
             "file://server/share/a%20b.txt"
         );
+    }
+
+    #[test]
+    fn read_only_permission_allows_reads_and_same_mcp_only() {
+        use super::{handle_read_only_permission_request, is_allowed_in_read_only_acp};
+        use serde_json::json;
+
+        let make_params = |kind: &str, title: &str| {
+            json!({
+                "toolCall": {
+                    "kind": kind,
+                    "title": title,
+                },
+                "options": [
+                    { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "deny-1", "name": "Deny", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        // Read-only workspace inspection and SAME MCP gateway tools are allowed
+        assert!(is_allowed_in_read_only_acp(&make_params("read", "File README.md")));
+        assert!(is_allowed_in_read_only_acp(&make_params("search", "Search codebase")));
+        assert!(is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_memory_list")));
+        assert!(is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_quest_propose_plan")));
+        assert!(is_allowed_in_read_only_acp(&make_params("other", "mcp_same_task_complete")));
+
+        let allowed_resp = handle_read_only_permission_request(&make_params(
+            "other",
+            "Run mcp_same_quest_get",
+        ));
+        assert_eq!(allowed_resp["outcome"]["outcome"], "selected");
+        assert_eq!(allowed_resp["outcome"]["optionId"], "allow-1");
+
+        // Write, execute, delete, external tools, and malformed titles are denied
+        assert!(!is_allowed_in_read_only_acp(&make_params("execute", "git status -sb")));
+        assert!(!is_allowed_in_read_only_acp(&make_params("edit", "Edit README.md")));
+        assert!(!is_allowed_in_read_only_acp(&make_params("delete", "Delete foo.rs")));
+        assert!(!is_allowed_in_read_only_acp(&make_params("other", "Run external_write_tool")));
+        assert!(!is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_foo && rm -rf /")));
+
+        let denied_resp = handle_read_only_permission_request(&make_params(
+            "execute",
+            "git status -sb",
+        ));
+        assert_eq!(denied_resp["outcome"]["outcome"], "cancelled");
     }
 }
