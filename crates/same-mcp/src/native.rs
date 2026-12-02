@@ -8,7 +8,7 @@
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use same_core::{
     build_memory_snippet, ContextManager, MemoryCategory, MemoryItem, MemorySearchQuery,
-    MemoryStatus, Storage,
+    MemoryStatus, PlannedPartyMember, PlannedTask, QuestDefinitionUpdate, Storage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -41,8 +41,12 @@ impl NativeMcpRole {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Server-enforced policy snapshot for SAME Native MCP tools.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeMcpPolicy {
     pub enabled: bool,
     pub project_id: Option<String>,
@@ -50,6 +54,8 @@ pub struct NativeMcpPolicy {
     pub session_id: Option<String>,
     #[serde(default)]
     pub role: NativeMcpRole,
+    #[serde(default = "default_true")]
+    pub allow_project_memory: bool,
     #[serde(default)]
     pub allow_personal_read: bool,
     #[serde(default)]
@@ -58,22 +64,64 @@ pub struct NativeMcpPolicy {
     pub allow_memory_propose: bool,
 }
 
+impl Default for NativeMcpPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            project_id: None,
+            quest_id: None,
+            session_id: None,
+            role: NativeMcpRole::StandardSession,
+            allow_project_memory: true,
+            allow_personal_read: false,
+            allow_memory_read: false,
+            allow_memory_propose: false,
+        }
+    }
+}
+
 impl NativeMcpPolicy {
+    /// Project ID to pass to Project Memory queries (`None` when project memory is disabled).
+    pub fn effective_memory_project_id(&self) -> Option<&str> {
+        if self.allow_project_memory {
+            self.project_id.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn has_quest_tools(&self) -> bool {
+        self.role == NativeMcpRole::PartyLeader
+            && self.project_id.is_some()
+            && self.quest_id.is_some()
+            && self.session_id.is_some()
+    }
+
     pub fn has_any_tools(&self, read_only: bool) -> bool {
         if !self.enabled {
             return false;
         }
-        let can_read =
-            self.allow_memory_read && (self.project_id.is_some() || self.allow_personal_read);
-        let can_propose = self.allow_memory_propose && !read_only && self.project_id.is_some();
-        can_read || can_propose
+        let can_read = self.allow_memory_read
+            && (self.effective_memory_project_id().is_some() || self.allow_personal_read);
+        let can_propose = self.allow_memory_propose
+            && !read_only
+            && self.effective_memory_project_id().is_some();
+        can_read || can_propose || self.has_quest_tools()
     }
 }
 
 pub fn is_native_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "memory_list" | "memory_search" | "memory_get" | "memory_propose" | "memory_update_propose"
+        "memory_list"
+            | "memory_search"
+            | "memory_get"
+            | "memory_propose"
+            | "memory_update_propose"
+            | "quest_get"
+            | "quest_update_objective"
+            | "quest_propose_plan"
+            | "quest_request_input"
     )
 }
 
@@ -94,7 +142,9 @@ pub fn list_native_tools(policy: &NativeMcpPolicy, read_only: bool) -> Vec<Tool>
     let mut tools = Vec::new();
     let category_enum: Vec<&str> = MemoryCategory::ALL.iter().map(|c| c.as_str()).collect();
 
-    if policy.allow_memory_read && (policy.project_id.is_some() || policy.allow_personal_read) {
+    if policy.allow_memory_read
+        && (policy.effective_memory_project_id().is_some() || policy.allow_personal_read)
+    {
         tools.push(make_tool(
             "memory_list",
             "[SAME Native] List active memories for the current project (summary view). Returns IDs, titles, categories, revisions, and provenance.",
@@ -170,7 +220,7 @@ pub fn list_native_tools(policy: &NativeMcpPolicy, read_only: bool) -> Vec<Tool>
         ));
     }
 
-    if policy.allow_memory_propose && !read_only && policy.project_id.is_some() {
+    if policy.allow_memory_propose && !read_only && policy.effective_memory_project_id().is_some() {
         tools.push(make_tool(
             "memory_propose",
             "[SAME Native] Propose a new durable project memory for user approval. Never store secrets or credentials.",
@@ -245,6 +295,111 @@ pub fn list_native_tools(policy: &NativeMcpPolicy, read_only: bool) -> Vec<Tool>
                 "required": ["target_memory_id", "expected_revision", "title", "content"]
             }),
         ));
+    }
+
+    if policy.has_quest_tools() {
+        tools.push(make_tool(
+            "quest_get",
+            "[SAME Native / Party Leader] Read the current Quest definition, latest plan revision, approval status, and structured questions.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ));
+
+        if !read_only {
+            tools.push(make_tool(
+                "quest_update_objective",
+                "[SAME Native / Party Leader] Update the clarified Quest objective, background, success criteria, constraints, and collected context/sources. Changing goal, success criteria, or constraints invalidates any existing plan approval.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Optional updated quest title" },
+                        "goal": { "type": "string", "description": "Clarified underlying objective" },
+                        "background": { "type": "string", "description": "Context and background" },
+                        "success_criteria": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Clear, verifiable success criteria"
+                        },
+                        "constraints": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Constraints, boundaries, or non-goals"
+                        },
+                        "context_summary": { "type": "string", "description": "Summary of gathered context" },
+                        "context_sources": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Referenced files, memory IDs, or external sources"
+                        }
+                    }
+                }),
+            ));
+
+            tools.push(make_tool(
+                "quest_propose_plan",
+                "[SAME Native / Party Leader] Propose a new revisioned execution plan (party roster + acyclic task DAG) for explicit user approval. Never mutates approved plans.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "High-level summary of the plan" },
+                        "party_members": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string", "description": "Unique member ID (e.g. dev-1, dev-2)" },
+                                    "name": { "type": "string", "description": "Display name" },
+                                    "role": { "type": "string", "description": "Role (e.g. Researcher, Developer, Reviewer)" },
+                                    "description": { "type": "string" },
+                                    "provider_id": { "type": "string" },
+                                    "model": { "type": "string" },
+                                    "skills": { "type": "array", "items": { "type": "string" } },
+                                    "approval_mode": { "type": "string", "enum": ["plan", "ask", "accept_edits", "full_access"] },
+                                    "constraints": { "type": "array", "items": { "type": "string" } }
+                                },
+                                "required": ["id", "name", "role"]
+                            }
+                        },
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string", "description": "Unique task ID (e.g. t1, t2)" },
+                                    "title": { "type": "string" },
+                                    "description": { "type": "string" },
+                                    "assigned_member_id": { "type": "string" },
+                                    "depends_on": { "type": "array", "items": { "type": "string" } },
+                                    "can_run_parallel": { "type": "boolean" },
+                                    "acceptance_criteria": { "type": "array", "items": { "type": "string" } }
+                                },
+                                "required": ["id", "title", "assigned_member_id"]
+                            }
+                        }
+                    },
+                    "required": ["summary", "party_members", "tasks"]
+                }),
+            ));
+
+            tools.push(make_tool(
+                "quest_request_input",
+                "[SAME Native / Party Leader] Record one or more structured clarifying questions that require explicit user answers or decisions.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "Clear, focused question for the user" },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional suggested answer choices"
+                        }
+                    },
+                    "required": ["question"]
+                }),
+            ));
+        }
     }
 
     tools
@@ -373,7 +528,7 @@ fn execute_native_tool_blocking(
                 .clamp(1, 50) as usize;
 
             match storage.list_project_and_personal_memories(
-                policy.project_id.as_deref(),
+                policy.effective_memory_project_id(),
                 include_personal,
                 MemoryStatus::Active,
                 category,
@@ -431,7 +586,7 @@ fn execute_native_tool_blocking(
                 .clamp(1, 30) as usize;
 
             let search_query = MemorySearchQuery {
-                project_id: policy.project_id.clone(),
+                project_id: policy.effective_memory_project_id().map(str::to_string),
                 include_personal,
                 query: query.to_string(),
                 category,
@@ -495,7 +650,7 @@ fn execute_native_tool_blocking(
 
             match storage.get_memory_scoped(
                 memory_id,
-                policy.project_id.as_deref(),
+                policy.effective_memory_project_id(),
                 policy.allow_personal_read,
             ) {
                 Ok(Some(item))
@@ -528,8 +683,8 @@ fn execute_native_tool_blocking(
                     "memory_propose is disabled in Read Only mode or by session policy".to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
-            let Some(project_id) = policy.project_id.clone() else {
-                let msg = "memory_propose requires an active project scope".to_string();
+            let Some(project_id) = policy.effective_memory_project_id().map(str::to_string) else {
+                let msg = "memory_propose requires an active project memory scope".to_string();
                 return (err_text(&msg), "denied", Some(msg));
             };
             let title = args
@@ -614,8 +769,8 @@ fn execute_native_tool_blocking(
                         .to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
-            let Some(project_id) = policy.project_id.clone() else {
-                let msg = "memory_update_propose requires an active project scope".to_string();
+            let Some(project_id) = policy.effective_memory_project_id().map(str::to_string) else {
+                let msg = "memory_update_propose requires an active project memory scope".to_string();
                 return (err_text(&msg), "denied", Some(msg));
             };
             let Some(target_id) = args
@@ -722,6 +877,295 @@ fn execute_native_tool_blocking(
                 Err(err) => {
                     let msg = format!("memory_update_propose failed: {err:#}");
                     (err_text(&msg), "error", Some(msg))
+                }
+            }
+        }
+
+        "quest_get" => {
+            if !policy.has_quest_tools() {
+                let msg = "quest_get is only available to an active Party Leader session"
+                    .to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let quest_id = policy.quest_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+            let quest = match storage.get_quest_scoped(quest_id, project_id) {
+                Ok(Some(q)) => q,
+                Ok(None) => {
+                    let msg = format!("Quest '{quest_id}' not found in the active project scope");
+                    return (err_text(&msg), "denied", Some(msg));
+                }
+                Err(err) => {
+                    let msg = format!("quest_get failed: {err:#}");
+                    return (err_text(&msg), "error", Some(msg));
+                }
+            };
+            let latest_plan = storage
+                .get_latest_quest_plan(quest_id, project_id)
+                .ok()
+                .flatten();
+            let questions = storage
+                .list_quest_questions(quest_id, project_id)
+                .unwrap_or_default();
+            let is_current_leader = quest.leader_session_id.as_deref() == Some(session_id);
+            (
+                ok_json(json!({
+                    "trust_notice": TRUST_NOTICE,
+                    "is_current_leader": is_current_leader,
+                    "quest": {
+                        "id": quest.id,
+                        "title": ContextManager::sanitize_text(&quest.title),
+                        "status": quest.status.as_str(),
+                        "initial_request": ContextManager::sanitize_text(&quest.initial_request),
+                        "goal": ContextManager::sanitize_text(&quest.goal),
+                        "background": ContextManager::sanitize_text(&quest.background),
+                        "success_criteria": quest.success_criteria.iter().map(|s| ContextManager::sanitize_text(s)).collect::<Vec<_>>(),
+                        "constraints": quest.constraints.iter().map(|s| ContextManager::sanitize_text(s)).collect::<Vec<_>>(),
+                        "context_summary": ContextManager::sanitize_text(&quest.context_summary),
+                        "context_sources": quest.context_sources.iter().map(|s| ContextManager::sanitize_text(s)).collect::<Vec<_>>(),
+                        "leader_session_id": quest.leader_session_id,
+                        "approved_plan_id": quest.approved_plan_id,
+                        "updated_at": quest.updated_at.to_rfc3339(),
+                    },
+                    "latest_plan": latest_plan.map(|p| json!({
+                        "id": p.id,
+                        "revision": p.revision,
+                        "status": p.status.as_str(),
+                        "summary": ContextManager::sanitize_text(&p.summary),
+                        "party_members": p.party_members,
+                        "tasks": p.tasks,
+                        "approved_at": p.approved_at.map(|t| t.to_rfc3339()),
+                    })),
+                    "questions": questions.into_iter().map(|q| json!({
+                        "id": q.id,
+                        "question": ContextManager::sanitize_text(&q.question),
+                        "options": q.options,
+                        "status": q.status.as_str(),
+                        "answer": q.answer.as_deref().map(ContextManager::sanitize_text),
+                    })).collect::<Vec<_>>(),
+                })),
+                "ok",
+                None,
+            )
+        }
+
+        "quest_update_objective" => {
+            if read_only || !policy.has_quest_tools() {
+                let msg =
+                    "quest_update_objective is disabled in Read Only mode or outside Party Leader scope"
+                        .to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let quest_id = policy.quest_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+
+            let opt_str = |key: &str| -> Option<String> {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .map(ContextManager::sanitize_text)
+            };
+            let opt_vec = |key: &str| -> Option<Vec<String>> {
+                args.get(key).and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| ContextManager::sanitize_text(s.trim()))
+                        .filter(|s| !s.is_empty())
+                        .take(32)
+                        .collect()
+                })
+            };
+
+            let update = QuestDefinitionUpdate {
+                title: opt_str("title"),
+                goal: opt_str("goal"),
+                background: opt_str("background"),
+                success_criteria: opt_vec("success_criteria"),
+                constraints: opt_vec("constraints"),
+                context_summary: opt_str("context_summary"),
+                context_sources: opt_vec("context_sources"),
+            };
+
+            match storage.update_quest_definition(quest_id, project_id, Some(session_id), update) {
+                Ok((quest, approval_invalidated)) => (
+                    ok_json(json!({
+                        "status": "updated",
+                        "quest_id": quest.id,
+                        "quest_status": quest.status.as_str(),
+                        "approval_invalidated": approval_invalidated,
+                        "title": quest.title,
+                        "goal": quest.goal,
+                        "updated_at": quest.updated_at.to_rfc3339(),
+                    })),
+                    "ok",
+                    None,
+                ),
+                Err(err) => {
+                    let msg = format!("quest_update_objective failed: {err:#}");
+                    let status = if msg.contains("not the authorized Party Leader") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
+                }
+            }
+        }
+
+        "quest_propose_plan" => {
+            if read_only || !policy.has_quest_tools() {
+                let msg =
+                    "quest_propose_plan is disabled in Read Only mode or outside Party Leader scope"
+                        .to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let quest_id = policy.quest_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if summary.is_empty() {
+                let msg = "Argument 'summary' must be non-empty".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            }
+            let clean_summary = ContextManager::sanitize_text(summary);
+
+            let Some(members_val) = args.get("party_members") else {
+                let msg = "Missing required argument 'party_members'".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            };
+            let mut party_members: Vec<PlannedPartyMember> =
+                match serde_json::from_value(members_val.clone()) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        let msg = format!("Invalid 'party_members' structure: {err}");
+                        return (err_text(&msg), "error", Some(msg));
+                    }
+                };
+            for m in &mut party_members {
+                m.id = m.id.trim().to_string();
+                m.name = ContextManager::sanitize_text(m.name.trim());
+                m.role = ContextManager::sanitize_text(m.role.trim());
+                m.description = ContextManager::sanitize_text(m.description.trim());
+            }
+
+            let Some(tasks_val) = args.get("tasks") else {
+                let msg = "Missing required argument 'tasks'".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            };
+            let mut tasks: Vec<PlannedTask> = match serde_json::from_value(tasks_val.clone()) {
+                Ok(t) => t,
+                Err(err) => {
+                    let msg = format!("Invalid 'tasks' structure: {err}");
+                    return (err_text(&msg), "error", Some(msg));
+                }
+            };
+            for t in &mut tasks {
+                t.id = t.id.trim().to_string();
+                t.title = ContextManager::sanitize_text(t.title.trim());
+                t.description = ContextManager::sanitize_text(t.description.trim());
+                t.assigned_member_id = t.assigned_member_id.trim().to_string();
+            }
+
+            match storage.propose_quest_plan(
+                quest_id,
+                project_id,
+                Some(session_id),
+                clean_summary,
+                party_members,
+                tasks,
+            ) {
+                Ok(plan) => (
+                    ok_json(json!({
+                        "status": "proposed",
+                        "approval_required": true,
+                        "plan_id": plan.id,
+                        "revision": plan.revision,
+                        "quest_status": "awaiting_approval",
+                        "member_count": plan.party_members.len(),
+                        "task_count": plan.tasks.len(),
+                        "message": "Quest execution plan proposed and awaiting explicit user approval in SAME."
+                    })),
+                    "ok",
+                    None,
+                ),
+                Err(err) => {
+                    let msg = format!("quest_propose_plan failed: {err:#}");
+                    let status = if msg.contains("not the authorized Party Leader") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
+                }
+            }
+        }
+
+        "quest_request_input" => {
+            if read_only || !policy.has_quest_tools() {
+                let msg =
+                    "quest_request_input is disabled in Read Only mode or outside Party Leader scope"
+                        .to_string();
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            let project_id = policy.project_id.as_deref().unwrap();
+            let quest_id = policy.quest_id.as_deref().unwrap();
+            let session_id = policy.session_id.as_deref().unwrap();
+
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if question.is_empty() {
+                let msg = "Argument 'question' must be non-empty".to_string();
+                return (err_text(&msg), "error", Some(msg));
+            }
+            let clean_question = ContextManager::sanitize_text(question);
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| ContextManager::sanitize_text(s.trim()))
+                        .filter(|s| !s.is_empty())
+                        .take(12)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            match storage.add_quest_question(
+                quest_id,
+                project_id,
+                Some(session_id),
+                clean_question,
+                options,
+            ) {
+                Ok(q) => (
+                    ok_json(json!({
+                        "status": "open",
+                        "question_id": q.id,
+                        "question": q.question,
+                        "options": q.options,
+                        "message": "Structured question recorded for the user in SAME."
+                    })),
+                    "ok",
+                    None,
+                ),
+                Err(err) => {
+                    let msg = format!("quest_request_input failed: {err:#}");
+                    let status = if msg.contains("not the authorized Party Leader") {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    (err_text(&msg), status, Some(msg))
                 }
             }
         }

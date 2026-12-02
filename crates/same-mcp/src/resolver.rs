@@ -209,23 +209,21 @@ pub fn resolve_from_parts(
         });
     }
 
-    let native_project_id = if ctx.disable_project_memory {
-        None
-    } else {
-        ctx.project_id.clone()
-    };
     let native = NativeMcpPolicy {
         enabled: ctx.native_mcp_enabled,
-        project_id: native_project_id.clone(),
+        project_id: ctx.project_id.clone(),
         quest_id: ctx.quest_id.clone(),
         session_id: ctx.session_id.clone(),
         role: ctx.native_role,
         allow_personal_read: ctx.allow_personal_memory_read,
         allow_memory_read: ctx.native_mcp_enabled
-            && (native_project_id.is_some() || ctx.allow_personal_memory_read),
+            && ((!ctx.disable_project_memory && ctx.project_id.is_some())
+                || ctx.allow_personal_memory_read),
         allow_memory_propose: ctx.native_mcp_enabled
             && !ctx.read_only
-            && native_project_id.is_some(),
+            && !ctx.disable_project_memory
+            && ctx.project_id.is_some(),
+        allow_project_memory: !ctx.disable_project_memory,
     };
 
     ResolvedMcpPolicy {

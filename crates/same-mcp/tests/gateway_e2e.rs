@@ -504,3 +504,302 @@ async fn native_mcp_memory_tools_enforce_scope_redaction_and_read_only() {
     let _ = ro_handle.await;
     ro_gw.shutdown().await;
 }
+
+#[tokio::test]
+async fn party_leader_native_quest_tools_e2e_security_and_sync() {
+    let db_path = std::env::temp_dir().join(format!(
+        "same_quest_gateway_e2e_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let gw_storage = Arc::new(Storage::open(&db_path).unwrap());
+    // Separate connection simulating the SAME UI process reading SQLite WAL updates
+    let ui_storage = Storage::open(&db_path).unwrap();
+
+    let ws = gw_storage.create_workspace("WS").unwrap();
+    let proj = gw_storage
+        .create_project(&ws.id, "Proj", "/tmp/proj", "")
+        .unwrap();
+    let leader1 = gw_storage
+        .create_session(&proj.id, None, "Leader 1", "claude", None)
+        .unwrap();
+    let leader2 = gw_storage
+        .create_session(&proj.id, None, "Leader 2", "codex", None)
+        .unwrap();
+    let quest = gw_storage
+        .create_quest_clarifying(&proj.id, "Quest E2E", "Build quest tools", "")
+        .unwrap();
+    gw_storage
+        .set_quest_leader_session(&quest.id, &proj.id, &leader1.id)
+        .unwrap();
+
+    // 1. StandardSession must NOT see or execute quest_* tools
+    let std_policy = resolve_mcp_policy(
+        &gw_storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader1.id.clone()),
+            read_only: false,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::StandardSession,
+            disable_project_memory: false,
+            allow_personal_memory_read: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let std_gw = McpGatewayServer::new(
+        "prof-quest-std".into(),
+        Some(leader1.id.clone()),
+        std_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(gw_storage.clone()),
+        None,
+    );
+    let (std_c, std_s) = tokio::io::duplex(64 * 1024);
+    let std_h = tokio::spawn({
+        let gw = std_gw.clone();
+        async move {
+            let r = gw.serve(std_s).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let std_client = TestClient.serve(std_c).await.unwrap();
+    let std_names: Vec<String> = std_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(!std_names.contains(&"quest_get".to_string()));
+    assert!(!std_names.contains(&"quest_propose_plan".to_string()));
+    let denied_std = std_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_get"))
+        .await
+        .unwrap();
+    assert_eq!(denied_std.is_error, Some(true));
+    std_client.cancel().await.unwrap();
+    let _ = std_h.await;
+    std_gw.shutdown().await;
+
+    // 2. PartyLeader (read_only = false) updates objective, asks question, proposes plan
+    let leader_policy = resolve_mcp_policy(
+        &gw_storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader1.id.clone()),
+            read_only: false,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            disable_project_memory: true, // quest tools must still work when project memory is OFF
+            allow_personal_memory_read: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let leader_gw = McpGatewayServer::new(
+        "prof-quest-leader".into(),
+        Some(leader1.id.clone()),
+        leader_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(gw_storage.clone()),
+        None,
+    );
+    let (lc, ls) = tokio::io::duplex(64 * 1024);
+    let lh = tokio::spawn({
+        let gw = leader_gw.clone();
+        async move {
+            let r = gw.serve(ls).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let leader_client = TestClient.serve(lc).await.unwrap();
+    let leader_names: Vec<String> = leader_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(leader_names.contains(&"quest_get".to_string()));
+    assert!(leader_names.contains(&"quest_update_objective".to_string()));
+    assert!(leader_names.contains(&"quest_propose_plan".to_string()));
+    assert!(leader_names.contains(&"quest_request_input".to_string()));
+
+    // quest_update_objective
+    let mut upd_args = Map::new();
+    upd_args.insert("goal".into(), json!("Clarified E2E goal"));
+    upd_args.insert("success_criteria".into(), json!(["E2E passes"]));
+    upd_args.insert("constraints".into(), json!(["No auto-execution"]));
+    upd_args.insert("context_sources".into(), json!(["crates/same-mcp/src/native.rs"]));
+    let upd_res = leader_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_update_objective").with_arguments(upd_args))
+        .await
+        .unwrap();
+    assert_ne!(upd_res.is_error, Some(true));
+
+    // quest_request_input
+    let mut q_args = Map::new();
+    q_args.insert("question".into(), json!("Proceed with SQLite WAL?"));
+    q_args.insert("options".into(), json!(["Yes", "No"]));
+    let q_res = leader_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_request_input").with_arguments(q_args))
+        .await
+        .unwrap();
+    assert_ne!(q_res.is_error, Some(true));
+
+    // quest_propose_plan
+    let mut plan_args = Map::new();
+    plan_args.insert("summary".into(), json!("Two-dev parallel plan"));
+    plan_args.insert(
+        "party_members".into(),
+        json!([
+            { "id": "dev-1", "name": "Dev A", "role": "developer", "description": "Core" },
+            { "id": "dev-2", "name": "Dev B", "role": "developer", "description": "UI" }
+        ]),
+    );
+    plan_args.insert(
+        "tasks".into(),
+        json!([
+            { "id": "t1", "title": "Core work", "assigned_member_id": "dev-1", "depends_on": [], "can_run_parallel": true },
+            { "id": "t2", "title": "UI work", "assigned_member_id": "dev-2", "depends_on": ["t1"], "can_run_parallel": false }
+        ]),
+    );
+    let plan_res = leader_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_propose_plan").with_arguments(plan_args))
+        .await
+        .unwrap();
+    assert_ne!(plan_res.is_error, Some(true));
+
+    // Verify cross-connection UI read consistency immediately reflects MCP updates
+    let ui_quest = ui_storage
+        .get_quest_scoped(&quest.id, &proj.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ui_quest.goal, "Clarified E2E goal");
+    assert_eq!(ui_quest.status, same_core::QuestStatus::AwaitingApproval);
+    let ui_plan = ui_storage
+        .get_latest_quest_plan(&quest.id, &proj.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ui_plan.revision, 1);
+    assert_eq!(ui_plan.party_members.len(), 2);
+    let ui_questions = ui_storage.list_quest_questions(&quest.id, &proj.id).unwrap();
+    assert_eq!(ui_questions.len(), 1);
+    assert_eq!(ui_questions[0].question, "Proceed with SQLite WAL?");
+
+    // 3. Handover to leader2 -> old leader1's live Gateway must be rejected on mutations
+    ui_storage
+        .set_quest_leader_session(&quest.id, &proj.id, &leader2.id)
+        .unwrap();
+
+    let mut hijack_args = Map::new();
+    hijack_args.insert("goal".into(), json!("Hijacked by old leader"));
+    let hijack_res = leader_client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("quest_update_objective").with_arguments(hijack_args),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hijack_res.is_error, Some(true));
+
+    let mut hijack_q = Map::new();
+    hijack_q.insert("question".into(), json!("Old leader question?"));
+    let hijack_q_res = leader_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_request_input").with_arguments(hijack_q))
+        .await
+        .unwrap();
+    assert_eq!(hijack_q_res.is_error, Some(true));
+
+    leader_client.cancel().await.unwrap();
+    let _ = lh.await;
+    leader_gw.shutdown().await;
+
+    // 4. Read Only mode PartyLeader: quest_get allowed, mutating quest_* tools denied
+    let ro_policy = resolve_mcp_policy(
+        &gw_storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader2.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            disable_project_memory: true,
+            allow_personal_memory_read: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ro_gw = McpGatewayServer::new(
+        "prof-quest-ro".into(),
+        Some(leader2.id.clone()),
+        ro_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(gw_storage.clone()),
+        None,
+    );
+    let (roc, ros) = tokio::io::duplex(64 * 1024);
+    let roh = tokio::spawn({
+        let gw = ro_gw.clone();
+        async move {
+            let r = gw.serve(ros).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let ro_client = TestClient.serve(roc).await.unwrap();
+    let ro_names: Vec<String> = ro_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(ro_names.contains(&"quest_get".to_string()));
+    assert!(!ro_names.contains(&"quest_update_objective".to_string()));
+    assert!(!ro_names.contains(&"quest_propose_plan".to_string()));
+    assert!(!ro_names.contains(&"quest_request_input".to_string()));
+
+    let ro_get = ro_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_get"))
+        .await
+        .unwrap();
+    assert_ne!(ro_get.is_error, Some(true));
+
+    let mut ro_upd = Map::new();
+    ro_upd.insert("goal".into(), json!("Blocked in RO"));
+    let ro_upd_res = ro_client
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_update_objective").with_arguments(ro_upd))
+        .await
+        .unwrap();
+    assert_eq!(ro_upd_res.is_error, Some(true));
+
+    ro_client.cancel().await.unwrap();
+    let _ = roh.await;
+    ro_gw.shutdown().await;
+    drop(ui_storage);
+    drop(gw_storage);
+    let _ = std::fs::remove_file(&db_path);
+}

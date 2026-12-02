@@ -33,6 +33,8 @@ pub struct PromptMcpContext {
     pub allow_project_memory: bool,
     /// Explicitly allow Global/Personal Memory reads via Native MCP tools.
     pub allow_personal_memory_read: bool,
+    /// Session role for server-side Native MCP authorization (StandardSession vs PartyLeader).
+    pub native_role: same_mcp::NativeMcpRole,
 }
 
 impl std::fmt::Debug for PromptMcpContext {
@@ -48,6 +50,7 @@ impl std::fmt::Debug for PromptMcpContext {
                 "allow_personal_memory_read",
                 &self.allow_personal_memory_read,
             )
+            .field("native_role", &self.native_role)
             .finish()
     }
 }
@@ -205,7 +208,7 @@ pub async fn prepare_mcp_delivery(
         native_mcp_enabled: ctx.native_mcp_enabled,
         disable_project_memory: !ctx.allow_project_memory,
         allow_personal_memory_read: ctx.allow_personal_memory_read,
-        native_role: same_mcp::NativeMcpRole::StandardSession,
+        native_role: ctx.native_role,
     };
     let mut policy = resolve_mcp_policy(&ctx.storage, &scope_ctx)?;
     policy.agent_target = Some(same_mcp::encode_exec_target(target));
@@ -418,6 +421,7 @@ mod tests {
             native_mcp_enabled: false,
             allow_project_memory: false,
             allow_personal_memory_read: false,
+            native_role: same_mcp::NativeMcpRole::StandardSession,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -486,6 +490,7 @@ mod tests {
             native_mcp_enabled: false,
             allow_project_memory: false,
             allow_personal_memory_read: false,
+            native_role: same_mcp::NativeMcpRole::StandardSession,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -556,6 +561,7 @@ mod tests {
             native_mcp_enabled: true,
             allow_project_memory: true,
             allow_personal_memory_read: false,
+            native_role: same_mcp::NativeMcpRole::StandardSession,
         };
         let ctx_b = PromptMcpContext {
             project_id: Some("proj-b".into()),
