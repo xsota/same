@@ -882,15 +882,29 @@ impl LeaderEventPromptBuilder {
         let member_by_id: HashMap<&str, &PartyMemberRuntime> =
             members.iter().map(|m| (m.id.as_str(), m)).collect();
         for t in tasks {
-            let assignee = member_by_id
-                .get(t.assigned_party_member_id.as_str())
-                .map(|m| m.name.as_str())
-                .unwrap_or("unknown");
+            let member = member_by_id.get(t.assigned_party_member_id.as_str()).copied();
+            let assignee = member.map(|m| m.name.as_str()).unwrap_or("unknown");
+            let member_loc = member
+                .map(|m| {
+                    let wd = m
+                        .workdir_path
+                        .as_deref()
+                        .map(|w| format!(" | workdir={}", escape_runtime_delimiters(w)))
+                        .unwrap_or_default();
+                    let br = m
+                        .branch_name
+                        .as_deref()
+                        .map(|b| format!(" | branch={}", escape_runtime_delimiters(b)))
+                        .unwrap_or_default();
+                    format!("{wd}{br}")
+                })
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- [{}] {} (@{}): status={}",
+                "- [{}] {} (@{}{}): status={}",
                 escape_runtime_delimiters(&t.planned_task_id),
                 escape_runtime_delimiters(&ContextManager::sanitize_text(&t.title)),
                 escape_runtime_delimiters(assignee),
+                member_loc,
                 t.status.as_str(),
             ));
             if let Some(ref summary) = t.result_summary {
@@ -912,6 +926,27 @@ impl LeaderEventPromptBuilder {
                 ));
             }
             out.push('\n');
+            for art in &t.artifacts {
+                let clean = art.sanitized();
+                let loc = clean
+                    .workdir_path
+                    .as_deref()
+                    .map(|w| format!(" @ {}", escape_runtime_delimiters(w)))
+                    .unwrap_or_default();
+                let br = clean
+                    .branch_name
+                    .as_deref()
+                    .map(|b| format!(" [{}]", escape_runtime_delimiters(b)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  * artifact [{}] {}: {}{}{}\n",
+                    clean.kind.as_str(),
+                    escape_runtime_delimiters(&clean.label),
+                    escape_runtime_delimiters(&clean.value),
+                    loc,
+                    br,
+                ));
+            }
         }
         out.push_str("</same_leader_events>\n\n");
 

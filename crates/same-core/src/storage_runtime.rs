@@ -1413,11 +1413,16 @@ impl Storage {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let (proj_id, quest_status_str, leader_sid): (String, String, Option<String>) = tx
+        let (proj_id, quest_status_str, leader_sid, approved_plan_id): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = tx
             .query_row(
-                "SELECT project_id, status, leader_session_id FROM quests WHERE id = ?1",
+                "SELECT project_id, status, leader_session_id, approved_plan_id FROM quests WHERE id = ?1",
                 params![quest_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
@@ -1465,6 +1470,37 @@ impl Storage {
         run.updated_at = now;
 
         if ready_for_completion {
+            if approved_plan_id.as_deref() != Some(run.plan_id.as_str()) {
+                bail!(
+                    "Cannot mark quest '{quest_id}' ready for completion: run '{}' belongs to superseded or invalidated plan '{}'",
+                    run.id,
+                    run.plan_id
+                );
+            }
+            let plan_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM quest_plans WHERE id = ?1 AND quest_id = ?2",
+                    params![run.plan_id, quest_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if plan_status.as_deref() != Some("approved") {
+                bail!(
+                    "Cannot mark quest '{quest_id}' ready for completion: plan '{}' is no longer approved",
+                    run.plan_id
+                );
+            }
+            let pending_proposals: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM quest_plans
+                 WHERE quest_id = ?1 AND status IN ('draft', 'proposed')",
+                params![quest_id],
+                |r| r.get(0),
+            )?;
+            if pending_proposals > 0 {
+                bail!(
+                    "Cannot mark quest '{quest_id}' ready for completion while a replacement plan awaits approval"
+                );
+            }
             let all_tasks = list_tasks_tx(&tx, &run.id)?;
             let eval = evaluate_dag_schedule(&all_tasks);
             if !eval.all_tasks_completed {

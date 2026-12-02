@@ -308,10 +308,14 @@ impl SameAppView {
                 )
             } else if !is_read_only {
                 if let Some(ref repo) = git_repo_root {
+                    let safe_member_slug = sanitize_git_branch_segment(
+                        &member.planned_member_id,
+                        &member.id[..member.id.len().min(8)],
+                    );
                     let base_slug = format!(
                         "quest-{}-{}",
                         &run.id[..run.id.len().min(6)],
-                        member.planned_member_id
+                        safe_member_slug
                     );
                     let slug = unique_worktree_branch(repo, &base_slug);
                     let start_point = run
@@ -407,8 +411,6 @@ impl SameAppView {
                 is_read_only,
             );
 
-            // Persist the dispatched task prompt as a user message in the member's session so
-            // the user can inspect the member's full conversation in the Chat view.
             let user_msg = Message {
                 id: Uuid::new_v4().to_string(),
                 session_id: session_id.clone(),
@@ -423,7 +425,6 @@ impl SameAppView {
                 model: claimed_member.model.clone(),
                 created_at: Utc::now(),
             };
-            let _ = self.storage.append_message(&user_msg);
 
             let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
             let explicit_skill_pairs: Vec<(String, PathBuf)> = if member.skills.is_empty() {
@@ -458,7 +459,6 @@ impl SameAppView {
                 finished_at: None,
                 error: None,
             };
-            let _ = self.storage.insert_agent_run(&agent_run);
             self.active_runs.insert(
                 session_id.clone(),
                 parallel::ActiveRunInfo {
@@ -515,47 +515,53 @@ impl SameAppView {
                 }),
             });
 
-            if let Err(err) = start_res {
-                self.live_drafts.remove(&session_id);
-                self.active_runs.remove(&session_id);
-                let err_str = format!("{err:#}");
-                let _ = self.storage.finish_agent_run(
-                    &run_record_id,
-                    AgentRunStatus::Failed,
-                    Some(&err_str),
-                );
-                let lower = err_str.to_lowercase();
-                let is_capacity_rejection = lower.contains("concurrent")
-                    || lower.contains("capacity")
-                    || lower.contains("simultaneous")
-                    || lower.contains("already running")
-                    || lower.contains("max") && lower.contains("session");
-                if is_capacity_rejection {
-                    // Temporary admission limit: release attempt back to Ready and schedule
-                    // an asynchronous retry independent of UI project selection.
-                    let _ = self
-                        .storage
-                        .release_claimed_attempt_as_ready(&claimed_task.id, &attempt.id);
-                    if !self
-                        .quest_ui
-                        .deferred_dispatch_runs
-                        .iter()
-                        .any(|id| id == &run.id)
-                    {
-                        self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
+            match start_res {
+                Ok(()) => {
+                    // Only persist message and AgentRun after admission succeeds so capacity
+                    // retries never accumulate duplicate messages or failed run records.
+                    let _ = self.storage.append_message(&user_msg);
+                    let _ = self.storage.insert_agent_run(&agent_run);
+                }
+                Err(err) => {
+                    self.live_drafts.remove(&session_id);
+                    self.active_runs.remove(&session_id);
+                    let err_str = format!("{err:#}");
+                    let lower = err_str.to_lowercase();
+                    let is_capacity_rejection = lower.contains("concurrent")
+                        || lower.contains("capacity")
+                        || lower.contains("simultaneous")
+                        || lower.contains("already running")
+                        || (lower.contains("max") && lower.contains("session"));
+                    if is_capacity_rejection {
+                        // Temporary admission limit: release attempt back to Ready and schedule
+                        // an asynchronous retry independent of UI project selection.
+                        let _ = self
+                            .storage
+                            .release_claimed_attempt_as_ready(&claimed_task.id, &attempt.id);
+                        if !self
+                            .quest_ui
+                            .deferred_dispatch_runs
+                            .iter()
+                            .any(|id| id == &run.id)
+                        {
+                            self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
+                        }
+                        self.schedule_deferred_dispatch_retry(cx);
+                        break;
+                    } else {
+                        let kind = TaskFailureKind::classify_error(&err_str);
+                        let _ = self.storage.finalize_task_turn(
+                            &claimed_task.id,
+                            &attempt.id,
+                            TurnFinishOutcome::Failed {
+                                kind,
+                                error: err_str,
+                            },
+                        );
+                        // Deliver queued failure event to the Party Leader since no session
+                        // terminal event will fire for a synchronous start failure.
+                        self.deliver_pending_leader_events(&run.id, cx);
                     }
-                    self.schedule_deferred_dispatch_retry(cx);
-                    break;
-                } else {
-                    let kind = TaskFailureKind::classify_error(&err_str);
-                    let _ = self.storage.finalize_task_turn(
-                        &claimed_task.id,
-                        &attempt.id,
-                        TurnFinishOutcome::Failed {
-                            kind,
-                            error: err_str,
-                        },
-                    );
                 }
             }
         }
@@ -599,18 +605,26 @@ impl SameAppView {
 
         // 2. Party Leader turn completion path: acknowledge delivered events ONLY on Succeeded,
         //    and resolve Quest from SQLite so project switches never orphan pending events.
-        if let Some(in_flight_ids) = self.quest_ui.in_flight_leader_events.remove(session_id) {
-            if succeeded {
-                let _ = self.storage.mark_leader_events_delivered(&in_flight_ids);
+        //    If an unrelated manual Leader turn failed/cancelled, still drain queued events.
+        let was_event_delivery = self.quest_ui.in_flight_leader_events.remove(session_id);
+        let should_drain_leader_queue = match was_event_delivery {
+            Some(in_flight_ids) => {
+                if succeeded {
+                    let _ = self.storage.mark_leader_events_delivered(&in_flight_ids);
+                    true
+                } else {
+                    false
+                }
             }
-        }
+            None => true,
+        };
         if let Ok(Some((quest_id, project_id))) = self.storage.get_quest_by_leader_session(session_id)
         {
             if let Ok(Some(run)) = self.storage.get_latest_quest_run(&quest_id, &project_id) {
                 if run.status == QuestRunStatus::Running {
                     self.dispatch_ready_quest_tasks(&run.id, cx);
                 }
-                if succeeded {
+                if should_drain_leader_queue {
                     self.deliver_pending_leader_events(&run.id, cx);
                 }
                 self.refresh_active_quest_state();
@@ -764,7 +778,6 @@ impl SameAppView {
             model: leader_session.model.clone(),
             created_at: Utc::now(),
         };
-        let _ = self.storage.append_message(&user_msg);
 
         let run_record_id = Uuid::new_v4().to_string();
         let agent_run = AgentRun {
@@ -778,7 +791,6 @@ impl SameAppView {
             finished_at: None,
             error: None,
         };
-        let _ = self.storage.insert_agent_run(&agent_run);
         self.active_runs.insert(
             leader_sid.clone(),
             parallel::ActiveRunInfo {
@@ -837,6 +849,9 @@ impl SameAppView {
 
         match start_res {
             Ok(()) => {
+                // Only persist message and AgentRun after admission succeeds.
+                let _ = self.storage.append_message(&user_msg);
+                let _ = self.storage.insert_agent_run(&agent_run);
                 // Track in flight; only mark delivered in SQLite once this Leader turn succeeds.
                 let ids: Vec<String> = pending.into_iter().map(|e| e.id).collect();
                 self.quest_ui
@@ -847,11 +862,6 @@ impl SameAppView {
                 self.live_drafts.remove(&leader_sid);
                 self.active_runs.remove(&leader_sid);
                 let err_str = format!("{err:#}");
-                let _ = self.storage.finish_agent_run(
-                    &run_record_id,
-                    AgentRunStatus::Failed,
-                    Some(&err_str),
-                );
                 let lower = err_str.to_lowercase();
                 let is_capacity_rejection = lower.contains("concurrent")
                     || lower.contains("capacity")
@@ -903,6 +913,27 @@ impl SameAppView {
             .filter(|p| p.enabled)
             .cloned()
             .or_else(|| self.config.providers.iter().find(|p| p.enabled).cloned())
+    }
+}
+
+/// Normalizes a planned member ID into a Git-ref-safe branch name segment.
+fn sanitize_git_branch_segment(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(32).collect()
     }
 }
 
