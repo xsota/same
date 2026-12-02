@@ -428,14 +428,28 @@ impl SameAppView {
                     match create_worktree(repo, &wt_path, &slug, start_point.as_deref()) {
                         Ok(info) => {
                             // Preserve the project's relative subdirectory inside the new worktree.
-                            let effective_path = if let Ok(rel) = project_dir.strip_prefix(repo) {
-                                if rel.as_os_str().is_empty() {
-                                    info.path.clone()
-                                } else {
-                                    info.path.join(rel)
-                                }
-                            } else {
+                            // Canonicalize both paths first so symlinks or non-canonical prefixes
+                            // never cause a silent fallback to the worktree root.
+                            let canon_project = std::fs::canonicalize(&project_dir)
+                                .unwrap_or_else(|_| project_dir.clone());
+                            let canon_repo = std::fs::canonicalize(repo)
+                                .unwrap_or_else(|_| repo.clone());
+                            let Ok(rel) = canon_project.strip_prefix(&canon_repo) else {
+                                let msg = format!(
+                                    "プロジェクトディレクトリ ({}) とリポジトリルート ({}) の相対パスを解決できないためタスク [{}] を開始できません",
+                                    project_dir.display(),
+                                    repo.display(),
+                                    task.planned_task_id
+                                );
+                                let _ = self.storage.record_task_setup_error(&task.id, &msg);
+                                self.logs.push(format!("[quest-runtime] {msg}"));
+                                self.note(NoteKind::Warning, msg);
+                                continue;
+                            };
+                            let effective_path = if rel.as_os_str().is_empty() {
                                 info.path.clone()
+                            } else {
+                                info.path.join(rel)
                             };
                             if !effective_path.is_dir() {
                                 let msg = format!(
@@ -668,6 +682,10 @@ impl SameAppView {
                     // retries never accumulate duplicate messages or failed run records.
                     let _ = self.storage.append_message(&user_msg);
                     let _ = self.storage.insert_agent_run(&agent_run);
+                    if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                        self.messages.push(user_msg);
+                        cx.notify();
+                    }
                 }
                 Err(err) => {
                     self.live_drafts.remove(&session_id);
@@ -1021,6 +1039,10 @@ impl SameAppView {
                 // Only persist message and AgentRun after admission succeeds.
                 let _ = self.storage.append_message(&user_msg);
                 let _ = self.storage.insert_agent_run(&agent_run);
+                if self.selected_session_id.as_deref() == Some(leader_sid.as_str()) {
+                    self.messages.push(user_msg);
+                    cx.notify();
+                }
                 // Track in flight; only mark delivered in SQLite once this Leader turn succeeds.
                 let ids: Vec<String> = pending.into_iter().map(|e| e.id).collect();
                 self.quest_ui

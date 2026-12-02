@@ -349,20 +349,20 @@ pub fn list_native_tools(policy: &NativeMcpPolicy, read_only: bool) -> Vec<Tool>
             }),
         ));
 
-        tools.push(make_tool(
-            "quest_submit_evaluation",
-            "[SAME Native / Party Leader] Submit evaluation of Quest execution results against success criteria. When ready_for_completion is true and all tasks are completed, moves the Quest to AwaitingCompletion for explicit user approval (never marks Completed directly).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "summary": { "type": "string", "description": "Evaluation of results, artifacts, and any remaining gaps" },
-                    "ready_for_completion": { "type": "boolean", "description": "True if all success criteria are satisfied and ready for user completion approval" }
-                },
-                "required": ["summary", "ready_for_completion"]
-            }),
-        ));
-
         if policy.can_mutate_quest(read_only) {
+            tools.push(make_tool(
+                "quest_submit_evaluation",
+                "[SAME Native / Party Leader] Submit evaluation of Quest execution results against success criteria. When ready_for_completion is true and all tasks are completed, moves the Quest to AwaitingCompletion for explicit user approval (never marks Completed directly).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "Evaluation of results, artifacts, and any remaining gaps" },
+                        "ready_for_completion": { "type": "boolean", "description": "True if all success criteria are satisfied and ready for user completion approval" }
+                    },
+                    "required": ["summary", "ready_for_completion"]
+                }),
+            ));
+
             tools.push(make_tool(
                 "quest_update_objective",
                 "[SAME Native / Party Leader] Update the clarified Quest objective, background, success criteria, constraints, and collected context/sources. Changing goal, success criteria, or constraints invalidates any existing plan approval.",
@@ -1321,9 +1321,9 @@ fn execute_native_tool_blocking(
         }
 
         "quest_submit_evaluation" => {
-            if !policy.has_quest_tools() {
+            if !policy.can_mutate_quest(read_only) {
                 let msg =
-                    "quest_submit_evaluation is only available to an active Party Leader session"
+                    "quest_submit_evaluation is denied in Read Only mode or outside an active Party Leader session"
                         .to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }

@@ -2322,8 +2322,25 @@ impl Storage {
     }
 
     pub fn delete_quest(&self, quest_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM quests WHERE id = ?1", params![quest_id])?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let active_runs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM quest_runs WHERE quest_id = ?1 AND status IN ('running', 'pausing')",
+            params![quest_id],
+            |r| r.get(0),
+        )?;
+        let active_tasks: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM quest_tasks WHERE quest_id = ?1 AND active_attempt_id IS NOT NULL",
+            params![quest_id],
+            |r| r.get(0),
+        )?;
+        if active_runs > 0 || active_tasks > 0 {
+            anyhow::bail!(
+                "Cannot delete Quest while Party Execution is active; pause and stop all running tasks first"
+            );
+        }
+        tx.execute("DELETE FROM quests WHERE id = ?1", params![quest_id])?;
+        tx.commit()?;
         Ok(())
     }
 
