@@ -125,6 +125,15 @@ impl SameAppView {
                             .await;
                         let _ = cx.update(|cx| {
                             let _ = this.update(cx, |this, _cx| {
+                                let still_pausing = this
+                                    .storage
+                                    .get_quest_run(&rid_owned)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|r| r.status == QuestRunStatus::Pausing);
+                                if !still_pausing {
+                                    return;
+                                }
                                 if let Ok((still_run, still_active)) =
                                     this.storage.request_pause_quest_run(&rid_owned, &pid_owned)
                                 {
@@ -326,14 +335,14 @@ impl SameAppView {
             // - For writable members in a Git repo, isolate into a dedicated worktree so
             //   parallel writers do not collide (and never auto-delete worktrees on finish).
             // - For Read Only members or non-Git projects, use the project directory.
-            let (workdir_path, branch_name, is_wt) = if let Some(ref existing_wd) =
-                member
-                    .workdir_path
-                    .as_ref()
-                    .filter(|p| Path::new(p.as_str()).is_dir())
-            {
+            let can_reuse_existing = member
+                .workdir_path
+                .as_ref()
+                .is_some_and(|p| Path::new(p.as_str()).is_dir())
+                && (is_read_only || git_repo_root.is_none() || member.is_worktree);
+            let (workdir_path, branch_name, is_wt) = if can_reuse_existing {
                 (
-                    (*existing_wd).clone(),
+                    member.workdir_path.clone().unwrap(),
                     member.branch_name.clone(),
                     member.is_worktree,
                 )
@@ -637,6 +646,7 @@ impl SameAppView {
                     ));
                 }
             }
+            self.retry_deferred_quest_dispatches(cx);
             return;
         }
 
@@ -665,7 +675,6 @@ impl SameAppView {
                     self.deliver_pending_leader_events(&run.id, cx);
                 }
                 self.refresh_active_quest_state();
-                return;
             }
         }
 
@@ -960,6 +969,7 @@ fn is_transient_admission_error(lower_err: &str) -> bool {
         || lower_err.contains("already running")
         || (lower_err.contains("max") && lower_err.contains("session"))
         || lower_err.contains("updating")
+        || lower_err.contains("being updated")
         || lower_err.contains("update in progress")
 }
 
