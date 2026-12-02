@@ -461,6 +461,8 @@ impl Storage {
         task.status = QuestTaskStatus::Running;
         task.active_attempt_id = Some(attempt.id.clone());
         task.attempt_count = next_budget_used;
+        task.result_summary = None;
+        task.artifacts.clear();
         task.blocker_reason = None;
         task.error = None;
         task.failure_kind = None;
@@ -472,6 +474,7 @@ impl Storage {
         tx.execute(
             "UPDATE quest_tasks
              SET status = 'running', active_attempt_id = ?2, attempt_count = ?3,
+                 result_summary = NULL, artifacts_json = '[]',
                  blocker_reason = NULL, error = NULL, failure_kind = NULL,
                  started_at = COALESCE(started_at, ?4), updated_at = ?4
              WHERE id = ?1",
@@ -1517,6 +1520,19 @@ impl Storage {
             )?;
             tx.execute(
                 "UPDATE quests SET status = 'awaiting_completion', updated_at = ?2 WHERE id = ?1",
+                params![quest_id, now.to_rfc3339()],
+            )?;
+        } else if run.status == QuestRunStatus::AwaitingCompletion {
+            // Withdraw pending completion when a later evaluation identifies unresolved gaps.
+            run.status = QuestRunStatus::Running;
+            tx.execute(
+                "UPDATE quest_runs
+                 SET status = 'running', leader_summary = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                params![run.id, run.leader_summary, now.to_rfc3339()],
+            )?;
+            tx.execute(
+                "UPDATE quests SET status = 'running', updated_at = ?2 WHERE id = ?1",
                 params![quest_id, now.to_rfc3339()],
             )?;
         } else {

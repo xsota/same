@@ -276,10 +276,9 @@ impl SameAppView {
                 ));
                 continue;
             };
-            let mode = member
+            let base_mode = member
                 .approval_mode
                 .unwrap_or(self.config.default_approval_mode);
-            let is_read_only = mode == ApprovalMode::Plan;
 
             // Reuse existing member session on resume, or create a dedicated member session.
             let session_id = match member.session_id.as_deref() {
@@ -296,8 +295,10 @@ impl SameAppView {
                         member.model.as_deref(),
                     ) {
                         Ok(mut sess) => {
-                            let _ = self.storage.set_session_approval_mode(&sess.id, Some(mode));
-                            sess.approval_mode = Some(mode);
+                            let _ = self
+                                .storage
+                                .set_session_approval_mode(&sess.id, Some(base_mode));
+                            sess.approval_mode = Some(base_mode);
                             let sid = sess.id.clone();
                             if self.selected_project_id.as_deref() == Some(project.id.as_str()) {
                                 self.sessions.insert(0, sess);
@@ -313,6 +314,23 @@ impl SameAppView {
                         }
                     }
                 }
+            };
+
+            // Honor both Plan approval mode and explicit/default Read Only workdir setting.
+            let persisted_member_wd = self
+                .storage
+                .get_session_workdir(&session_id)
+                .ok()
+                .flatten();
+            let wd_read_only = persisted_member_wd
+                .as_ref()
+                .map(|w| w.mode == WorkdirMode::ReadOnly)
+                .unwrap_or(self.config.default_workdir_mode == WorkdirMode::ReadOnly);
+            let is_read_only = base_mode == ApprovalMode::Plan || wd_read_only;
+            let mode = if is_read_only {
+                ApprovalMode::Plan
+            } else {
+                base_mode
             };
 
             // If the target member session is already running (e.g. an interactive user turn),
@@ -545,7 +563,12 @@ impl SameAppView {
                 skill_sync: Some(same_agent::PromptSkillSync {
                     synchronizer: self.skills_ui.synchronizer.clone(),
                     project_id: Some(project.id.clone()),
-                    resolution: self.skills_ui.resolution.clone(),
+                    resolution: same_core::skills::resolve_skills(
+                        Some(project.id.as_str()),
+                        &self.skills_ui.skills,
+                        &self.skills_ui.assignments,
+                        &self.skills_ui.external_skills,
+                    ),
                     explicit_skills: explicit_skill_pairs,
                 }),
                 mcp_context: Some(same_agent::PromptMcpContext {
@@ -878,7 +901,12 @@ impl SameAppView {
             skill_sync: Some(same_agent::PromptSkillSync {
                 synchronizer: self.skills_ui.synchronizer.clone(),
                 project_id: Some(project.id.clone()),
-                resolution: self.skills_ui.resolution.clone(),
+                resolution: same_core::skills::resolve_skills(
+                    Some(project.id.as_str()),
+                    &self.skills_ui.skills,
+                    &self.skills_ui.assignments,
+                    &self.skills_ui.external_skills,
+                ),
                 explicit_skills: Vec::new(),
             }),
             mcp_context: Some(same_agent::PromptMcpContext {
