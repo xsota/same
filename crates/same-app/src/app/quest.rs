@@ -324,8 +324,15 @@ impl SameAppView {
         let Some(quest) = self.quests.iter().find(|q| q.id == quest_id).cloned() else {
             return;
         };
+        let inherited_workdir = quest.leader_session_id.as_deref().and_then(|old_lid| {
+            self.session_workdirs
+                .get(old_lid)
+                .cloned()
+                .or_else(|| self.storage.get_session_workdir(old_lid).ok().flatten())
+                .filter(|w| !w.path.is_empty())
+        });
         if self
-            .create_quest_leader_session(&pid, &quest, None, window, cx)
+            .create_quest_leader_session(&pid, &quest, inherited_workdir, window, cx)
             .is_some()
         {
             self.note(
@@ -432,8 +439,16 @@ impl SameAppView {
             "Please revise the proposed plan: ",
         )
         .to_string();
+        let existing = self.prompt_input.read(cx).value().to_string();
+        let next_value = if existing.trim().is_empty() {
+            prefix
+        } else if existing.starts_with(&prefix) {
+            existing
+        } else {
+            format!("{prefix}{existing}")
+        };
         self.prompt_input.update(cx, |s, cx| {
-            s.set_value(prefix, window, cx);
+            s.set_value(next_value, window, cx);
             s.focus(window, cx);
         });
     }
@@ -649,15 +664,25 @@ impl SameAppView {
                                         )),
                                 )
                             })
-                            .when(!expanded && !quest.goal.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(theme.muted_foreground)
-                                        .child(quest.goal.clone()),
-                                )
-                            }),
+                            .when(
+                                !expanded
+                                    && (!quest.goal.is_empty()
+                                        || !quest.initial_request.is_empty()),
+                                |el| {
+                                    let preview = if !quest.goal.is_empty() {
+                                        quest.goal.clone()
+                                    } else {
+                                        quest.initial_request.clone()
+                                    };
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(theme.muted_foreground)
+                                            .child(preview),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         div()
@@ -695,8 +720,9 @@ impl SameAppView {
                 .max_h(px(320.0))
                 .overflow_y_scroll();
 
-            // 1. Objective / Criteria / Constraints / Context
+            // 1. Objective / Initial Request / Criteria / Constraints / Context
             if !quest.goal.is_empty()
+                || !quest.initial_request.is_empty()
                 || !quest.background.is_empty()
                 || !quest.success_criteria.is_empty()
                 || !quest.constraints.is_empty()
@@ -721,6 +747,18 @@ impl SameAppView {
                                 "{}: {}",
                                 t(lang, "目的", "Objective"),
                                 quest.goal
+                            )),
+                    );
+                } else if !quest.initial_request.is_empty() {
+                    def_box = def_box.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(format!(
+                                "{}: {}",
+                                t(lang, "初期依頼", "Initial Request"),
+                                quest.initial_request
                             )),
                     );
                 }

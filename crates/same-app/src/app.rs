@@ -4693,18 +4693,23 @@ impl SameAppView {
             None
         };
 
-        // Check whether this session is the authorized Party Leader for a Quest.
-        // Always read fresh state from SQLite so handover and MCP updates are authoritative.
-        let active_leader_quest = session.quest_id.as_deref().and_then(|qid| {
+        // Load the Quest attached to this session (if any) directly from SQLite so handover
+        // and MCP updates are always authoritative.
+        let session_quest = session.quest_id.as_deref().and_then(|qid| {
             self.storage
                 .get_quest_scoped(qid, &project.id)
                 .ok()
                 .flatten()
-                .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()))
         });
+        let active_leader_quest = session_quest
+            .as_ref()
+            .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
         let is_party_leader = active_leader_quest.is_some();
+        let is_former_leader = session_quest
+            .as_ref()
+            .is_some_and(|q| q.leader_session_id.is_some() && !is_party_leader);
 
-        let quest_state_snapshot: Option<String> = active_leader_quest.as_ref().map(|q| {
+        let quest_state_snapshot: Option<String> = active_leader_quest.map(|q| {
             let latest_plan = self
                 .storage
                 .get_latest_quest_plan(&q.id, &q.project_id)
@@ -4877,15 +4882,23 @@ impl SameAppView {
             }
         }
 
-        let quest_pre_approval_gate = active_leader_quest.as_ref().is_some_and(|q| {
-            matches!(
-                q.status,
-                same_core::QuestStatus::Clarifying
-                    | same_core::QuestStatus::Planning
-                    | same_core::QuestStatus::AwaitingApproval
-            )
+        // Lock workspace writes and external MCP mutations whenever:
+        // - the session is a former/non-leader session on a leader-managed Quest, OR
+        // - the Quest is in a planning/pre-execution status (Clarifying, Planning, AwaitingApproval,
+        //   or Approved — actual party execution starts in Phase 4 when transitioning to Running).
+        // Keeping Approved turns read-only also ensures proposing a replacement plan mid-turn
+        // never leaves write permissions active while the replacement awaits approval.
+        let quest_write_gate = session_quest.as_ref().is_some_and(|q| {
+            is_former_leader
+                || matches!(
+                    q.status,
+                    same_core::QuestStatus::Clarifying
+                        | same_core::QuestStatus::Planning
+                        | same_core::QuestStatus::AwaitingApproval
+                        | same_core::QuestStatus::Approved
+                )
         });
-        let mode = if read_only || quest_pre_approval_gate {
+        let mode = if read_only || quest_write_gate {
             ApprovalMode::Plan
         } else {
             self.session_mode(&session)
@@ -4967,7 +4980,7 @@ impl SameAppView {
             attachments,
             exec,
             mode,
-            read_only: read_only || quest_pre_approval_gate,
+            read_only: read_only || quest_write_gate,
             fallback_handoff_prompt,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
@@ -4990,7 +5003,7 @@ impl SameAppView {
                 },
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                allow_quest_planning_mutations: !read_only && quest_pre_approval_gate,
+                allow_quest_planning_mutations: !read_only && is_party_leader && quest_write_gate,
             }),
         });
         if let Err(err) = start_res {
