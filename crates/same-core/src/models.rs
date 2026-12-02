@@ -105,6 +105,12 @@ pub struct Quest {
     /// Immutable approved plan ID in `quest_plans` (cleared if objective/criteria/constraints change).
     #[serde(default)]
     pub approved_plan_id: Option<String>,
+    /// Parent quest ID when this quest was created via selective inheritance.
+    #[serde(default)]
+    pub parent_quest_id: Option<String>,
+    /// Inherited categories carried over from `parent_quest_id`.
+    #[serde(default)]
+    pub inherited_fields: Vec<String>,
     pub status: QuestStatus,
     pub pinned: bool,
     pub created_at: DateTime<Utc>,

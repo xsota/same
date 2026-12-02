@@ -20,10 +20,11 @@ pub use config::{
     MIN_FONT_SIZE,
 };
 pub use consolidation::{
-    apply_consolidation_plan, build_project_consolidation_prompt,
-    build_session_consolidation_prompt, parse_consolidation_output,
-    same_memory_consolidation_system_skill_md, ConsolidationApplyReport, ConsolidationKind,
-    ConsolidationPlan, ConsolidationProposalDraft, ConsolidationRunRecord,
+    apply_consolidation_plan, apply_quest_consolidation_plan, build_project_consolidation_prompt,
+    build_quest_consolidation_prompt, build_session_consolidation_prompt,
+    parse_consolidation_output, same_memory_consolidation_system_skill_md,
+    ConsolidationApplyReport, ConsolidationKind, ConsolidationPlan, ConsolidationProposalDraft,
+    ConsolidationRunRecord, QuestConsolidationInput,
 };
 pub use context::{
     ContextManager, HandoffPayload, HandoffRequest, DEFAULT_FULL_BUDGET_TOKENS,
@@ -46,16 +47,21 @@ pub use memory::{
 };
 pub use models::*;
 pub use quest::{
-    same_party_leader_system_skill_md, validate_quest_plan, validate_quest_status_transition,
-    PlannedPartyMember, PlannedTask, QuestContextBuilder, QuestDefinitionUpdate, QuestPlan,
-    QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
+    build_inherited_quest_fields, same_party_leader_system_skill_md, validate_quest_plan,
+    validate_quest_status_transition, InheritedQuestFields, PartyMemberProposalKind,
+    PartyMemberProposalResult, PlannedPartyMember, PlannedTask, QuestContextBuilder,
+    QuestDefinitionUpdate, QuestInheritableSnapshot, QuestInheritanceField,
+    QuestInheritanceRequest, QuestInheritanceSelection, QuestPlan, QuestPlanStatus, QuestQuestion,
+    QuestQuestionStatus,
 };
 pub use runtime::{
     evaluate_dag_schedule, instantiate_run_entities, is_dependency_blocked,
-    select_dispatchable_tasks, DagEvaluation, LeaderEvent, LeaderEventKind,
-    LeaderEventPromptBuilder, PartyMemberRuntime, PartyMemberStatus, QuestRun, QuestRunStatus,
-    QuestTaskRuntime, QuestTaskStatus, TaskArtifact, TaskArtifactKind, TaskAttempt,
-    TaskAttemptStatus, TaskContextBuilder, TaskFailureKind, TurnFinishOutcome,
+    select_dispatchable_tasks, validate_runtime_task_dag, DagEvaluation, DynamicTaskAdd,
+    DynamicTaskUpdate, InstructionSender, LeaderEvent, LeaderEventKind, LeaderEventPromptBuilder,
+    MemberInstruction, PartyMemberModelOverride, PartyMemberRuntime, PartyMemberStatus,
+    QuestCompletionReport, QuestCompletionReportInput, QuestRun, QuestRunStatus, QuestTaskRuntime,
+    QuestTaskStatus, RecoveredRunSummary, StartupRecoveryReport, TaskArtifact, TaskArtifactKind,
+    TaskAttempt, TaskAttemptStatus, TaskContextBuilder, TaskFailureKind, TurnFinishOutcome,
 };
 pub use provider_version::{
     extract_semver, is_newer_semver, CompatibilityStatus, InstallMethod, LatestVersionInfo,

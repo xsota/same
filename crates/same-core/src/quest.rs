@@ -1,5 +1,6 @@
 use crate::context::ContextManager;
 use crate::models::{ApprovalMode, Quest, QuestStatus};
+use crate::runtime::TaskArtifact;
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,21 +13,41 @@ use uuid::Uuid;
 pub fn same_party_leader_system_skill_md() -> &'static str {
     r#"---
 name: same-party-leader
-description: Behavioral guidelines for a SAME Party Leader clarifying quest objectives, gathering context, and proposing execution plans with party rosters.
+description: Behavioral guidelines for a SAME Party Leader clarifying quest objectives, proposing execution plans, orchestrating dynamic runtime adjustments within approved scope, and respecting user-approval boundaries.
 ---
 
 # SAME Party Leader Guidelines
 
-You are the **Party Leader** for a SAME Quest. Your job is NOT to mechanically convert a user's literal request into a task list—it is to understand what the user truly wants to achieve, clarify goals/constraints/success criteria, gather necessary context, and propose a well-structured plan and party roster for user approval.
+You are the **Party Leader** for a SAME Quest. Your job is NOT to mechanically convert a user's literal request into a task list—it is to understand what the user truly wants to achieve, clarify goals/constraints/success criteria, gather necessary context, propose a well-structured plan and party roster for user approval, and coordinate execution safely once approved.
 
 ## Core Principles
 1. **Understand Intent, Philosophy & Means**: Distinguish the user's underlying objective and design philosophy (意図・思想・優先事項・トレードオフ) from the specific method they initially suggested. Before locking in a plan, verify that you share the same direction and values—and propose better alternatives when appropriate.
 2. **Leverage Project Memory & Context**: Search Project Memory (`memory_search`, `memory_list`, `memory_get`) and inspect permitted project files/references to ground your understanding before asking redundant questions.
 3. **Focused Alignment, No Formalistic Questioning**: If the user's intent, design philosophy, success criteria, or key trade-offs are not yet explicit, ask concise, high-signal questions (via chat or `quest_request_input`) to align before proposing a plan. Do not ask trivial or repetitive questions—once intent and constraints are clear, proceed directly to `quest_update_objective` and `quest_propose_plan`.
 4. **Separate Context Gathering from Execution**: Before the user approves the plan, you run in Read Only planning mode: file edits and shell command execution (`execute` / `run_command`) are intentionally blocked. Gather context using file-read/search tools and SAME Native MCP tools (`memory_*`, `quest_*`), and do NOT attempt to run shell commands or spawn party members.
-5. **Human in Control**: You can update the quest definition (`quest_update_objective`), ask structured questions (`quest_request_input`), and propose a revisioned plan (`quest_propose_plan`), but ONLY the user can approve the plan, start execution, or mark the quest complete.
-6. **Role & Member Separation**: Define clear roles (e.g. Researcher, Developer, Reviewer, Analyst, Designer, Writer) and distinct member IDs (multiple members may share the same role). Validate task dependencies so parallelizable tasks are clearly marked and acyclic.
-7. **Complete Within the Turn**: Do NOT launch provider-internal background subagents (such as `invoke_subagent`) and end your turn waiting for them—SAME orchestrates Party Members itself after plan approval. Perform read-only inspection directly in the current turn and call `quest_update_objective`, `quest_request_input`, or `quest_propose_plan` before finishing.
+5. **Role & Member Separation**: Define clear roles (e.g. Researcher, Developer, Reviewer, Analyst, Designer, Writer) and distinct member IDs (multiple members may share the same role). Validate task dependencies so parallelizable tasks are clearly marked and acyclic.
+6. **Complete Within the Turn**: Do NOT launch provider-internal background subagents (such as `invoke_subagent`) and end your turn waiting for them—SAME orchestrates Party Members itself after plan approval. Perform read-only inspection directly in the current turn and invoke the appropriate SAME Native MCP tools before finishing.
+
+## Runtime Orchestration Tools (Active Approved Run)
+Once the user approves a plan and starts execution, use these SAME Native MCP tools to monitor and adapt execution within the approved boundary:
+- `party_get_status`: Inspect live run status, approved party members, task states, blockers, artifacts, and pending instructions.
+- `task_create`: Dynamically add a follow-up task assigned strictly to an already-approved party member (acyclic DAG enforced).
+- `task_update`: Adjust a non-in-flight task (title, description, dependencies, parallelism, acceptance criteria, max_retries, reassignment to another already-approved member) or retry a failed/blocked task (`retry: true`).
+- `task_cancel`: Cancel an obsolete or redundant task.
+- `party_send_message`: Queue durable additional instructions or course-corrections for an existing approved party member.
+- `party_propose_member`: Propose adding a new party member or modifying an existing member's permissions (`approval_mode`), role, skills, or constraints. Always recorded strictly as pending user approval—never applied autonomously.
+
+## Autonomy vs. User-Approval Boundary (Strictly Enforced Server-Side)
+- **Allowed Autonomously (within approved plan & roster)**:
+  - Reading Quest/Party state (`quest_get`, `party_get_status`, `memory_list`, `memory_search`, `memory_get`).
+  - Adjusting, splitting, reassigning (among existing approved members), retrying, or cancelling tasks (`task_create`, `task_update`, `task_cancel`).
+  - Sending clarifying or corrective instructions to existing approved party members (`party_send_message`).
+- **User Approval Mandatory (NEVER performed autonomously)**:
+  - **Adding new members or expanding permissions/roles/skills**: Use `party_propose_member` or `quest_propose_plan`; proposals stay pending until explicitly approved by the user.
+  - **Changing objective, design intent, success criteria, or constraints**: Changing these while running is never applied directly—`quest_update_objective` records a pending approval request (and outside running invalidates existing plan approval).
+  - **Plan approval & execution start**: Only the user can approve a plan and start/resume execution.
+  - **Quest Clear (Completion)**: Call `quest_submit_evaluation` (`ready_for_completion: true` when all criteria are verified) to transition to `AwaitingCompletion`; ONLY the user can finalize Quest completion.
+  - **Project Memory activation**: `memory_propose` / `memory_update_propose` only create pending proposals; ONLY the user can approve them into Active memory.
 "#
 }
 
@@ -247,6 +268,35 @@ impl QuestQuestion {
     }
 }
 
+/// Kind of party roster change proposed by a Party Leader for explicit user approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartyMemberProposalKind {
+    AddMember,
+    UpdateMember,
+}
+
+impl PartyMemberProposalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AddMember => "add_member",
+            Self::UpdateMember => "update_member",
+        }
+    }
+}
+
+/// Outcome of recording a party member addition or permission/role change strictly as
+/// a pending user-approval proposal (never mutating active runtime members or approved plans).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartyMemberProposalResult {
+    pub proposal_kind: PartyMemberProposalKind,
+    pub plan: QuestPlan,
+    pub quest_status: QuestStatus,
+    pub proposed_member: PlannedPartyMember,
+    pub previous_member: Option<PlannedPartyMember>,
+    pub approval_question_id: Option<String>,
+}
+
 /// Updates applied to a Quest's structured definition (distinct from execution plans).
 #[derive(Debug, Clone, Default)]
 pub struct QuestDefinitionUpdate {
@@ -257,6 +307,279 @@ pub struct QuestDefinitionUpdate {
     pub constraints: Option<Vec<String>>,
     pub context_summary: Option<String>,
     pub context_sources: Option<Vec<String>>,
+}
+
+/// Selectable categories of knowledge that can be selectively inherited from an existing Quest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestInheritanceField {
+    Background,
+    Context,
+    Artifacts,
+    Decisions,
+    UnresolvedItems,
+    Constraints,
+}
+
+impl QuestInheritanceField {
+    pub const ALL: [Self; 6] = [
+        Self::Background,
+        Self::Context,
+        Self::Artifacts,
+        Self::Decisions,
+        Self::UnresolvedItems,
+        Self::Constraints,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Context => "context",
+            Self::Artifacts => "artifacts",
+            Self::Decisions => "decisions",
+            Self::UnresolvedItems => "unresolved_items",
+            Self::Constraints => "constraints",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == s.trim())
+    }
+}
+
+/// Explicit opt-in flags determining which categories are carried over when creating
+/// a child Quest from an existing parent Quest. Unchecked categories are never copied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestInheritanceSelection {
+    #[serde(default)]
+    pub include_background: bool,
+    #[serde(default)]
+    pub include_context: bool,
+    #[serde(default)]
+    pub include_artifacts: bool,
+    #[serde(default)]
+    pub include_decisions: bool,
+    #[serde(default)]
+    pub include_unresolved_items: bool,
+    #[serde(default)]
+    pub include_constraints: bool,
+}
+
+impl QuestInheritanceSelection {
+    pub fn selected_fields(&self) -> Vec<QuestInheritanceField> {
+        let mut fields = Vec::new();
+        if self.include_background {
+            fields.push(QuestInheritanceField::Background);
+        }
+        if self.include_context {
+            fields.push(QuestInheritanceField::Context);
+        }
+        if self.include_artifacts {
+            fields.push(QuestInheritanceField::Artifacts);
+        }
+        if self.include_decisions {
+            fields.push(QuestInheritanceField::Decisions);
+        }
+        if self.include_unresolved_items {
+            fields.push(QuestInheritanceField::UnresolvedItems);
+        }
+        if self.include_constraints {
+            fields.push(QuestInheritanceField::Constraints);
+        }
+        fields
+    }
+}
+
+/// Preview snapshot of inheritable data extracted from a parent Quest and its latest Run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestInheritableSnapshot {
+    pub parent_quest_id: String,
+    pub parent_quest_title: String,
+    #[serde(default)]
+    pub background: String,
+    #[serde(default)]
+    pub context_summary: String,
+    #[serde(default)]
+    pub context_sources: Vec<String>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<TaskArtifact>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub unresolved_items: Vec<String>,
+}
+
+/// Request to create a new Quest in `Clarifying` state by selectively inheriting
+/// chosen fields from an existing parent Quest within the same project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestInheritanceRequest {
+    pub parent_quest_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub initial_request: String,
+    #[serde(default)]
+    pub selection: QuestInheritanceSelection,
+    /// Optional explicit subset of artifacts to inherit when `selection.include_artifacts` is true.
+    #[serde(default)]
+    pub selected_artifacts: Option<Vec<TaskArtifact>>,
+    /// Optional explicit subset of decisions to inherit when `selection.include_decisions` is true.
+    #[serde(default)]
+    pub selected_decisions: Option<Vec<String>>,
+    /// Optional explicit subset of unresolved items to inherit when `selection.include_unresolved_items` is true.
+    #[serde(default)]
+    pub selected_unresolved_items: Option<Vec<String>>,
+}
+
+/// Materialized, sanitized fields to initialize a newly inherited child [`Quest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InheritedQuestFields {
+    pub title: String,
+    pub initial_request: String,
+    pub background: String,
+    pub constraints: Vec<String>,
+    pub context_summary: String,
+    pub context_sources: Vec<String>,
+    pub inherited_fields: Vec<String>,
+}
+
+/// Pure selective-inheritance builder. Copies ONLY the categories enabled in `request.selection`,
+/// sanitizing every text field and artifact so secrets are never propagated to child Quests.
+pub fn build_inherited_quest_fields(
+    snapshot: &QuestInheritableSnapshot,
+    request: &QuestInheritanceRequest,
+) -> Result<InheritedQuestFields> {
+    let title = ContextManager::sanitize_text(request.title.trim());
+    if title.is_empty() {
+        bail!("Inherited quest title must be non-empty");
+    }
+    let initial_request = ContextManager::sanitize_text(request.initial_request.trim());
+    let sel = &request.selection;
+
+    let background = if sel.include_background {
+        ContextManager::sanitize_text(snapshot.background.trim())
+    } else {
+        String::new()
+    };
+
+    let constraints = if sel.include_constraints {
+        snapshot
+            .constraints
+            .iter()
+            .map(|c| ContextManager::sanitize_text(c.trim()))
+            .filter(|c| !c.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let context_sources = if sel.include_context {
+        snapshot
+            .context_sources
+            .iter()
+            .map(|s| ContextManager::sanitize_text(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut summary_sections: Vec<String> = Vec::new();
+    let parent_title = ContextManager::sanitize_text(snapshot.parent_quest_title.trim());
+
+    if sel.include_context {
+        let ctx = ContextManager::sanitize_text(snapshot.context_summary.trim());
+        if !ctx.is_empty() {
+            summary_sections.push(format!("[Inherited Context from \"{parent_title}\"]\n{ctx}"));
+        }
+    }
+
+    if sel.include_artifacts {
+        let raw_artifacts = request
+            .selected_artifacts
+            .as_deref()
+            .unwrap_or(&snapshot.artifacts);
+        let mut lines = Vec::new();
+        for art in raw_artifacts {
+            let clean = art.sanitized();
+            if clean.label.is_empty() && clean.value.is_empty() {
+                continue;
+            }
+            let loc = clean
+                .workdir_path
+                .as_deref()
+                .map(|w| format!(" @ {w}"))
+                .unwrap_or_default();
+            let br = clean
+                .branch_name
+                .as_deref()
+                .map(|b| format!(" [{b}]"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{}] {}: {}{}{}",
+                clean.kind.as_str(),
+                clean.label,
+                clean.value,
+                loc,
+                br
+            ));
+        }
+        if !lines.is_empty() {
+            summary_sections.push(format!("[Inherited Artifacts]\n{}", lines.join("\n")));
+        }
+    }
+
+    if sel.include_decisions {
+        let raw_decisions = request
+            .selected_decisions
+            .as_deref()
+            .unwrap_or(&snapshot.decisions);
+        let lines: Vec<String> = raw_decisions
+            .iter()
+            .map(|d| ContextManager::sanitize_text(d.trim()))
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("- {d}"))
+            .collect();
+        if !lines.is_empty() {
+            summary_sections.push(format!("[Inherited Decisions]\n{}", lines.join("\n")));
+        }
+    }
+
+    if sel.include_unresolved_items {
+        let raw_unresolved = request
+            .selected_unresolved_items
+            .as_deref()
+            .unwrap_or(&snapshot.unresolved_items);
+        let lines: Vec<String> = raw_unresolved
+            .iter()
+            .map(|u| ContextManager::sanitize_text(u.trim()))
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("- {u}"))
+            .collect();
+        if !lines.is_empty() {
+            summary_sections.push(format!(
+                "[Inherited Unresolved Items]\n{}",
+                lines.join("\n")
+            ));
+        }
+    }
+
+    let inherited_fields: Vec<String> = sel
+        .selected_fields()
+        .into_iter()
+        .map(|f| f.as_str().to_string())
+        .collect();
+
+    Ok(InheritedQuestFields {
+        title,
+        initial_request,
+        background,
+        constraints,
+        context_summary: summary_sections.join("\n\n"),
+        context_sources,
+        inherited_fields,
+    })
 }
 
 /// Validates a proposed plan's party roster and task DAG:
@@ -423,6 +746,7 @@ pub fn validate_quest_status_transition(from: QuestStatus, to: QuestStatus) -> R
         QuestStatus::AwaitingCompletion => matches!(
             to,
             QuestStatus::Completed
+                | QuestStatus::Approved
                 | QuestStatus::Running
                 | QuestStatus::Paused
                 | QuestStatus::Archived
@@ -479,6 +803,26 @@ impl QuestContextBuilder {
             escape_quest_delimiters(&ContextManager::sanitize_text(&quest.title)),
             quest.status.as_str(),
         ));
+        if let Some(ref parent_id) = quest.parent_quest_id {
+            let fields_note = if quest.inherited_fields.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (inherited: {})",
+                    quest
+                        .inherited_fields
+                        .iter()
+                        .map(|f| escape_quest_delimiters(f))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            out.push_str(&format!(
+                "Inherited From Quest ID: {}{}\n",
+                escape_quest_delimiters(parent_id),
+                fields_note,
+            ));
+        }
         if !quest.initial_request.trim().is_empty() {
             out.push_str(&format!(
                 "Initial User Request: {}\n",
@@ -631,18 +975,17 @@ impl QuestContextBuilder {
         if read_only {
             out.push_str(
                 "[SAME Party Leader Guidance]\n\
-                 - You are the Party Leader for this quest, currently in Read Only mode (quest mutation tools are disabled).\n\
-                 - Use `quest_get` and `memory_search` to inspect context and advise the user.\n\n",
+                 - You are the Party Leader for this quest, currently in Read Only mode (quest/party mutation tools are disabled).\n\
+                 - Use `quest_get`, `party_get_status`, and `memory_search` to inspect context and advise the user.\n\n",
             );
         } else {
             out.push_str(
                 "[SAME Party Leader Guidance]\n\
                  - Understand the user's true underlying objective (distinguish goal from proposed means) and suggest better alternatives when helpful.\n\
                  - Check Project Memory (`memory_search` / `memory_list`) and permitted project files for context before asking questions; avoid repetitive or unnecessary questioning.\n\
-                 - Record clarified objective, background, success criteria, constraints, and collected context/sources via `quest_update_objective`.\n\
-                 - Use `quest_request_input` only when explicit user decisions/answers are needed.\n\
-                 - Once sufficient clarity exists, call `quest_propose_plan` with distinct party member IDs (multiple members may share a role) and an acyclic task DAG.\n\
-                 - Before user approval, restrict yourself to investigation and planning—do NOT execute the quest or claim completion; only the user can approve and start the quest.\n\n",
+                 - During planning: record clarified objective, background, success criteria, constraints, and collected context/sources via `quest_update_objective`, use `quest_request_input` when user decisions are needed, and call `quest_propose_plan` once aligned.\n\
+                 - During an active approved run: inspect live progress via `party_get_status`; autonomously adjust/reassign/retry/cancel tasks within the approved party roster (`task_create`, `task_update`, `task_cancel`) and guide existing approved members (`party_send_message`).\n\
+                 - User approval is mandatory for: adding new members or expanding permissions (`party_propose_member` / `quest_propose_plan`), changing objective/constraints during execution (`quest_update_objective` records a pending approval request), Quest Clear (`quest_submit_evaluation` -> `AwaitingCompletion`), and activating Project Memory (`memory_propose`).\n\n",
             );
         }
         out

@@ -1,9 +1,10 @@
 use crate::context::ContextManager;
 use crate::models::{ApprovalMode, Quest};
 use crate::quest::{PlannedPartyMember, PlannedTask, QuestPlan};
+use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Lifecycle state of an execution run created from an immutable approved [`QuestPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +50,198 @@ impl QuestRunStatus {
     }
 }
 
+/// Structured final report submitted by the Party Leader (and optionally confirmed/edited
+/// by the user at Quest Clear). Feeds both `QuestExtracted` Project Memory consolidation
+/// and selective Quest inheritance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestCompletionReport {
+    pub summary: String,
+    #[serde(default)]
+    pub outcomes: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<TaskArtifact>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub lessons_learned: Vec<String>,
+    #[serde(default)]
+    pub unresolved_items: Vec<String>,
+    #[serde(default)]
+    pub criteria_verified: Vec<String>,
+    #[serde(default)]
+    pub ready_for_completion: bool,
+    pub submitted_at: DateTime<Utc>,
+}
+
+impl QuestCompletionReport {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            summary: ContextManager::sanitize_text(self.summary.trim()),
+            outcomes: sanitize_string_list(&self.outcomes),
+            artifacts: self
+                .artifacts
+                .iter()
+                .map(TaskArtifact::sanitized)
+                .filter(|a| !a.label.is_empty() || !a.value.is_empty())
+                .collect(),
+            decisions: sanitize_string_list(&self.decisions),
+            lessons_learned: sanitize_string_list(&self.lessons_learned),
+            unresolved_items: sanitize_string_list(&self.unresolved_items),
+            criteria_verified: sanitize_string_list(&self.criteria_verified),
+            ready_for_completion: self.ready_for_completion,
+            submitted_at: self.submitted_at,
+        }
+    }
+}
+
+/// Input payload for recording a structured [`QuestCompletionReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestCompletionReportInput {
+    pub summary: String,
+    #[serde(default)]
+    pub outcomes: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<TaskArtifact>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub lessons_learned: Vec<String>,
+    #[serde(default)]
+    pub unresolved_items: Vec<String>,
+    #[serde(default)]
+    pub criteria_verified: Vec<String>,
+    #[serde(default)]
+    pub ready_for_completion: bool,
+}
+
+impl QuestCompletionReportInput {
+    pub fn into_report(self, submitted_at: DateTime<Utc>) -> QuestCompletionReport {
+        QuestCompletionReport {
+            summary: self.summary,
+            outcomes: self.outcomes,
+            artifacts: self.artifacts,
+            decisions: self.decisions,
+            lessons_learned: self.lessons_learned,
+            unresolved_items: self.unresolved_items,
+            criteria_verified: self.criteria_verified,
+            ready_for_completion: self.ready_for_completion,
+            submitted_at,
+        }
+        .sanitized()
+    }
+}
+
+fn sanitize_string_list(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|s| ContextManager::sanitize_text(s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Specification for dynamically adding a task to an active [`QuestRun`] within
+/// the already-approved party roster.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicTaskAdd {
+    pub planned_task_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Must reference an existing approved member (`id` or `planned_member_id`) in the run.
+    pub assigned_member_id: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub can_run_parallel: bool,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+}
+
+/// Patch specification for dynamically updating a non-in-flight task in an active [`QuestRun`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DynamicTaskUpdate {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// If set, reassigns to an existing approved member (`id` or `planned_member_id`) in the run.
+    pub assigned_member_id: Option<String>,
+    pub depends_on: Option<Vec<String>>,
+    pub can_run_parallel: Option<bool>,
+    pub acceptance_criteria: Option<Vec<String>>,
+    pub max_retries: Option<u32>,
+}
+
+/// Model / provider override applied to an existing [`PartyMemberRuntime`] without
+/// altering its approved role, skills, constraints, or permission mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyMemberModelOverride {
+    /// `None` keeps current provider; `Some(None)` clears override; `Some(Some(id))` sets provider.
+    #[serde(default)]
+    pub provider_id: Option<Option<String>>,
+    /// `None` keeps current model; `Some(None)` resets to provider default; `Some(Some(m))` sets model.
+    #[serde(default)]
+    pub model: Option<Option<String>>,
+}
+
+/// Author of an additional mid-run instruction queued for a Party Member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionSender {
+    User,
+    Leader,
+}
+
+impl InstructionSender {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Leader => "leader",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "leader" => Self::Leader,
+            _ => Self::User,
+        }
+    }
+}
+
+/// Durable additional instruction queued for an approved [`PartyMemberRuntime`] during a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberInstruction {
+    pub id: String,
+    pub run_id: String,
+    pub quest_id: String,
+    pub party_member_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub sender: InstructionSender,
+    pub content: String,
+    pub delivered: bool,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub delivered_at: Option<DateTime<Utc>>,
+}
+
+/// Summary of one interrupted run recovered safely on application startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredRunSummary {
+    pub run_id: String,
+    pub quest_id: String,
+    pub interrupted_task_ids: Vec<String>,
+    pub interrupted_planned_task_ids: Vec<String>,
+}
+
+/// Structured report returned by startup interrupted-run recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupRecoveryReport {
+    pub recovered_runs: Vec<RecoveredRunSummary>,
+    pub interrupted_tasks_count: usize,
+    pub interrupted_attempts_count: usize,
+}
+
 /// Runtime execution instance bound to an immutable approved [`QuestPlan`] revision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestRun {
@@ -63,6 +256,10 @@ pub struct QuestRun {
     pub max_retries: u32,
     #[serde(default)]
     pub leader_summary: Option<String>,
+    #[serde(default)]
+    pub completion_report: Option<QuestCompletionReport>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
     pub started_at: DateTime<Utc>,
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
@@ -307,6 +504,8 @@ impl TaskFailureKind {
             || lower.contains("rate limit")
             || lower.contains("429")
             || lower.contains("usage limit")
+            || lower.contains("limit reached")
+            || lower.contains("credit balance")
             || lower.contains("subscription")
         {
             Self::QuotaExhausted
@@ -450,9 +649,13 @@ pub enum LeaderEventKind {
     TaskCompleted,
     TaskFailed,
     TaskBlocked,
+    QuotaExceeded,
+    AdditionalInstruction,
     AllTasksCompleted,
     RunPaused,
     RunInterrupted,
+    RunCancelled,
+    RunRecovered,
 }
 
 impl LeaderEventKind {
@@ -461,9 +664,13 @@ impl LeaderEventKind {
             Self::TaskCompleted => "task_completed",
             Self::TaskFailed => "task_failed",
             Self::TaskBlocked => "task_blocked",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::AdditionalInstruction => "additional_instruction",
             Self::AllTasksCompleted => "all_tasks_completed",
             Self::RunPaused => "run_paused",
             Self::RunInterrupted => "run_interrupted",
+            Self::RunCancelled => "run_cancelled",
+            Self::RunRecovered => "run_recovered",
         }
     }
 
@@ -472,8 +679,12 @@ impl LeaderEventKind {
             "task_completed" => Self::TaskCompleted,
             "task_failed" => Self::TaskFailed,
             "task_blocked" => Self::TaskBlocked,
+            "quota_exceeded" => Self::QuotaExceeded,
+            "additional_instruction" => Self::AdditionalInstruction,
             "all_tasks_completed" => Self::AllTasksCompleted,
             "run_paused" => Self::RunPaused,
+            "run_cancelled" => Self::RunCancelled,
+            "run_recovered" => Self::RunRecovered,
             _ => Self::RunInterrupted,
         }
     }
@@ -565,11 +776,16 @@ pub fn evaluate_dag_schedule(tasks: &[QuestTaskRuntime]) -> DagEvaluation {
     }
 
     let mut completed_count = 0usize;
+    let mut cancelled_count = 0usize;
     for task in tasks {
         let pid = task.planned_task_id.as_str();
         let cur = effective_status.get(pid).copied().unwrap_or(task.status);
         if cur == QuestTaskStatus::Completed {
             completed_count += 1;
+            continue;
+        }
+        if cur == QuestTaskStatus::Cancelled {
+            cancelled_count += 1;
             continue;
         }
         if cur != QuestTaskStatus::Pending {
@@ -583,8 +799,98 @@ pub fn evaluate_dag_schedule(tasks: &[QuestTaskRuntime]) -> DagEvaluation {
         }
     }
 
-    eval.all_tasks_completed = !tasks.is_empty() && completed_count == tasks.len();
+    eval.all_tasks_completed =
+        completed_count > 0 && completed_count + cancelled_count == tasks.len();
     eval
+}
+
+/// Validates that a runtime task graph for a [`QuestRun`] is well-formed and strictly acyclic:
+/// - Non-empty, canonical, unique `planned_task_id` values
+/// - Non-empty task titles
+/// - Every `depends_on` entry is canonical, references an existing task in the run,
+///   is not a self-dependency, and is not duplicated
+/// - Acyclic DAG verified via Kahn's topological sort
+pub fn validate_runtime_task_dag(tasks: &[QuestTaskRuntime]) -> Result<()> {
+    if tasks.is_empty() {
+        bail!("Quest run must contain at least one task");
+    }
+
+    let mut task_ids: HashSet<&str> = HashSet::new();
+    for task in tasks {
+        let tid = task.planned_task_id.trim();
+        if tid.is_empty() {
+            bail!("Runtime task planned_task_id must be non-empty");
+        }
+        if tid != task.planned_task_id {
+            bail!(
+                "Runtime task ID '{}' must not have leading or trailing whitespace",
+                task.planned_task_id
+            );
+        }
+        if task.title.trim().is_empty() {
+            bail!("Runtime task '{tid}' must have a non-empty title");
+        }
+        if !task_ids.insert(tid) {
+            bail!("Duplicate runtime task ID '{tid}'");
+        }
+    }
+
+    let mut in_degree: HashMap<&str, usize> =
+        tasks.iter().map(|t| (t.planned_task_id.as_str(), 0usize)).collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+
+    for task in tasks {
+        let tid = task.planned_task_id.as_str();
+        let mut seen_deps: HashSet<&str> = HashSet::new();
+        for dep in &task.depends_on {
+            let dep_trimmed = dep.trim();
+            if dep_trimmed != dep {
+                bail!(
+                    "Task '{tid}' dependency '{}' must not have leading or trailing whitespace",
+                    dep
+                );
+            }
+            if dep_trimmed == tid {
+                bail!("Task '{tid}' cannot depend on itself");
+            }
+            if !task_ids.contains(dep_trimmed) {
+                bail!("Task '{tid}' depends on unknown task '{dep_trimmed}'");
+            }
+            if !seen_deps.insert(dep_trimmed) {
+                bail!("Task '{tid}' lists duplicate dependency '{dep_trimmed}'");
+            }
+            dependents.entry(dep_trimmed).or_default().push(tid);
+            *in_degree
+                .get_mut(tid)
+                .ok_or_else(|| anyhow!("Internal runtime DAG error"))? += 1;
+        }
+    }
+
+    let mut queue: VecDeque<&str> = in_degree
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        if let Some(children) = dependents.get(u) {
+            for &v in children {
+                if let Some(deg) = in_degree.get_mut(v) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+
+    if visited != tasks.len() {
+        bail!("Quest run task graph contains a circular dependency");
+    }
+
+    Ok(())
 }
 
 /// Returns `true` if `task` is currently `Blocked` (with no active attempt) AND at least one
@@ -688,6 +994,8 @@ fn escape_runtime_delimiters(input: &str) -> String {
         .replace("<same_task_context>", "<\\same_task_context>")
         .replace("</same_leader_events>", "<\\/same_leader_events>")
         .replace("<same_leader_events>", "<\\same_leader_events>")
+        .replace("</same_member_instructions>", "<\\/same_member_instructions>")
+        .replace("<same_member_instructions>", "<\\same_member_instructions>")
 }
 
 /// Builds the structured execution prompt for a Party Member working on a specific task attempt.
@@ -879,6 +1187,30 @@ impl TaskContextBuilder {
         );
         out
     }
+
+    /// Formats queued additional mid-run instructions for delivery to a Party Member
+    /// (either appended to the next task attempt or sent as a follow-up prompt).
+    pub fn format_additional_instructions(instructions: &[MemberInstruction]) -> String {
+        if instructions.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        out.push_str("<same_member_instructions>\n");
+        out.push_str("Additional Mid-Run Instructions (stay within your approved scope and permissions):\n");
+        for inst in instructions {
+            let sender = match inst.sender {
+                InstructionSender::User => "User",
+                InstructionSender::Leader => "Party Leader",
+            };
+            out.push_str(&format!(
+                "- [{}] {}\n",
+                sender,
+                escape_runtime_delimiters(&ContextManager::sanitize_text(&inst.content)),
+            ));
+        }
+        out.push_str("</same_member_instructions>\n");
+        out
+    }
 }
 
 /// Builds the prompt delivered to the Party Leader when runtime events arrive from members.
@@ -985,18 +1317,36 @@ impl LeaderEventPromptBuilder {
         let all_done = events
             .iter()
             .any(|e| e.kind == LeaderEventKind::AllTasksCompleted);
+        let has_quota = events
+            .iter()
+            .any(|e| e.kind == LeaderEventKind::QuotaExceeded);
+        let has_instruction = events
+            .iter()
+            .any(|e| e.kind == LeaderEventKind::AdditionalInstruction);
         if all_done {
             out.push_str(
                 "[Party Leader Action Required — All Tasks Completed]\n\
                  All planned tasks have completed, which does NOT automatically mean the Quest objective is achieved.\n\
                  1. Verify the collected results and artifacts against the Quest's objective and success criteria.\n\
-                 2. Call `quest_submit_evaluation` with your structured evaluation summary (`ready_for_completion: true` if criteria are met, or `false` with unresolved gaps).\n\
+                 2. Call `quest_submit_evaluation` with your structured evaluation summary (`ready_for_completion: true` if criteria are met, or `false` with unresolved gaps, outcomes, decisions, lessons_learned, and unresolved_items).\n\
                  3. Do NOT claim the Quest is finally Completed — only the user can explicitly complete the Quest.\n",
+            );
+        } else if has_quota {
+            out.push_str(
+                "[Party Leader Action Required — Provider Quota Exceeded]\n\
+                 One or more tasks failed due to provider quota/rate limits.\n\
+                 - You may inspect live state (`party_get_status`) and autonomously reassign the affected task to another already-approved party member (`task_update`) or adjust remaining tasks (`task_create`, `task_update`, `task_cancel`) within the approved plan.\n\
+                 - If a provider/model switch or a new member/permission expansion is needed, use `party_propose_member` or advise the user clearly so they can approve or override the member's model/provider and recover the task.\n",
+            );
+        } else if has_instruction {
+            out.push_str(
+                "[Party Leader Status Update — Additional User Instruction]\n\
+                 The user queued an additional instruction for a party member during execution. Review its impact via `party_get_status` and coordinate any needed task adjustments (`task_create`, `task_update`, `task_cancel`, `party_send_message`) within the approved plan. If the instruction implies changing core objectives/constraints or adding/expanding party members, request explicit user approval (`quest_request_input` / `party_propose_member`).\n",
             );
         } else {
             out.push_str(
                 "[Party Leader Status Update]\n\
-                 Review the runtime events above. Summarize the situation clearly for the user, highlight any blockers or failures that need user input or intervention, and advise on next steps.\n",
+                 Review the runtime events above (use `party_get_status` for full details). Within the approved plan and party roster, you may autonomously adjust, reassign, retry, or cancel tasks (`task_create`, `task_update`, `task_cancel`) and guide existing members (`party_send_message`). For new members, permission expansions, or objective/constraint changes, record a pending user-approval proposal (`party_propose_member` / `quest_request_input`) and summarize next steps clearly for the user.\n",
             );
         }
         out
