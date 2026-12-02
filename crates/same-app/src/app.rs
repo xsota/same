@@ -2682,15 +2682,20 @@ impl SameAppView {
             .create_quest_clarifying(&pid, &title, &goal, "")
         {
             Ok(q) => {
-                self.selected_quest_filter = Some(q.id.clone());
-                self.quests.insert(0, q.clone());
-                self.show_new_quest_form = false;
-                self.new_quest_title
-                    .update(cx, |i, cx| i.set_value("", window, cx));
-                self.new_quest_goal
-                    .update(cx, |i, cx| i.set_value("", window, cx));
-                self.quest_ui.expanded = true;
-                self.create_quest_leader_session(&pid, &q, None, window, cx);
+                if self
+                    .create_quest_leader_session(&pid, &q, None, window, cx)
+                    .is_some()
+                {
+                    self.show_new_quest_form = false;
+                    self.new_quest_title
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.new_quest_goal
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.quest_ui.expanded = true;
+                } else {
+                    let _ = self.storage.delete_quest(&q.id);
+                    self.refresh_active_quest_state();
+                }
             }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
         }

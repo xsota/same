@@ -296,17 +296,23 @@ impl SameAppView {
             .create_quest_clarifying(&pid, &title, &initial_request, &context_summary)
         {
             Ok(quest) => {
-                self.quests.insert(0, quest.clone());
-                self.create_quest_leader_session(&pid, &quest, inherited_workdir, window, cx);
-                self.quest_ui.expanded = true;
-                self.note(
-                    NoteKind::Success,
-                    t(
-                        lang,
-                        "会話コンテキストを引き継いでクエストを作成しました",
-                        "Created Quest with inherited conversation context",
-                    ),
-                );
+                if self
+                    .create_quest_leader_session(&pid, &quest, inherited_workdir, window, cx)
+                    .is_some()
+                {
+                    self.quest_ui.expanded = true;
+                    self.note(
+                        NoteKind::Success,
+                        t(
+                            lang,
+                            "会話コンテキストを引き継いでクエストを作成しました",
+                            "Created Quest with inherited conversation context",
+                        ),
+                    );
+                } else {
+                    let _ = self.storage.delete_quest(&quest.id);
+                    self.refresh_active_quest_state();
+                }
             }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
         }
@@ -804,6 +810,18 @@ impl SameAppView {
                                 "{}: {}",
                                 t(lang, "制約", "Constraints"),
                                 quest.constraints.join(" / ")
+                            )),
+                    );
+                }
+                if !quest.context_summary.is_empty() {
+                    def_box = def_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{}: {}",
+                                t(lang, "引き継ぎコンテキスト", "Context Summary"),
+                                quest.context_summary
                             )),
                     );
                 }

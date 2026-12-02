@@ -589,6 +589,10 @@ impl QuestContextBuilder {
             .iter()
             .filter(|q| q.status == QuestQuestionStatus::Answered)
             .collect();
+        let dismissed_qs: Vec<&QuestQuestion> = questions
+            .iter()
+            .filter(|q| q.status == QuestQuestionStatus::Dismissed)
+            .collect();
         if !answered_qs.is_empty() {
             out.push_str("\nAnswered Clarifying Questions:\n");
             for q in answered_qs {
@@ -601,12 +605,22 @@ impl QuestContextBuilder {
                 ));
             }
         }
+        if !dismissed_qs.is_empty() {
+            out.push_str("\nDismissed / Skipped Questions (user chose to skip; do not ask again):\n");
+            for q in dismissed_qs {
+                out.push_str(&format!(
+                    "- [id={}] {}\n",
+                    escape_quest_delimiters(&q.id),
+                    escape_quest_delimiters(&ContextManager::sanitize_text(&q.question)),
+                ));
+            }
+        }
         if !open_qs.is_empty() {
             out.push_str("\nOpen Unanswered Questions:\n");
             for q in open_qs {
                 out.push_str(&format!(
                     "- [id={}] {}\n",
-                    q.id,
+                    escape_quest_delimiters(&q.id),
                     escape_quest_delimiters(&ContextManager::sanitize_text(&q.question)),
                 ));
             }
