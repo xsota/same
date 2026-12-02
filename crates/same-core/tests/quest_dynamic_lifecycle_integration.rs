@@ -1128,3 +1128,123 @@ fn structured_completion_report_quest_extracted_consolidation_and_selective_inhe
         )
         .is_err());
 }
+
+#[test]
+fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_pause() {
+    let storage = Storage::open_in_memory().unwrap();
+    let (pid, _other_pid, leader_sid, qid, plan_id, rev) = setup_approved_quest(&storage, None);
+    let (run, _members, tasks) = storage
+        .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 2)
+        .unwrap();
+
+    let t1 = tasks.iter().find(|t| t.planned_task_id == "t1").unwrap();
+
+    // 1. Standalone active member session keeps pause in `Pausing` even with zero DB task attempts.
+    let (pausing_run, active_sids) = storage
+        .request_pause_quest_run_with_active_sessions(
+            &run.id,
+            &pid,
+            &["standalone-sess-1".to_string()],
+        )
+        .unwrap();
+    assert_eq!(pausing_run.status, QuestRunStatus::Pausing);
+    assert_eq!(active_sids, vec!["standalone-sess-1".to_string()]);
+
+    // Once standalone session stops, run transitions cleanly to `Paused`.
+    let (paused_run, active_sids2) = storage
+        .request_pause_quest_run_with_active_sessions(&run.id, &pid, &[])
+        .unwrap();
+    assert_eq!(paused_run.status, QuestRunStatus::Paused);
+    assert!(active_sids2.is_empty());
+
+    // Resume and claim t1 so it is Running.
+    storage.resume_quest_run(&run.id, &pid).unwrap();
+    let m1_sess = storage
+        .create_session(&pid, Some(&qid), "Dev1", "codex", None)
+        .unwrap();
+    let (_claimed_t1, _attempt1, _m1) = storage
+        .claim_task_attempt(&run.id, &t1.id, &m1_sess.id, None, None, false)
+        .unwrap();
+
+    // Request pause while t1 is running -> Pausing.
+    let (pausing2, _) = storage.request_pause_quest_run(&run.id, &pid).unwrap();
+    assert_eq!(pausing2.status, QuestRunStatus::Pausing);
+
+    // 2. Cancelling a running task while run is `Pausing` succeeds and finalizes `Paused`.
+    let (after_cancel_run, cancelled_t1, cancelled_sid) = storage
+        .cancel_runtime_task(&t1.id, &pid, Some(&leader_sid), Some("Abandoned while pausing"))
+        .unwrap();
+    assert_eq!(cancelled_t1.status, QuestTaskStatus::Cancelled);
+    assert_eq!(cancelled_sid.as_deref(), Some(m1_sess.id.as_str()));
+    assert_eq!(after_cancel_run.status, QuestRunStatus::Paused);
+
+    // 3. Interrupted task whose dependencies are updated while Paused must NOT be promoted to
+    //    Ready on Resume until the newly added unfinished prerequisite completes.
+    storage.resume_quest_run(&run.id, &pid).unwrap();
+    let (_run_after_add, prereq_task) = storage
+        .add_runtime_task(
+            &run.id,
+            &pid,
+            Some(&leader_sid),
+            DynamicTaskAdd {
+                planned_task_id: "t0".into(),
+                title: "Prerequisite task".into(),
+                description: "Must finish before t3".into(),
+                assigned_member_id: "dev-1".into(),
+                depends_on: vec![],
+                can_run_parallel: false,
+                acceptance_criteria: vec![],
+                max_retries: None,
+            },
+        )
+        .unwrap();
+    let m2_sess = storage
+        .create_session(&pid, Some(&qid), "Dev2", "codex", None)
+        .unwrap();
+    let (_run_after_t4, t4) = storage
+        .add_runtime_task(
+            &run.id,
+            &pid,
+            Some(&leader_sid),
+            DynamicTaskAdd {
+                planned_task_id: "t4".into(),
+                title: "Task to interrupt".into(),
+                description: "Will be interrupted then given prerequisite t0".into(),
+                assigned_member_id: "dev-2".into(),
+                depends_on: vec![],
+                can_run_parallel: true,
+                acceptance_criteria: vec![],
+                max_retries: None,
+            },
+        )
+        .unwrap();
+    let (_, t4_attempt, _) = storage
+        .claim_task_attempt(&run.id, &t4.id, &m2_sess.id, None, None, false)
+        .unwrap();
+    storage.request_pause_quest_run(&run.id, &pid).unwrap();
+    let (paused_after_t4, interrupted_t4) = storage
+        .finalize_task_turn(&t4.id, &t4_attempt.id, TurnFinishOutcome::Cancelled)
+        .unwrap();
+    assert_eq!(paused_after_t4.status, QuestRunStatus::Paused);
+    assert_eq!(interrupted_t4.status, QuestTaskStatus::Interrupted);
+
+    // Edit interrupted t4 to depend on unfinished t0 while Paused.
+    let (_run_upd, updated_t4) = storage
+        .update_runtime_task(
+            &t4.id,
+            &pid,
+            Some(&leader_sid),
+            DynamicTaskUpdate {
+                depends_on: Some(vec![prereq_task.planned_task_id.clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated_t4.status, QuestTaskStatus::Pending);
+
+    // Resume run: t4 must remain Pending (not Ready!) because t0 is not completed.
+    storage.resume_quest_run(&run.id, &pid).unwrap();
+    let refreshed_tasks = storage.list_quest_tasks(&run.id).unwrap();
+    let refreshed_t4 = refreshed_tasks.iter().find(|t| t.id == t4.id).unwrap();
+    assert_eq!(refreshed_t4.status, QuestTaskStatus::Pending);
+}

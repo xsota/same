@@ -1242,6 +1242,19 @@ impl Storage {
         run_id: &str,
         expected_project_id: &str,
     ) -> Result<(QuestRun, Vec<String>)> {
+        self.request_pause_quest_run_with_active_sessions(run_id, expected_project_id, &[])
+    }
+
+    /// Requests pausing a `Running` or `Pausing` Quest run, accounting for both persisted
+    /// in-flight task attempts and any additional runtime-only active member sessions
+    /// (such as standalone follow-up instruction turns). Transitions to `Pausing` while any
+    /// session remains active, and only enters `Paused` once all sessions have stopped.
+    pub fn request_pause_quest_run_with_active_sessions(
+        &self,
+        run_id: &str,
+        expected_project_id: &str,
+        extra_active_sessions: &[String],
+    ) -> Result<(QuestRun, Vec<String>)> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1263,7 +1276,13 @@ impl Storage {
             );
         }
 
-        let active_sessions = list_in_flight_session_ids_tx(&tx, run_id)?;
+        let mut active_sessions = list_in_flight_session_ids_tx(&tx, run_id)?;
+        for sid in extra_active_sessions {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() && !active_sessions.iter().any(|s| s == trimmed) {
+                active_sessions.push(trimmed.to_string());
+            }
+        }
 
         let now = Utc::now();
         if active_sessions.is_empty() {
@@ -1407,6 +1426,7 @@ impl Storage {
             expected_project_id,
             acting_leader_session_id,
             true,
+            false,
         )?;
 
         let pid_trimmed = spec.planned_task_id.trim();
@@ -1556,6 +1576,7 @@ impl Storage {
             expected_project_id,
             acting_leader_session_id,
             false,
+            false,
         )?;
 
         if task.status.is_in_flight() || task.active_attempt_id.is_some() {
@@ -1627,7 +1648,10 @@ impl Storage {
 
         // Re-check status if dependencies changed.
         if deps_changed {
-            if task.status == QuestTaskStatus::Ready {
+            if matches!(
+                task.status,
+                QuestTaskStatus::Ready | QuestTaskStatus::Interrupted
+            ) {
                 task.status = QuestTaskStatus::Pending;
             } else if was_dep_blocked {
                 let latest_attempt_status: Option<String> = tx
@@ -1749,6 +1773,7 @@ impl Storage {
             expected_project_id,
             acting_leader_session_id,
             false,
+            true,
         )?;
 
         if matches!(
@@ -2446,13 +2471,23 @@ impl Storage {
              WHERE run_id = ?1 AND status = 'paused'",
             params![run.id, now.to_rfc3339()],
         )?;
-        // Promote Interrupted tasks back to Ready on explicit user resume so they can be
-        // dispatched again (without auto-relaunching user-stopped tasks while Running).
+        // Return Interrupted tasks to Pending and re-evaluate DAG prerequisites on explicit
+        // user resume so only dependency-satisfied tasks are promoted to Ready (without
+        // auto-relaunching user-stopped tasks while Running or bypassing newly added deps).
+        let now_str = now.to_rfc3339();
         tx.execute(
-            "UPDATE quest_tasks SET status = 'ready', updated_at = ?2
+            "UPDATE quest_tasks SET status = 'pending', updated_at = ?2
              WHERE run_id = ?1 AND status = 'interrupted'",
-            params![run.id, now.to_rfc3339()],
+            params![run.id, now_str],
         )?;
+        let all_tasks = list_tasks_tx(&tx, &run.id)?;
+        let eval = evaluate_dag_schedule(&all_tasks);
+        for ready_id in &eval.promote_to_ready {
+            tx.execute(
+                "UPDATE quest_tasks SET status = 'ready', updated_at = ?2 WHERE id = ?1",
+                params![ready_id, now_str],
+            )?;
+        }
         tx.commit()?;
         Ok(run)
     }
@@ -3171,6 +3206,7 @@ fn verify_run_mutable_tx(
     expected_project_id: &str,
     acting_leader_session_id: Option<&str>,
     allow_awaiting_completion: bool,
+    allow_pausing: bool,
 ) -> Result<()> {
     verify_quest_scope_and_leader_tx(
         tx,
@@ -3179,7 +3215,8 @@ fn verify_run_mutable_tx(
         acting_leader_session_id,
     )?;
     let status_ok = matches!(run.status, QuestRunStatus::Running | QuestRunStatus::Paused)
-        || (allow_awaiting_completion && run.status == QuestRunStatus::AwaitingCompletion);
+        || (allow_awaiting_completion && run.status == QuestRunStatus::AwaitingCompletion)
+        || (allow_pausing && run.status == QuestRunStatus::Pausing);
     if !status_ok {
         bail!(
             "Quest run '{}' cannot be modified in status '{}'",

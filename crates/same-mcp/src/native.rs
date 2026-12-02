@@ -2277,7 +2277,8 @@ fn execute_native_tool_blocking(
                         "planned_task_id": cancelled_task.planned_task_id,
                         "reason": cancelled_task.error,
                         "had_active_session": cancelled_session.is_some(),
-                        "message": "Task cancelled and DAG schedule re-evaluated."
+                        "cancelled_session_id": cancelled_session,
+                        "message": "Task cancelled and DAG schedule re-evaluated. Any active member session will be stopped by the runtime."
                     })),
                     "ok",
                     None,

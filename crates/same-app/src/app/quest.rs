@@ -36,6 +36,10 @@ pub(super) struct QuestUiState {
     /// Queued MemberInstruction IDs currently in flight per member session (`session_id -> (run_id, ids)`);
     /// only marked delivered in SQLite once the member turn finishes with `Succeeded`.
     pub in_flight_member_instructions: HashMap<String, (String, Vec<String>)>,
+    /// `(run_id, member_id)` pairs whose standalone instruction delivery failed (non-quota) or was
+    /// stopped by the user; kept paused from automatic re-delivery until explicit retry, new
+    /// instruction, task dispatch, or run resume.
+    pub paused_instruction_members: HashSet<(String, String)>,
     /// Additional user instructions queued while a Party Leader turn is busy (`leader_session_id -> Vec<String>`).
     pub pending_leader_instructions: HashMap<String, Vec<String>>,
     /// Quest run IDs that have tasks deferred due to temporary global concurrency limits,
@@ -91,6 +95,7 @@ impl QuestUiState {
             run_instructions: Vec::new(),
             in_flight_leader_events: HashMap::new(),
             in_flight_member_instructions: HashMap::new(),
+            paused_instruction_members: HashSet::new(),
             pending_leader_instructions: HashMap::new(),
             deferred_dispatch_runs: Vec::new(),
             deferred_retry_scheduled: false,

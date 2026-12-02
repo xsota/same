@@ -287,7 +287,12 @@ impl SameAppView {
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
-        match self.storage.request_pause_quest_run(run_id, &pid) {
+        let standalone_sessions = self.active_standalone_member_sessions_for_run(run_id);
+        match self.storage.request_pause_quest_run_with_active_sessions(
+            run_id,
+            &pid,
+            &standalone_sessions,
+        ) {
             Ok((run, active_sessions)) => {
                 self.cancel_sessions_async(&active_sessions);
                 if run.status == QuestRunStatus::Pausing && !active_sessions.is_empty() {
@@ -327,14 +332,19 @@ impl SameAppView {
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
-        let extra_running_member_sessions: Vec<String> = self
+        let mut extra_running_member_sessions = self.active_standalone_member_sessions_for_run(run_id);
+        for sid in self
             .storage
             .list_party_members(run_id)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|m| m.session_id)
             .filter(|sid| self.is_session_running(sid))
-            .collect();
+        {
+            if !extra_running_member_sessions.contains(&sid) {
+                extra_running_member_sessions.push(sid);
+            }
+        }
 
         match self.storage.cancel_quest_run(run_id, &pid, reason) {
             Ok((run, mut active_sessions)) => {
@@ -346,6 +356,9 @@ impl SameAppView {
                 self.quest_ui
                     .deferred_dispatch_runs
                     .retain(|id| id != &run.id);
+                self.quest_ui
+                    .paused_instruction_members
+                    .retain(|(rid, _)| rid != &run.id);
                 self.quest_ui.quota_pause_guidance.remove(&run.id);
                 if let Some(ref mut report) = self.quest_ui.startup_recovery_report {
                     report.recovered_runs.retain(|r| r.run_id != run.id);
@@ -414,6 +427,9 @@ impl SameAppView {
         match self.storage.resume_quest_run(run_id, &pid) {
             Ok(run) => {
                 self.quest_ui.quota_pause_guidance.remove(&run.id);
+                self.quest_ui
+                    .paused_instruction_members
+                    .retain(|(rid, _)| rid != &run.id);
                 if let Some(ref mut report) = self.quest_ui.startup_recovery_report {
                     report.recovered_runs.retain(|r| r.run_id != run.id);
                     if report.recovered_runs.is_empty() {
@@ -721,8 +737,12 @@ impl SameAppView {
         };
         match self.storage.cancel_runtime_task(task_id, &pid, None, reason) {
             Ok((run, task, session_to_cancel)) => {
+                let mut waiting_for_stop = false;
                 if let Some(sid) = session_to_cancel {
-                    self.cancel_sessions_async(&[sid]);
+                    if self.is_session_running(&sid) {
+                        waiting_for_stop = true;
+                    }
+                    self.cancel_sessions_with_retry(vec![sid], cx);
                 }
                 self.note(
                     NoteKind::Info,
@@ -733,7 +753,11 @@ impl SameAppView {
                     ),
                 );
                 if run.status == QuestRunStatus::Running {
-                    self.dispatch_ready_quest_tasks(&run.id, cx);
+                    if waiting_for_stop {
+                        self.enqueue_deferred_dispatch_run(&run.id, cx);
+                    } else {
+                        self.dispatch_ready_quest_tasks(&run.id, cx);
+                    }
                 }
                 self.deliver_pending_leader_events(&run.id, cx);
                 self.refresh_active_quest_state();
@@ -762,7 +786,12 @@ impl SameAppView {
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
-        match self.storage.request_pause_quest_run(run_id, &pid) {
+        let standalone_sessions = self.active_standalone_member_sessions_for_run(run_id);
+        match self.storage.request_pause_quest_run_with_active_sessions(
+            run_id,
+            &pid,
+            &standalone_sessions,
+        ) {
             Ok((run, active_sessions)) => {
                 self.cancel_sessions_async(&active_sessions);
                 if run.status == QuestRunStatus::Paused {
@@ -1025,7 +1054,10 @@ impl SameAppView {
             .storage
             .enqueue_member_instruction(run_id, member_id, &pid, None, task_id, trimmed)
         {
-            Ok(_inst) => {
+            Ok(inst) => {
+                self.quest_ui
+                    .paused_instruction_members
+                    .remove(&(run_id.to_string(), inst.party_member_id.clone()));
                 let run_running = self
                     .storage
                     .get_quest_run(run_id)
@@ -1352,9 +1384,17 @@ impl SameAppView {
             "[quest-runtime] Leader dynamic tool '{tool_title}' completed for run '{}'; triggering live re-dispatch.",
             run.id
         ));
+        // If the Leader cancelled an in-flight task via MCP (`task_cancel`), its bound provider
+        // session may still be running even though SQLite already marked the attempt cancelled.
+        // Stop any orphaned member sessions and wait for them to exit before reusing slots.
+        let orphaned_sessions = self.cancel_orphaned_member_sessions_for_run(&run.id, cx);
         if run.status == QuestRunStatus::Running {
-            self.dispatch_ready_quest_tasks(&run.id, cx);
-            self.deliver_pending_member_instructions(&run.id, cx);
+            if !orphaned_sessions.is_empty() {
+                self.enqueue_deferred_dispatch_run(&run.id, cx);
+            } else {
+                self.dispatch_ready_quest_tasks(&run.id, cx);
+                self.deliver_pending_member_instructions(&run.id, cx);
+            }
         }
         self.refresh_active_quest_state();
     }
@@ -1382,6 +1422,13 @@ impl SameAppView {
         };
         let tasks = self.storage.list_quest_tasks(&run.id).unwrap_or_default();
         let members = self.storage.list_party_members(&run.id).unwrap_or_default();
+        // Do not claim new task slots while a recently cancelled member session in this run
+        // is still shutting down.
+        let orphaned_sessions = self.cancel_orphaned_member_sessions_for_run(&run.id, cx);
+        if !orphaned_sessions.is_empty() {
+            self.enqueue_deferred_dispatch_run(&run.id, cx);
+            return;
+        }
         let to_dispatch = select_dispatchable_tasks(&run, &tasks);
         if to_dispatch.is_empty() {
             return;
@@ -1776,6 +1823,9 @@ impl SameAppView {
                     // Only persist message, AgentRun, and in-flight instructions after admission succeeds.
                     let _ = self.storage.append_message(&user_msg);
                     let _ = self.storage.insert_agent_run(&agent_run);
+                    self.quest_ui
+                        .paused_instruction_members
+                        .remove(&(run.id.clone(), member.id.clone()));
                     if !pending_inst_ids.is_empty() {
                         self.quest_ui
                             .in_flight_member_instructions
@@ -1873,6 +1923,13 @@ impl SameAppView {
         }
 
         for (member_id, instructions) in by_member {
+            if self
+                .quest_ui
+                .paused_instruction_members
+                .contains(&(run.id.clone(), member_id.clone()))
+            {
+                continue;
+            }
             let Some(member) = members.iter().find(|m| m.id == member_id) else {
                 continue;
             };
@@ -2185,7 +2242,54 @@ impl SameAppView {
                 self.note(NoteKind::Warning, msg);
                 self.refresh_quota_after_turn(session_id);
             } else if let Ok(Some(run)) = self.storage.get_quest_run(&run_id) {
-                if run.status == QuestRunStatus::Running {
+                if !succeeded {
+                    if let Some(member_id) = self
+                        .storage
+                        .list_party_members(&run.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|m| m.session_id.as_deref() == Some(session_id))
+                        .map(|m| m.id)
+                    {
+                        self.quest_ui
+                            .paused_instruction_members
+                            .insert((run.id.clone(), member_id));
+                    }
+                    let lang = self.config.language;
+                    let note_msg = match outcome {
+                        TurnFinishOutcome::Cancelled => t(
+                            lang,
+                            "メンバーへの追加指示ターンを停止しました。未配信の指示は保留されます（再送信・再開時に配信）。",
+                            "Stopped member instruction turn. Undelivered instructions remain pending until retried or resumed.",
+                        )
+                        .to_string(),
+                        TurnFinishOutcome::Failed { ref error, .. } => match lang {
+                            Language::Ja => format!(
+                                "メンバーへの追加指示の配信に失敗しました（自動再送せず保留します）: {}",
+                                same_core::ContextManager::sanitize_text(error.trim())
+                            ),
+                            Language::En => format!(
+                                "Member instruction delivery failed (kept pending without automatic resend): {}",
+                                same_core::ContextManager::sanitize_text(error.trim())
+                            ),
+                        },
+                        TurnFinishOutcome::Succeeded => String::new(),
+                    };
+                    if !note_msg.is_empty() {
+                        self.logs.push(format!("[quest-runtime] {note_msg}"));
+                        self.note(NoteKind::Warning, note_msg);
+                    }
+                }
+                if run.status == QuestRunStatus::Pausing {
+                    if let Ok(Some(quest)) = self.storage.get_quest(&run.quest_id) {
+                        let remaining = self.active_standalone_member_sessions_for_run(&run.id);
+                        let _ = self.storage.request_pause_quest_run_with_active_sessions(
+                            &run.id,
+                            &quest.project_id,
+                            &remaining,
+                        );
+                    }
+                } else if run.status == QuestRunStatus::Running && succeeded {
                     self.dispatch_ready_quest_tasks(&run.id, cx);
                     self.deliver_pending_member_instructions(&run.id, cx);
                 }
@@ -2280,10 +2384,17 @@ impl SameAppView {
             .storage
             .record_quota_exceeded(task_id, project_id, error, true)
         {
-            Ok((run, _failed_task, sessions_to_cancel)) => {
+            Ok((run, _failed_task, mut sessions_to_cancel)) => {
+                for sid in self.active_standalone_member_sessions_for_run(&run.id) {
+                    if !sessions_to_cancel.contains(&sid) {
+                        sessions_to_cancel.push(sid);
+                    }
+                }
                 self.cancel_sessions_async(&sessions_to_cancel);
                 if run.status == QuestRunStatus::Pausing && !sessions_to_cancel.is_empty() {
                     self.spawn_pause_cancel_poller(run.id.clone(), project_id.to_string(), cx);
+                } else if !sessions_to_cancel.is_empty() {
+                    self.cancel_sessions_with_retry(sessions_to_cancel, cx);
                 }
                 self.quest_ui
                     .quota_pause_guidance
@@ -2328,6 +2439,93 @@ impl SameAppView {
         }
     }
 
+    /// Returns runtime-only active member sessions for `run_id` that do not have an active
+    /// `task_attempts` row (standalone follow-up instruction turns and any orphaned member turns
+    /// still stopping after task cancellation).
+    fn active_standalone_member_sessions_for_run(&self, run_id: &str) -> Vec<String> {
+        let mut sessions = Vec::new();
+        for (sid, (inst_run_id, _)) in &self.quest_ui.in_flight_member_instructions {
+            if inst_run_id == run_id
+                && self.is_session_running(sid)
+                && !sessions.contains(sid)
+            {
+                sessions.push(sid.clone());
+            }
+        }
+        for member in self.storage.list_party_members(run_id).unwrap_or_default() {
+            if member.current_attempt_id.is_none() {
+                if let Some(sid) = member.session_id {
+                    if self.is_session_running(&sid) && !sessions.contains(&sid) {
+                        sessions.push(sid);
+                    }
+                }
+            }
+        }
+        sessions
+    }
+
+    /// Cancels any bound member sessions in `run_id` that are still running in the provider
+    /// despite having neither an active DB task attempt nor a tracked standalone instruction turn
+    /// (for example, right after Party Leader cancels an in-flight task via MCP `task_cancel`).
+    fn cancel_orphaned_member_sessions_for_run(
+        &mut self,
+        run_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let orphaned: Vec<String> = self
+            .storage
+            .list_party_members(run_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.current_attempt_id.is_none())
+            .filter_map(|m| m.session_id)
+            .filter(|sid| {
+                self.is_session_running(sid)
+                    && !self
+                        .quest_ui
+                        .in_flight_member_instructions
+                        .contains_key(sid)
+            })
+            .collect();
+        if !orphaned.is_empty() {
+            self.cancel_sessions_with_retry(orphaned.clone(), cx);
+        }
+        orphaned
+    }
+
+    fn cancel_sessions_with_retry(&mut self, session_ids: Vec<String>, cx: &mut Context<Self>) {
+        if session_ids.is_empty() {
+            return;
+        }
+        self.cancel_sessions_async(&session_ids);
+        cx.spawn(async move |this, cx| {
+            for _ in 0..10 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let mut any_still_running = false;
+                cx.update(|cx| {
+                    let _ = this.update(cx, |this, _cx| {
+                        for sid in &session_ids {
+                            if this.is_session_running(sid) {
+                                any_still_running = true;
+                                let mgr = this.agent_manager.clone();
+                                let sid_owned = sid.clone();
+                                this.rt.spawn(async move {
+                                    let _ = mgr.cancel_session(&sid_owned).await;
+                                });
+                            }
+                        }
+                    });
+                });
+                if !any_still_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn spawn_pause_cancel_poller(
         &mut self,
         rid_owned: String,
@@ -2353,8 +2551,15 @@ impl SameAppView {
                         if !still_pausing {
                             return;
                         }
-                        if let Ok((still_run, still_active)) =
-                            this.storage.request_pause_quest_run(&rid_owned, &pid_owned)
+                        let standalone =
+                            this.active_standalone_member_sessions_for_run(&rid_owned);
+                        if let Ok((still_run, still_active)) = this
+                            .storage
+                            .request_pause_quest_run_with_active_sessions(
+                                &rid_owned,
+                                &pid_owned,
+                                &standalone,
+                            )
                         {
                             if still_run.status == QuestRunStatus::Pausing
                                 && !still_active.is_empty()
@@ -2366,6 +2571,9 @@ impl SameAppView {
                                         let _ = mgr.cancel_session(&sid).await;
                                     });
                                 }
+                            } else if still_run.status == QuestRunStatus::Paused {
+                                this.refresh_active_quest_state();
+                                _cx.notify();
                             }
                         }
                     });
