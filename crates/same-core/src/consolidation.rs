@@ -58,12 +58,13 @@ impl ConsolidationKind {
         }
     }
 
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "update" => Self::Update,
-            "merge" => Self::Merge,
-            "contradiction" => Self::Contradiction,
-            _ => Self::New,
+            "new" => Some(Self::New),
+            "update" => Some(Self::Update),
+            "merge" => Some(Self::Merge),
+            "contradiction" => Some(Self::Contradiction),
+            _ => None,
         }
     }
 }
@@ -344,7 +345,12 @@ pub fn parse_consolidation_output(raw: &str) -> Result<ConsolidationPlan> {
                 "Malformed consolidation proposal: both 'title' and 'content' must be non-empty"
             ));
         }
-        let kind = ConsolidationKind::parse(&raw_p.kind);
+        let kind = ConsolidationKind::parse(&raw_p.kind).ok_or_else(|| {
+            anyhow!(
+                "Invalid consolidation proposal kind '{}': expected new, update, merge, or contradiction",
+                raw_p.kind.trim()
+            )
+        })?;
         let category = MemoryCategory::parse(raw_p.category.trim()).unwrap_or(MemoryCategory::Other);
         let tags: Vec<String> = raw_p
             .tags
@@ -571,7 +577,18 @@ pub fn apply_consolidation_plan(
                     source_kind,
                 ) {
                     Ok(proposal) => report.created_ids.push(proposal.id),
-                    Err(_) => report.skipped_conflicts += 1,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("Revision conflict")
+                            || msg.contains("is not active")
+                            || msg.contains("not found")
+                            || msg.contains("does not belong")
+                        {
+                            report.skipped_conflicts += 1;
+                        } else {
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }

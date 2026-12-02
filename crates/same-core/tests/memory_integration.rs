@@ -754,6 +754,10 @@ fn memory_consolidation_prompt_parse_apply_dedup_and_cursor() -> Result<()> {
     // must fail parsing (preventing silent cursor advance).
     assert!(same_core::parse_consolidation_output("{}").is_err());
     assert!(same_core::parse_consolidation_output(r#"{"proposals":[{}]}"#).is_err());
+    assert!(same_core::parse_consolidation_output(
+        r#"{"proposals":[{"kind":"typo","title":"T","content":"C"}]}"#
+    )
+    .is_err());
     assert!(same_core::parse_consolidation_output(r#"{"summary":"ok","proposals":[]}"#).is_ok());
 
     // Project consolidation requires at least 2 active memories.
