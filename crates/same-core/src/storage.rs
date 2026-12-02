@@ -13,6 +13,10 @@ use crate::models::{
     Project, ProviderSession, ProviderSessionStatus, Quest, QuestStatus, Session, SessionStatus,
     SessionWorkdir, StructuredContext, ToolCallRecord, WorkdirMode, Workspace,
 };
+use crate::quest::{
+    validate_quest_plan, validate_quest_status_transition, PlannedPartyMember, PlannedTask,
+    QuestDefinitionUpdate, QuestPlan, QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
+};
 use crate::skills::{
     Skill, SkillAssignment, SkillDeployment, SkillDeploymentMethod, SkillDeploymentStatus,
     SkillScope, SkillSourceType,
@@ -482,6 +486,68 @@ impl Storage {
                 ",
             )?;
         }
+        if user_version < 5 {
+            for (col, def) in [
+                ("initial_request", "TEXT NOT NULL DEFAULT ''"),
+                ("background", "TEXT NOT NULL DEFAULT ''"),
+                ("success_criteria_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("constraints_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("context_summary", "TEXT NOT NULL DEFAULT ''"),
+                ("context_sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+                (
+                    "leader_session_id",
+                    "TEXT REFERENCES sessions(id) ON DELETE SET NULL",
+                ),
+                ("approved_plan_id", "TEXT"),
+            ] {
+                let exists = conn
+                    .prepare(&format!(
+                        "SELECT 1 FROM pragma_table_info('quests') WHERE name = '{col}'"
+                    ))?
+                    .exists([])?;
+                if !exists {
+                    conn.execute_batch(&format!("ALTER TABLE quests ADD COLUMN {col} {def};"))?;
+                }
+            }
+            conn.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS quest_plans (
+                    id TEXT PRIMARY KEY,
+                    quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                    revision INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'draft',
+                    summary TEXT NOT NULL DEFAULT '',
+                    party_members_json TEXT NOT NULL DEFAULT '[]',
+                    tasks_json TEXT NOT NULL DEFAULT '[]',
+                    created_by_session_id TEXT,
+                    approved_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(quest_id, revision)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_quest_plans_quest_rev
+                    ON quest_plans(quest_id, revision DESC);
+
+                CREATE TABLE IF NOT EXISTS quest_questions (
+                    id TEXT PRIMARY KEY,
+                    quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+                    question TEXT NOT NULL,
+                    options_json TEXT NOT NULL DEFAULT '[]',
+                    answer TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    asked_by_session_id TEXT,
+                    created_at TEXT NOT NULL,
+                    answered_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_quest_questions_quest
+                    ON quest_questions(quest_id, created_at ASC);
+
+                PRAGMA user_version = 5;
+                ",
+            )?;
+        }
         Ok(())
     }
 
@@ -652,50 +718,753 @@ impl Storage {
             title: title.to_string(),
             goal: goal.to_string(),
             instructions: String::new(),
+            initial_request: goal.to_string(),
+            background: String::new(),
+            success_criteria: Vec::new(),
+            constraints: Vec::new(),
+            context_summary: String::new(),
+            context_sources: Vec::new(),
+            leader_session_id: None,
+            approved_plan_id: None,
             status: QuestStatus::Active,
             pinned: false,
             created_at: now,
             updated_at: now,
         };
+        self.insert_quest_record(&quest)?;
+        Ok(quest)
+    }
+
+    /// Creates a Phase 3 Quest starting in [`QuestStatus::Clarifying`] from a
+    /// natural-language user request (and optional inherited context summary).
+    pub fn create_quest_clarifying(
+        &self,
+        project_id: &str,
+        title: &str,
+        initial_request: &str,
+        context_summary: &str,
+    ) -> Result<Quest> {
+        let now = Utc::now();
+        let quest = Quest {
+            id: Uuid::new_v4().to_string(),
+            project_id: project_id.to_string(),
+            title: title.to_string(),
+            goal: String::new(),
+            instructions: String::new(),
+            initial_request: initial_request.to_string(),
+            background: String::new(),
+            success_criteria: Vec::new(),
+            constraints: Vec::new(),
+            context_summary: context_summary.to_string(),
+            context_sources: Vec::new(),
+            leader_session_id: None,
+            approved_plan_id: None,
+            status: QuestStatus::Clarifying,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        };
+        self.insert_quest_record(&quest)?;
+        Ok(quest)
+    }
+
+    fn insert_quest_record(&self, quest: &Quest) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO quests (id, project_id, title, goal, instructions, status, pinned, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO quests (
+                id, project_id, title, goal, instructions,
+                initial_request, background, success_criteria_json, constraints_json,
+                context_summary, context_sources_json, leader_session_id, approved_plan_id,
+                status, pinned, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17
+             )",
             params![
                 quest.id,
                 quest.project_id,
                 quest.title,
                 quest.goal,
                 quest.instructions,
+                quest.initial_request,
+                quest.background,
+                serde_json::to_string(&quest.success_criteria)?,
+                serde_json::to_string(&quest.constraints)?,
+                quest.context_summary,
+                serde_json::to_string(&quest.context_sources)?,
+                quest.leader_session_id,
+                quest.approved_plan_id,
                 quest.status.as_str(),
                 quest.pinned as i64,
                 quest.created_at.to_rfc3339(),
                 quest.updated_at.to_rfc3339(),
             ],
         )?;
-        Ok(quest)
+        Ok(())
     }
 
     pub fn list_quests(&self, project_id: &str) -> Result<Vec<Quest>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, project_id, title, goal, instructions, status, pinned, created_at, updated_at
+            "SELECT id, project_id, title, goal, instructions,
+                    initial_request, background, success_criteria_json, constraints_json,
+                    context_summary, context_sources_json, leader_session_id, approved_plan_id,
+                    status, pinned, created_at, updated_at
              FROM quests WHERE project_id = ?1
              ORDER BY pinned DESC, updated_at DESC",
         )?;
-        let rows = stmt.query_map(params![project_id], |r| {
-            Ok(Quest {
-                id: r.get(0)?,
-                project_id: r.get(1)?,
-                title: r.get(2)?,
-                goal: r.get(3)?,
-                instructions: r.get(4)?,
-                status: QuestStatus::from_str(&r.get::<_, String>(5)?),
-                pinned: r.get::<_, i64>(6)? != 0,
-                created_at: parse_dt(r.get::<_, String>(7)?),
-                updated_at: parse_dt(r.get::<_, String>(8)?),
-            })
-        })?;
+        let rows = stmt.query_map(params![project_id], row_to_quest)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_quest(&self, quest_id: &str) -> Result<Option<Quest>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project_id, title, goal, instructions,
+                    initial_request, background, success_criteria_json, constraints_json,
+                    context_summary, context_sources_json, leader_session_id, approved_plan_id,
+                    status, pinned, created_at, updated_at
+             FROM quests WHERE id = ?1",
+            params![quest_id],
+            row_to_quest,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_quest_scoped(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+    ) -> Result<Option<Quest>> {
+        let Some(q) = self.get_quest(quest_id)? else {
+            return Ok(None);
+        };
+        if q.project_id != expected_project_id {
+            return Ok(None);
+        }
+        Ok(Some(q))
+    }
+
+    fn get_quest_tx(tx: &rusqlite::Transaction<'_>, quest_id: &str) -> Result<Option<Quest>> {
+        tx.query_row(
+            "SELECT id, project_id, title, goal, instructions,
+                    initial_request, background, success_criteria_json, constraints_json,
+                    context_summary, context_sources_json, leader_session_id, approved_plan_id,
+                    status, pinned, created_at, updated_at
+             FROM quests WHERE id = ?1",
+            params![quest_id],
+            row_to_quest,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Assigns (or hands over) the authorized Party Leader session for `quest_id`.
+    /// Old leader sessions immediately lose write authorization in Core/Gateway.
+    pub fn set_quest_leader_session(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        leader_session_id: &str,
+    ) -> Result<Quest> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut quest = Self::get_quest_tx(&tx, quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
+        }
+        let session_proj: Option<String> = tx
+            .query_row(
+                "SELECT project_id FROM sessions WHERE id = ?1",
+                params![leader_session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match session_proj {
+            Some(ref sp) if sp == expected_project_id => {}
+            _ => anyhow::bail!(
+                "Leader session '{leader_session_id}' does not belong to project '{expected_project_id}'"
+            ),
+        }
+        let now = Utc::now();
+        tx.execute(
+            "UPDATE quests SET leader_session_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![quest_id, leader_session_id, now.to_rfc3339()],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET quest_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![leader_session_id, quest_id, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        quest.leader_session_id = Some(leader_session_id.to_string());
+        quest.updated_at = now;
+        Ok(quest)
+    }
+
+    /// Updates a Quest's structured definition (objective, background, success criteria,
+    /// constraints, collected context/sources).
+    /// - Enforces project boundary and (when `acting_leader_session_id` is `Some`) current leader ownership.
+    /// - Automatically invalidates any existing approved plan if `goal`, `success_criteria`,
+    ///   or `constraints` changed materially, returning `(quest, true)`.
+    pub fn update_quest_definition(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        update: QuestDefinitionUpdate,
+    ) -> Result<(Quest, bool)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut quest = Self::get_quest_tx(&tx, quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
+        }
+        if let Some(sid) = acting_leader_session_id {
+            if quest.leader_session_id.as_deref() != Some(sid) {
+                anyhow::bail!(
+                    "Session '{sid}' is not the authorized Party Leader for quest '{quest_id}'"
+                );
+            }
+        }
+        if matches!(quest.status, QuestStatus::Completed | QuestStatus::Archived) {
+            anyhow::bail!(
+                "Cannot modify quest definition in status '{}'",
+                quest.status.as_str()
+            );
+        }
+
+        let mut premise_changed = false;
+        if let Some(t) = update.title {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                quest.title = trimmed.to_string();
+            }
+        }
+        if let Some(g) = update.goal {
+            let trimmed = g.trim().to_string();
+            if trimmed != quest.goal {
+                premise_changed = true;
+                quest.goal = trimmed;
+            }
+        }
+        if let Some(bg) = update.background {
+            quest.background = bg.trim().to_string();
+        }
+        if let Some(sc) = update.success_criteria {
+            let cleaned: Vec<String> = sc
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if cleaned != quest.success_criteria {
+                premise_changed = true;
+                quest.success_criteria = cleaned;
+            }
+        }
+        if let Some(cs) = update.constraints {
+            let cleaned: Vec<String> = cs
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if cleaned != quest.constraints {
+                premise_changed = true;
+                quest.constraints = cleaned;
+            }
+        }
+        if let Some(ctx) = update.context_summary {
+            quest.context_summary = ctx.trim().to_string();
+        }
+        if let Some(srcs) = update.context_sources {
+            quest.context_sources = srcs
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+
+        let now = Utc::now();
+        let mut invalidated = false;
+        if premise_changed
+            && (quest.approved_plan_id.is_some()
+                || matches!(
+                    quest.status,
+                    QuestStatus::Approved | QuestStatus::AwaitingApproval
+                ))
+        {
+            invalidated = true;
+            if let Some(ref pid) = quest.approved_plan_id {
+                tx.execute(
+                    "UPDATE quest_plans SET status = 'invalidated', updated_at = ?2 WHERE id = ?1",
+                    params![pid, now.to_rfc3339()],
+                )?;
+            }
+            tx.execute(
+                "UPDATE quest_plans SET status = 'invalidated', updated_at = ?2
+                 WHERE quest_id = ?1 AND status = 'proposed'",
+                params![quest.id, now.to_rfc3339()],
+            )?;
+            quest.approved_plan_id = None;
+            if matches!(
+                quest.status,
+                QuestStatus::Approved | QuestStatus::AwaitingApproval
+            ) {
+                quest.status = QuestStatus::Clarifying;
+            }
+        } else if quest.status == QuestStatus::Clarifying && !quest.goal.is_empty() {
+            quest.status = QuestStatus::Planning;
+        }
+
+        quest.updated_at = now;
+        tx.execute(
+            "UPDATE quests
+             SET title = ?2, goal = ?3, background = ?4,
+                 success_criteria_json = ?5, constraints_json = ?6,
+                 context_summary = ?7, context_sources_json = ?8,
+                 approved_plan_id = ?9, status = ?10, updated_at = ?11
+             WHERE id = ?1",
+            params![
+                quest.id,
+                quest.title,
+                quest.goal,
+                quest.background,
+                serde_json::to_string(&quest.success_criteria)?,
+                serde_json::to_string(&quest.constraints)?,
+                quest.context_summary,
+                serde_json::to_string(&quest.context_sources)?,
+                quest.approved_plan_id,
+                quest.status.as_str(),
+                quest.updated_at.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok((quest, invalidated))
+    }
+
+    pub fn transition_quest_status(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        next_status: QuestStatus,
+    ) -> Result<Quest> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut quest = Self::get_quest_tx(&tx, quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
+        }
+        validate_quest_status_transition(quest.status, next_status)?;
+        let now = Utc::now();
+        quest.status = next_status;
+        quest.updated_at = now;
+        tx.execute(
+            "UPDATE quests SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![quest.id, quest.status.as_str(), now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(quest)
+    }
+
+    /// Creates a new revisioned `Proposed` execution plan for `quest_id` and transitions
+    /// the quest to [`QuestStatus::AwaitingApproval`]. Never mutates previously approved plans.
+    pub fn propose_quest_plan(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        summary: String,
+        party_members: Vec<PlannedPartyMember>,
+        tasks: Vec<PlannedTask>,
+    ) -> Result<QuestPlan> {
+        validate_quest_plan(&party_members, &tasks)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let quest = Self::get_quest_tx(&tx, quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
+        }
+        if let Some(sid) = acting_leader_session_id {
+            if quest.leader_session_id.as_deref() != Some(sid) {
+                anyhow::bail!(
+                    "Session '{sid}' is not the authorized Party Leader for quest '{quest_id}'"
+                );
+            }
+        }
+        validate_quest_status_transition(quest.status, QuestStatus::AwaitingApproval)?;
+
+        let max_rev: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(revision), 0) FROM quest_plans WHERE quest_id = ?1",
+            params![quest_id],
+            |r| r.get(0),
+        )?;
+        let now = Utc::now();
+        // Supersede any earlier pending proposals (never mutating approved plans).
+        tx.execute(
+            "UPDATE quest_plans SET status = 'superseded', updated_at = ?2
+             WHERE quest_id = ?1 AND status IN ('draft', 'proposed')",
+            params![quest_id, now.to_rfc3339()],
+        )?;
+
+        let plan = QuestPlan {
+            id: Uuid::new_v4().to_string(),
+            quest_id: quest_id.to_string(),
+            revision: max_rev + 1,
+            status: QuestPlanStatus::Proposed,
+            summary: summary.trim().to_string(),
+            party_members,
+            tasks,
+            created_by_session_id: acting_leader_session_id.map(str::to_string),
+            approved_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        tx.execute(
+            "INSERT INTO quest_plans (
+                id, quest_id, revision, status, summary,
+                party_members_json, tasks_json, created_by_session_id,
+                approved_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                plan.id,
+                plan.quest_id,
+                plan.revision,
+                plan.status.as_str(),
+                plan.summary,
+                serde_json::to_string(&plan.party_members)?,
+                serde_json::to_string(&plan.tasks)?,
+                plan.created_by_session_id,
+                plan.approved_at.map(|t| t.to_rfc3339()),
+                plan.created_at.to_rfc3339(),
+                plan.updated_at.to_rfc3339(),
+            ],
+        )?;
+        tx.execute(
+            "UPDATE quests SET status = 'awaiting_approval', updated_at = ?2 WHERE id = ?1",
+            params![quest_id, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    pub fn list_quest_plans(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+    ) -> Result<Vec<QuestPlan>> {
+        let Some(_) = self.get_quest_scoped(quest_id, expected_project_id)? else {
+            return Ok(Vec::new());
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, quest_id, revision, status, summary,
+                    party_members_json, tasks_json, created_by_session_id,
+                    approved_at, created_at, updated_at
+             FROM quest_plans WHERE quest_id = ?1
+             ORDER BY revision DESC",
+        )?;
+        let rows = stmt.query_map(params![quest_id], row_to_quest_plan)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_latest_quest_plan(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+    ) -> Result<Option<QuestPlan>> {
+        let Some(_) = self.get_quest_scoped(quest_id, expected_project_id)? else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, quest_id, revision, status, summary,
+                    party_members_json, tasks_json, created_by_session_id,
+                    approved_at, created_at, updated_at
+             FROM quest_plans WHERE quest_id = ?1
+             ORDER BY revision DESC LIMIT 1",
+            params![quest_id],
+            row_to_quest_plan,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Explicitly approves a `Proposed` quest plan revision, freezing any user-customized
+    /// party member provider/model/skills/permissions into the immutable approved plan
+    /// and transitioning the quest to [`QuestStatus::Approved`].
+    pub fn approve_quest_plan(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        plan_id: &str,
+        expected_revision: i64,
+        customized_members: Option<Vec<PlannedPartyMember>>,
+    ) -> Result<(Quest, QuestPlan)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut quest = Self::get_quest_tx(&tx, quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
+        }
+        validate_quest_status_transition(quest.status, QuestStatus::Approved)?;
+
+        let mut plan: QuestPlan = tx
+            .query_row(
+                "SELECT id, quest_id, revision, status, summary,
+                        party_members_json, tasks_json, created_by_session_id,
+                        approved_at, created_at, updated_at
+                 FROM quest_plans WHERE id = ?1",
+                params![plan_id],
+                row_to_quest_plan,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Quest plan '{plan_id}' not found"))?;
+
+        if plan.quest_id != quest_id {
+            anyhow::bail!("Quest plan '{plan_id}' does not belong to quest '{quest_id}'");
+        }
+        if plan.status != QuestPlanStatus::Proposed {
+            anyhow::bail!(
+                "Quest plan '{}' cannot be approved (status='{}'; approved plans are immutable)",
+                plan.id,
+                plan.status.as_str()
+            );
+        }
+        if plan.revision != expected_revision {
+            anyhow::bail!(
+                "Revision conflict: quest plan '{}' is at revision {}, expected {}",
+                plan.id,
+                plan.revision,
+                expected_revision
+            );
+        }
+
+        if let Some(members) = customized_members {
+            validate_quest_plan(&members, &plan.tasks)?;
+            plan.party_members = members;
+        } else {
+            validate_quest_plan(&plan.party_members, &plan.tasks)?;
+        }
+
+        let now = Utc::now();
+        // Supersede any older approved plan without mutating its content.
+        tx.execute(
+            "UPDATE quest_plans SET status = 'superseded', updated_at = ?2
+             WHERE quest_id = ?1 AND status = 'approved' AND id != ?3",
+            params![quest_id, now.to_rfc3339(), plan.id],
+        )?;
+
+        plan.status = QuestPlanStatus::Approved;
+        plan.approved_at = Some(now);
+        plan.updated_at = now;
+        tx.execute(
+            "UPDATE quest_plans
+             SET status = 'approved', party_members_json = ?2, approved_at = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![
+                plan.id,
+                serde_json::to_string(&plan.party_members)?,
+                now.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        quest.approved_plan_id = Some(plan.id.clone());
+        quest.status = QuestStatus::Approved;
+        quest.updated_at = now;
+        tx.execute(
+            "UPDATE quests SET approved_plan_id = ?2, status = 'approved', updated_at = ?3 WHERE id = ?1",
+            params![quest.id, quest.approved_plan_id, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok((quest, plan))
+    }
+
+    /// Attempts to mutate a plan in place — always rejected for approved plans to enforce immutability.
+    pub fn update_quest_plan_summary(
+        &self,
+        plan_id: &str,
+        expected_project_id: &str,
+        summary: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let plan: QuestPlan = tx
+            .query_row(
+                "SELECT id, quest_id, revision, status, summary,
+                        party_members_json, tasks_json, created_by_session_id,
+                        approved_at, created_at, updated_at
+                 FROM quest_plans WHERE id = ?1",
+                params![plan_id],
+                row_to_quest_plan,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Quest plan '{plan_id}' not found"))?;
+        let quest = Self::get_quest_tx(&tx, &plan.quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{}' not found", plan.quest_id))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest plan '{plan_id}' does not belong to the active project");
+        }
+        if plan.status != QuestPlanStatus::Draft {
+            anyhow::bail!(
+                "Quest plan '{plan_id}' is immutable (status='{}'); propose a new revision instead",
+                plan.status.as_str()
+            );
+        }
+        tx.execute(
+            "UPDATE quest_plans SET summary = ?2, updated_at = ?3 WHERE id = ?1",
+            params![plan_id, summary.trim(), Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn add_quest_question(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        question: String,
+        options: Vec<String>,
+    ) -> Result<QuestQuestion> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let quest = Self::get_quest_tx(&tx, quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest '{quest_id}' does not belong to the active project");
+        }
+        if let Some(sid) = acting_leader_session_id {
+            if quest.leader_session_id.as_deref() != Some(sid) {
+                anyhow::bail!(
+                    "Session '{sid}' is not the authorized Party Leader for quest '{quest_id}'"
+                );
+            }
+        }
+        let q = QuestQuestion::new_open(
+            quest_id.to_string(),
+            question,
+            options,
+            acting_leader_session_id.map(str::to_string),
+        );
+        if q.question.is_empty() {
+            anyhow::bail!("Question text must be non-empty");
+        }
+        tx.execute(
+            "INSERT INTO quest_questions (
+                id, quest_id, question, options_json, answer, status,
+                asked_by_session_id, created_at, answered_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                q.id,
+                q.quest_id,
+                q.question,
+                serde_json::to_string(&q.options)?,
+                q.answer,
+                q.status.as_str(),
+                q.asked_by_session_id,
+                q.created_at.to_rfc3339(),
+                q.answered_at.map(|t| t.to_rfc3339()),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(q)
+    }
+
+    pub fn answer_quest_question(
+        &self,
+        question_id: &str,
+        expected_project_id: &str,
+        answer: &str,
+    ) -> Result<QuestQuestion> {
+        let trimmed = answer.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Answer must be non-empty");
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut q: QuestQuestion = tx
+            .query_row(
+                "SELECT id, quest_id, question, options_json, answer, status,
+                        asked_by_session_id, created_at, answered_at
+                 FROM quest_questions WHERE id = ?1",
+                params![question_id],
+                row_to_quest_question,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Quest question '{question_id}' not found"))?;
+        let quest = Self::get_quest_tx(&tx, &q.quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{}' not found", q.quest_id))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest question '{question_id}' does not belong to the active project");
+        }
+        let now = Utc::now();
+        q.answer = Some(trimmed.to_string());
+        q.status = QuestQuestionStatus::Answered;
+        q.answered_at = Some(now);
+        tx.execute(
+            "UPDATE quest_questions SET answer = ?2, status = 'answered', answered_at = ?3 WHERE id = ?1",
+            params![q.id, q.answer, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(q)
+    }
+
+    pub fn dismiss_quest_question(
+        &self,
+        question_id: &str,
+        expected_project_id: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let q: QuestQuestion = tx
+            .query_row(
+                "SELECT id, quest_id, question, options_json, answer, status,
+                        asked_by_session_id, created_at, answered_at
+                 FROM quest_questions WHERE id = ?1",
+                params![question_id],
+                row_to_quest_question,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Quest question '{question_id}' not found"))?;
+        let quest = Self::get_quest_tx(&tx, &q.quest_id)?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{}' not found", q.quest_id))?;
+        if quest.project_id != expected_project_id {
+            anyhow::bail!("Quest question '{question_id}' does not belong to the active project");
+        }
+        tx.execute(
+            "UPDATE quest_questions SET status = 'dismissed', answered_at = ?2 WHERE id = ?1",
+            params![question_id, Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_quest_questions(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+    ) -> Result<Vec<QuestQuestion>> {
+        let Some(_) = self.get_quest_scoped(quest_id, expected_project_id)? else {
+            return Ok(Vec::new());
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, quest_id, question, options_json, answer, status,
+                    asked_by_session_id, created_at, answered_at
+             FROM quest_questions WHERE quest_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![quest_id], row_to_quest_question)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
@@ -3451,6 +4220,66 @@ impl Storage {
         }
         Ok(history)
     }
+}
+
+fn row_to_quest(r: &rusqlite::Row<'_>) -> rusqlite::Result<Quest> {
+    let sc_json: String = r.get(7)?;
+    let cs_json: String = r.get(8)?;
+    let src_json: String = r.get(10)?;
+    Ok(Quest {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        title: r.get(2)?,
+        goal: r.get(3)?,
+        instructions: r.get(4)?,
+        initial_request: r.get(5)?,
+        background: r.get(6)?,
+        success_criteria: serde_json::from_str(&sc_json).unwrap_or_default(),
+        constraints: serde_json::from_str(&cs_json).unwrap_or_default(),
+        context_summary: r.get(9)?,
+        context_sources: serde_json::from_str(&src_json).unwrap_or_default(),
+        leader_session_id: r.get(11)?,
+        approved_plan_id: r.get(12)?,
+        status: QuestStatus::from_str(&r.get::<_, String>(13)?),
+        pinned: r.get::<_, i64>(14)? != 0,
+        created_at: parse_dt(r.get::<_, String>(15)?),
+        updated_at: parse_dt(r.get::<_, String>(16)?),
+    })
+}
+
+fn row_to_quest_plan(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuestPlan> {
+    let members_json: String = r.get(5)?;
+    let tasks_json: String = r.get(6)?;
+    let approved_at_raw: Option<String> = r.get(8)?;
+    Ok(QuestPlan {
+        id: r.get(0)?,
+        quest_id: r.get(1)?,
+        revision: r.get(2)?,
+        status: QuestPlanStatus::from_str(&r.get::<_, String>(3)?),
+        summary: r.get(4)?,
+        party_members: serde_json::from_str(&members_json).unwrap_or_default(),
+        tasks: serde_json::from_str(&tasks_json).unwrap_or_default(),
+        created_by_session_id: r.get(7)?,
+        approved_at: approved_at_raw.map(parse_dt),
+        created_at: parse_dt(r.get::<_, String>(9)?),
+        updated_at: parse_dt(r.get::<_, String>(10)?),
+    })
+}
+
+fn row_to_quest_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuestQuestion> {
+    let opts_json: String = r.get(3)?;
+    let answered_at_raw: Option<String> = r.get(8)?;
+    Ok(QuestQuestion {
+        id: r.get(0)?,
+        quest_id: r.get(1)?,
+        question: r.get(2)?,
+        options: serde_json::from_str(&opts_json).unwrap_or_default(),
+        answer: r.get(4)?,
+        status: QuestQuestionStatus::from_str(&r.get::<_, String>(5)?),
+        asked_by_session_id: r.get(6)?,
+        created_at: parse_dt(r.get::<_, String>(7)?),
+        answered_at: answered_at_raw.map(parse_dt),
+    })
 }
 
 fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {

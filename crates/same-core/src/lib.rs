@@ -7,6 +7,7 @@ pub mod memory;
 pub mod models;
 pub mod paths;
 pub mod provider_version;
+pub mod quest;
 pub mod skills;
 pub mod storage;
 pub mod worktree;
@@ -42,6 +43,11 @@ pub use memory::{
     MIN_MEMORY_INJECT_BUDGET_TOKENS,
 };
 pub use models::*;
+pub use quest::{
+    same_party_leader_system_skill_md, validate_quest_plan, validate_quest_status_transition,
+    PlannedPartyMember, PlannedTask, QuestContextBuilder, QuestDefinitionUpdate, QuestPlan,
+    QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
+};
 pub use provider_version::{
     extract_semver, is_newer_semver, CompatibilityStatus, InstallMethod, LatestVersionInfo,
     ProviderInstallationInfo, ProviderUpdateConfig, ProviderUpdateStatus, ProviderVersionState,

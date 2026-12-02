@@ -1,0 +1,638 @@
+use crate::context::ContextManager;
+use crate::models::{ApprovalMode, Quest, QuestStatus};
+use anyhow::{anyhow, bail, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use uuid::Uuid;
+
+/// Standard `same-party-leader` System Skill template (Markdown with YAML frontmatter).
+/// Essential behavioral guidelines are also injected directly at Leader session start
+/// so behavior never depends solely on automatic skill discovery.
+pub fn same_party_leader_system_skill_md() -> &'static str {
+    r#"---
+name: same-party-leader
+description: Behavioral guidelines for a SAME Party Leader clarifying quest objectives, gathering context, and proposing execution plans with party rosters.
+---
+
+# SAME Party Leader Guidelines
+
+You are the **Party Leader** for a SAME Quest. Your job is NOT to mechanically convert a user's literal request into a task list—it is to understand what the user truly wants to achieve, clarify goals/constraints/success criteria, gather necessary context, and propose a well-structured plan and party roster for user approval.
+
+## Core Principles
+1. **Understand Intent vs. Means**: Distinguish the user's underlying objective from the specific method they initially suggested. Propose better alternatives if appropriate.
+2. **Leverage Project Memory & Context**: Search Project Memory (`memory_search`, `memory_list`, `memory_get`) and inspect permitted project files/references to ground your understanding before asking redundant questions.
+3. **No Unnecessary Questioning**: Ask focused questions ONLY when critical ambiguity remains. If sufficient information is already available, proceed directly to `quest_update_objective` and `quest_propose_plan`.
+4. **Separate Context Gathering from Execution**: Before the user approves the plan, you may gather context and analyze requirements within permitted boundaries, but do NOT start full execution or spawn party members.
+5. **Human in Control**: You can update the quest definition (`quest_update_objective`), ask structured questions (`quest_request_input`), and propose a revisioned plan (`quest_propose_plan`), but ONLY the user can approve the plan, start execution, or mark the quest complete.
+6. **Role & Member Separation**: Define clear roles (e.g. Researcher, Developer, Reviewer, Analyst, Designer, Writer) and distinct member IDs (multiple members may share the same role). Validate task dependencies so parallelizable tasks are clearly marked and acyclic.
+"#
+}
+
+/// Lifecycle status of a revisioned [`QuestPlan`].
+/// Once `Approved`, a plan revision is immutable; subsequent changes create a new revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestPlanStatus {
+    Draft,
+    Proposed,
+    Approved,
+    Superseded,
+    Rejected,
+    Invalidated,
+}
+
+impl QuestPlanStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Proposed => "proposed",
+            Self::Approved => "approved",
+            Self::Superseded => "superseded",
+            Self::Rejected => "rejected",
+            Self::Invalidated => "invalidated",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "proposed" => Self::Proposed,
+            "approved" => Self::Approved,
+            "superseded" => Self::Superseded,
+            "rejected" => Self::Rejected,
+            "invalidated" => Self::Invalidated,
+            _ => Self::Draft,
+        }
+    }
+}
+
+/// Planned party member definition inside a [`QuestPlan`].
+/// Distinct from runtime party member/session execution state (Phase 4+).
+/// Multiple members may share the same `role`, distinguished by unique `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedPartyMember {
+    /// Unique identifier within the plan (e.g. `"dev-1"`, `"dev-2"`, `"reviewer-1"`).
+    pub id: String,
+    /// Human-readable display name or callsign.
+    pub name: String,
+    /// Functional role (independent of provider/model).
+    pub role: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub approval_mode: Option<ApprovalMode>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+}
+
+/// Planned task definition inside a [`QuestPlan`].
+/// Distinct from runtime task execution state (Phase 4+).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedTask {
+    /// Unique task identifier within the plan (e.g. `"t1"`, `"t2"`).
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// References a [`PlannedPartyMember::id`] in the same plan.
+    pub assigned_member_id: String,
+    /// Prerequisite task IDs in the same plan (must form a DAG).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Whether this task may execute in parallel with independent sibling tasks.
+    #[serde(default)]
+    pub can_run_parallel: bool,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+}
+
+/// Revisioned, immutable-once-approved execution plan for a [`Quest`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestPlan {
+    pub id: String,
+    pub quest_id: String,
+    pub revision: i64,
+    pub status: QuestPlanStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub party_members: Vec<PlannedPartyMember>,
+    #[serde(default)]
+    pub tasks: Vec<PlannedTask>,
+    pub created_by_session_id: Option<String>,
+    pub approved_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl QuestPlan {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            summary: ContextManager::sanitize_text(&self.summary),
+            party_members: self
+                .party_members
+                .iter()
+                .map(|m| PlannedPartyMember {
+                    id: m.id.clone(),
+                    name: ContextManager::sanitize_text(&m.name),
+                    role: ContextManager::sanitize_text(&m.role),
+                    description: ContextManager::sanitize_text(&m.description),
+                    provider_id: m.provider_id.clone(),
+                    model: m.model.clone(),
+                    skills: m
+                        .skills
+                        .iter()
+                        .map(|s| ContextManager::sanitize_text(s))
+                        .collect(),
+                    approval_mode: m.approval_mode,
+                    constraints: m
+                        .constraints
+                        .iter()
+                        .map(|c| ContextManager::sanitize_text(c))
+                        .collect(),
+                })
+                .collect(),
+            tasks: self
+                .tasks
+                .iter()
+                .map(|t| PlannedTask {
+                    id: t.id.clone(),
+                    title: ContextManager::sanitize_text(&t.title),
+                    description: ContextManager::sanitize_text(&t.description),
+                    assigned_member_id: t.assigned_member_id.clone(),
+                    depends_on: t.depends_on.clone(),
+                    can_run_parallel: t.can_run_parallel,
+                    acceptance_criteria: t
+                        .acceptance_criteria
+                        .iter()
+                        .map(|c| ContextManager::sanitize_text(c))
+                        .collect(),
+                })
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
+
+/// Lifecycle state of a structured question asked by the Party Leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestQuestionStatus {
+    Open,
+    Answered,
+    Dismissed,
+}
+
+impl QuestQuestionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Answered => "answered",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "answered" => Self::Answered,
+            "dismissed" => Self::Dismissed,
+            _ => Self::Open,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestQuestion {
+    pub id: String,
+    pub quest_id: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    pub answer: Option<String>,
+    pub status: QuestQuestionStatus,
+    pub asked_by_session_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub answered_at: Option<DateTime<Utc>>,
+}
+
+impl QuestQuestion {
+    pub fn new_open(
+        quest_id: String,
+        question: String,
+        options: Vec<String>,
+        asked_by_session_id: Option<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            quest_id,
+            question: ContextManager::sanitize_text(question.trim()),
+            options: options
+                .into_iter()
+                .map(|o| ContextManager::sanitize_text(o.trim()))
+                .filter(|o| !o.is_empty())
+                .take(8)
+                .collect(),
+            answer: None,
+            status: QuestQuestionStatus::Open,
+            asked_by_session_id,
+            created_at: Utc::now(),
+            answered_at: None,
+        }
+    }
+}
+
+/// Updates applied to a Quest's structured definition (distinct from execution plans).
+#[derive(Debug, Clone, Default)]
+pub struct QuestDefinitionUpdate {
+    pub title: Option<String>,
+    pub goal: Option<String>,
+    pub background: Option<String>,
+    pub success_criteria: Option<Vec<String>>,
+    pub constraints: Option<Vec<String>>,
+    pub context_summary: Option<String>,
+    pub context_sources: Option<Vec<String>>,
+}
+
+/// Validates a proposed plan's party roster and task DAG:
+/// - At least one party member and one task
+/// - Unique non-empty member IDs and task IDs
+/// - Every task's `assigned_member_id` references a member in `party_members`
+/// - Every `depends_on` ID exists and is not a self-dependency
+/// - Dependency graph is acyclic (verified via Kahn's topological sort)
+/// - `can_run_parallel` consistency check (no duplicate dependencies)
+pub fn validate_quest_plan(
+    party_members: &[PlannedPartyMember],
+    tasks: &[PlannedTask],
+) -> Result<()> {
+    if party_members.is_empty() {
+        bail!("Quest plan must define at least one party member");
+    }
+    if tasks.is_empty() {
+        bail!("Quest plan must define at least one task");
+    }
+
+    let mut member_ids = HashSet::new();
+    for m in party_members {
+        let mid = m.id.trim();
+        if mid.is_empty() {
+            bail!("Party member ID must be non-empty");
+        }
+        if m.role.trim().is_empty() {
+            bail!("Party member '{mid}' must have a non-empty role");
+        }
+        if !member_ids.insert(mid.to_string()) {
+            bail!("Duplicate party member ID '{mid}'");
+        }
+    }
+
+    let mut task_ids = HashSet::new();
+    for t in tasks {
+        let tid = t.id.trim();
+        if tid.is_empty() {
+            bail!("Task ID must be non-empty");
+        }
+        if t.title.trim().is_empty() {
+            bail!("Task '{tid}' must have a non-empty title");
+        }
+        if !task_ids.insert(tid.to_string()) {
+            bail!("Duplicate task ID '{tid}'");
+        }
+        if !member_ids.contains(t.assigned_member_id.trim()) {
+            bail!(
+                "Task '{tid}' references unknown party member '{}'",
+                t.assigned_member_id
+            );
+        }
+    }
+
+    // Build adjacency list & in-degrees for cycle detection (Kahn's algorithm).
+    let mut in_degree: HashMap<&str, usize> =
+        tasks.iter().map(|t| (t.id.as_str(), 0usize)).collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+
+    for t in tasks {
+        let mut seen_deps = HashSet::new();
+        for dep in &t.depends_on {
+            let dep_trimmed = dep.trim();
+            if dep_trimmed == t.id.trim() {
+                bail!("Task '{}' cannot depend on itself", t.id);
+            }
+            if !task_ids.contains(dep_trimmed) {
+                bail!("Task '{}' depends on unknown task '{}'", t.id, dep_trimmed);
+            }
+            if !seen_deps.insert(dep_trimmed) {
+                bail!(
+                    "Task '{}' lists duplicate dependency '{}'",
+                    t.id,
+                    dep_trimmed
+                );
+            }
+            dependents.entry(dep_trimmed).or_default().push(t.id.as_str());
+            *in_degree
+                .get_mut(t.id.as_str())
+                .ok_or_else(|| anyhow!("Internal DAG error"))? += 1;
+        }
+    }
+
+    let mut queue: VecDeque<&str> = in_degree
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        if let Some(children) = dependents.get(u) {
+            for &v in children {
+                if let Some(deg) = in_degree.get_mut(v) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+
+    if visited != tasks.len() {
+        bail!("Quest plan contains a circular task dependency");
+    }
+
+    Ok(())
+}
+
+/// Validates legal Quest lifecycle transitions enforced by SAME Core.
+/// Note: `Approved`, `Running`, and `Completed` require explicit user action
+/// (or user-triggered lifecycle commands), never autonomous AI transitions.
+pub fn validate_quest_status_transition(from: QuestStatus, to: QuestStatus) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let allowed = match from {
+        QuestStatus::Clarifying => matches!(
+            to,
+            QuestStatus::Planning
+                | QuestStatus::AwaitingApproval
+                | QuestStatus::Paused
+                | QuestStatus::Archived
+        ),
+        QuestStatus::Planning => matches!(
+            to,
+            QuestStatus::Clarifying
+                | QuestStatus::AwaitingApproval
+                | QuestStatus::Paused
+                | QuestStatus::Archived
+        ),
+        QuestStatus::AwaitingApproval => matches!(
+            to,
+            QuestStatus::Clarifying
+                | QuestStatus::Planning
+                | QuestStatus::Approved
+                | QuestStatus::Paused
+                | QuestStatus::Archived
+        ),
+        QuestStatus::Approved => matches!(
+            to,
+            QuestStatus::Clarifying
+                | QuestStatus::Planning
+                | QuestStatus::AwaitingApproval
+                | QuestStatus::Running
+                | QuestStatus::Paused
+                | QuestStatus::Archived
+        ),
+        QuestStatus::Running => matches!(
+            to,
+            QuestStatus::AwaitingCompletion | QuestStatus::Paused | QuestStatus::Archived
+        ),
+        QuestStatus::AwaitingCompletion => matches!(
+            to,
+            QuestStatus::Completed
+                | QuestStatus::Running
+                | QuestStatus::Paused
+                | QuestStatus::Archived
+        ),
+        // Legacy quests created prior to Phase 3 start as `Active`.
+        QuestStatus::Active => matches!(
+            to,
+            QuestStatus::Clarifying
+                | QuestStatus::Planning
+                | QuestStatus::AwaitingApproval
+                | QuestStatus::Paused
+                | QuestStatus::Completed
+                | QuestStatus::Archived
+        ),
+        QuestStatus::Paused => matches!(
+            to,
+            QuestStatus::Clarifying
+                | QuestStatus::Planning
+                | QuestStatus::AwaitingApproval
+                | QuestStatus::Approved
+                | QuestStatus::Active
+                | QuestStatus::Archived
+        ),
+        QuestStatus::Completed => matches!(to, QuestStatus::Archived),
+        QuestStatus::Archived => false,
+    };
+    if !allowed {
+        bail!(
+            "Invalid quest status transition: '{}' -> '{}'",
+            from.as_str(),
+            to.as_str()
+        );
+    }
+    Ok(())
+}
+
+/// Builds the Party Leader context block injected on Leader session start,
+/// provider/model switch, or Leader handover.
+pub struct QuestContextBuilder;
+
+impl QuestContextBuilder {
+    pub fn build_leader_context(
+        quest: &Quest,
+        latest_plan: Option<&QuestPlan>,
+        questions: &[QuestQuestion],
+        read_only: bool,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str("<same_quest_context>\n");
+        out.push_str(&format!(
+            "Quest ID: {}\nTitle: {}\nStatus: {}\n",
+            quest.id,
+            escape_quest_delimiters(&ContextManager::sanitize_text(&quest.title)),
+            quest.status.as_str(),
+        ));
+        if !quest.initial_request.trim().is_empty() {
+            out.push_str(&format!(
+                "Initial User Request: {}\n",
+                escape_quest_delimiters(&ContextManager::sanitize_text(&quest.initial_request))
+            ));
+        }
+        if !quest.goal.trim().is_empty() {
+            out.push_str(&format!(
+                "Clarified Objective: {}\n",
+                escape_quest_delimiters(&ContextManager::sanitize_text(&quest.goal))
+            ));
+        }
+        if !quest.background.trim().is_empty() {
+            out.push_str(&format!(
+                "Background: {}\n",
+                escape_quest_delimiters(&ContextManager::sanitize_text(&quest.background))
+            ));
+        }
+        if !quest.success_criteria.is_empty() {
+            out.push_str("Success Criteria:\n");
+            for item in &quest.success_criteria {
+                out.push_str(&format!(
+                    "- {}\n",
+                    escape_quest_delimiters(&ContextManager::sanitize_text(item))
+                ));
+            }
+        }
+        if !quest.constraints.is_empty() {
+            out.push_str("Constraints:\n");
+            for item in &quest.constraints {
+                out.push_str(&format!(
+                    "- {}\n",
+                    escape_quest_delimiters(&ContextManager::sanitize_text(item))
+                ));
+            }
+        }
+        if !quest.context_summary.trim().is_empty() {
+            out.push_str(&format!(
+                "Collected Context Summary:\n{}\n",
+                escape_quest_delimiters(&ContextManager::sanitize_text(&quest.context_summary))
+            ));
+        }
+        if !quest.context_sources.is_empty() {
+            out.push_str("Collected Sources:\n");
+            for src in &quest.context_sources {
+                out.push_str(&format!(
+                    "- {}\n",
+                    escape_quest_delimiters(&ContextManager::sanitize_text(src))
+                ));
+            }
+        }
+
+        if let Some(plan) = latest_plan {
+            let clean = plan.sanitized();
+            out.push_str(&format!(
+                "\nLatest Execution Plan (rev v{} | status={}):\nSummary: {}\n",
+                clean.revision,
+                clean.status.as_str(),
+                escape_quest_delimiters(&clean.summary),
+            ));
+            out.push_str("Planned Party Members:\n");
+            for m in &clean.party_members {
+                let model_info = match (&m.provider_id, &m.model) {
+                    (Some(p), Some(md)) => format!(" [{p}/{md}]"),
+                    (Some(p), None) => format!(" [{p}]"),
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "- {} ({}): {}{}\n",
+                    m.id,
+                    escape_quest_delimiters(&m.role),
+                    escape_quest_delimiters(&m.name),
+                    model_info,
+                ));
+            }
+            out.push_str("Planned Tasks:\n");
+            for t in &clean.tasks {
+                let deps = if t.depends_on.is_empty() {
+                    "none".to_string()
+                } else {
+                    t.depends_on.join(", ")
+                };
+                out.push_str(&format!(
+                    "- {} [member={} | parallel={} | deps={}]: {}\n",
+                    t.id,
+                    t.assigned_member_id,
+                    t.can_run_parallel,
+                    deps,
+                    escape_quest_delimiters(&t.title),
+                ));
+            }
+        } else {
+            out.push_str("\nLatest Execution Plan: (none yet)\n");
+        }
+
+        let open_qs: Vec<&QuestQuestion> = questions
+            .iter()
+            .filter(|q| q.status == QuestQuestionStatus::Open)
+            .collect();
+        let answered_qs: Vec<&QuestQuestion> = questions
+            .iter()
+            .filter(|q| q.status == QuestQuestionStatus::Answered)
+            .collect();
+        if !answered_qs.is_empty() {
+            out.push_str("\nAnswered Clarifying Questions:\n");
+            for q in answered_qs {
+                out.push_str(&format!(
+                    "- Q: {} -> A: {}\n",
+                    escape_quest_delimiters(&ContextManager::sanitize_text(&q.question)),
+                    escape_quest_delimiters(&ContextManager::sanitize_text(
+                        q.answer.as_deref().unwrap_or("")
+                    )),
+                ));
+            }
+        }
+        if !open_qs.is_empty() {
+            out.push_str("\nOpen Unanswered Questions:\n");
+            for q in open_qs {
+                out.push_str(&format!(
+                    "- [id={}] {}\n",
+                    q.id,
+                    escape_quest_delimiters(&ContextManager::sanitize_text(&q.question)),
+                ));
+            }
+        }
+        out.push_str("</same_quest_context>\n");
+
+        if read_only {
+            out.push_str(
+                "[SAME Party Leader Guidance]\n\
+                 - You are the Party Leader for this quest, currently in Read Only mode (quest mutation tools are disabled).\n\
+                 - Use `quest_get` and `memory_search` to inspect context and advise the user.\n\n",
+            );
+        } else {
+            out.push_str(
+                "[SAME Party Leader Guidance]\n\
+                 - Understand the user's true underlying objective (distinguish goal from proposed means) and suggest better alternatives when helpful.\n\
+                 - Check Project Memory (`memory_search` / `memory_list`) and permitted project files for context before asking questions; avoid repetitive or unnecessary questioning.\n\
+                 - Record clarified objective, background, success criteria, constraints, and collected context/sources via `quest_update_objective`.\n\
+                 - Use `quest_request_input` only when explicit user decisions/answers are needed.\n\
+                 - Once sufficient clarity exists, call `quest_propose_plan` with distinct party member IDs (multiple members may share a role) and an acyclic task DAG.\n\
+                 - Before user approval, restrict yourself to investigation and planning—do NOT execute the quest or claim completion; only the user can approve and start the quest.\n\n",
+            );
+        }
+        out
+    }
+}
+
+fn escape_quest_delimiters(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if lower_bytes[i..].starts_with(b"</same_quest_context") {
+            out.push_str("&lt;/same_quest_context");
+            i += b"</same_quest_context".len();
+        } else if lower_bytes[i..].starts_with(b"<same_quest_context") {
+            out.push_str("&lt;same_quest_context");
+            i += b"<same_quest_context".len();
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
