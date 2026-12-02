@@ -507,52 +507,78 @@ pub struct DagEvaluation {
     pub all_tasks_completed: bool,
 }
 
-/// Evaluates dependency readiness and failure propagation across all tasks in a run.
-/// Pure function: side-effect free and deterministic.
+/// Evaluates dependency readiness and failure/blocker propagation across all tasks in a run.
+/// Propagates blocked status to a fixed point so multi-hop chains (`A -> B -> C`) are blocked
+/// in a single pass when `A` fails or is cancelled.
 pub fn evaluate_dag_schedule(tasks: &[QuestTaskRuntime]) -> DagEvaluation {
-    let by_planned_id: HashMap<&str, &QuestTaskRuntime> = tasks
+    let mut effective_status: HashMap<&str, QuestTaskStatus> = tasks
         .iter()
-        .map(|t| (t.planned_task_id.as_str(), t))
+        .map(|t| (t.planned_task_id.as_str(), t.status))
         .collect();
 
     let mut eval = DagEvaluation::default();
-    let mut completed_count = 0usize;
+    let mut newly_blocked: HashSet<&str> = HashSet::new();
+    // Seed transitive failure set strictly with terminal failures (`Failed` / `Cancelled`).
+    // Temporary member blockers (`Blocked`) may still be resolved later and should not
+    // permanently block downstream `Pending` tasks.
+    let mut failed_or_propagated: HashSet<&str> = tasks
+        .iter()
+        .filter(|t| t.status.is_terminal_failure())
+        .map(|t| t.planned_task_id.as_str())
+        .collect();
 
-    for task in tasks {
-        if task.status == QuestTaskStatus::Completed {
-            completed_count += 1;
-            continue;
-        }
-        if !matches!(task.status, QuestTaskStatus::Pending | QuestTaskStatus::Ready) {
-            continue;
-        }
-
-        let mut failed_dep: Option<(&str, QuestTaskStatus)> = None;
-        let mut all_deps_completed = true;
-        for dep_planned_id in &task.depends_on {
-            match by_planned_id.get(dep_planned_id.as_str()) {
-                Some(dep) if dep.status == QuestTaskStatus::Completed => {}
-                Some(dep) if dep.status.is_terminal_failure() => {
-                    failed_dep = Some((dep_planned_id.as_str(), dep.status));
-                    all_deps_completed = false;
+    // Fixed-point loop for transitive blocker propagation from failed/cancelled deps (`A -> B -> C`).
+    loop {
+        let mut changed = false;
+        for task in tasks {
+            let pid = task.planned_task_id.as_str();
+            let cur = effective_status.get(pid).copied().unwrap_or(task.status);
+            if !matches!(cur, QuestTaskStatus::Pending | QuestTaskStatus::Ready) {
+                continue;
+            }
+            for dep_planned_id in &task.depends_on {
+                if failed_or_propagated.contains(dep_planned_id.as_str()) {
+                    let dep_status = effective_status
+                        .get(dep_planned_id.as_str())
+                        .copied()
+                        .unwrap_or(QuestTaskStatus::Failed);
+                    effective_status.insert(pid, QuestTaskStatus::Blocked);
+                    failed_or_propagated.insert(pid);
+                    if newly_blocked.insert(pid) {
+                        eval.block_due_to_deps.push((
+                            task.id.clone(),
+                            format!(
+                                "Prerequisite task '{}' ended with status '{}'",
+                                dep_planned_id,
+                                dep_status.as_str()
+                            ),
+                        ));
+                    }
+                    changed = true;
                     break;
-                }
-                _ => {
-                    all_deps_completed = false;
                 }
             }
         }
+        if !changed {
+            break;
+        }
+    }
 
-        if let Some((dep_id, dep_status)) = failed_dep {
-            eval.block_due_to_deps.push((
-                task.id.clone(),
-                format!(
-                    "Prerequisite task '{}' ended with status '{}'",
-                    dep_id,
-                    dep_status.as_str()
-                ),
-            ));
-        } else if task.status == QuestTaskStatus::Pending && all_deps_completed {
+    let mut completed_count = 0usize;
+    for task in tasks {
+        let pid = task.planned_task_id.as_str();
+        let cur = effective_status.get(pid).copied().unwrap_or(task.status);
+        if cur == QuestTaskStatus::Completed {
+            completed_count += 1;
+            continue;
+        }
+        if cur != QuestTaskStatus::Pending {
+            continue;
+        }
+        let all_deps_completed = task.depends_on.iter().all(|dep_id| {
+            effective_status.get(dep_id.as_str()).copied() == Some(QuestTaskStatus::Completed)
+        });
+        if all_deps_completed {
             eval.promote_to_ready.push(task.id.clone());
         }
     }

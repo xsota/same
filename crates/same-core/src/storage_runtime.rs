@@ -1356,7 +1356,7 @@ impl Storage {
         tx.execute(
             "UPDATE party_members
              SET status = 'paused', current_task_id = NULL, current_attempt_id = NULL, updated_at = ?1
-             WHERE status = 'working'",
+             WHERE status = 'working' OR current_attempt_id IS NOT NULL",
             params![now],
         )?;
         tx.commit()?;

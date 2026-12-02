@@ -239,14 +239,10 @@ impl SameAppView {
                 ));
                 continue;
             };
-            let is_read_only = member.approval_mode == Some(ApprovalMode::Plan);
-            let mode = if is_read_only {
-                ApprovalMode::Plan
-            } else {
-                member
-                    .approval_mode
-                    .unwrap_or(self.config.default_approval_mode)
-            };
+            let mode = member
+                .approval_mode
+                .unwrap_or(self.config.default_approval_mode);
+            let is_read_only = mode == ApprovalMode::Plan;
 
             // Reuse existing member session on resume, or create a dedicated member session.
             let session_id = match member.session_id.as_deref() {
@@ -281,6 +277,21 @@ impl SameAppView {
                     }
                 }
             };
+
+            // If the target member session is already running (e.g. an interactive user turn),
+            // defer this task BEFORE claiming or touching live_drafts/active_runs so we never
+            // clobber bookkeeping for the in-flight turn.
+            if self.is_session_running(&session_id) {
+                if !self
+                    .quest_ui
+                    .deferred_dispatch_runs
+                    .iter()
+                    .any(|id| id == &run.id)
+                {
+                    self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
+                }
+                continue;
+            }
 
             // Resolve workdir:
             // - Reuse existing member workdir if already assigned (e.g. after pause/resume).
@@ -614,7 +625,9 @@ impl SameAppView {
 
     fn schedule_deferred_dispatch_retry(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
             let _ = cx.update(|cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.retry_deferred_quest_dispatches(cx);
@@ -631,6 +644,7 @@ impl SameAppView {
         let pending_runs = std::mem::take(&mut self.quest_ui.deferred_dispatch_runs);
         for rid in pending_runs {
             self.dispatch_ready_quest_tasks(&rid, cx);
+            self.deliver_pending_leader_events(&rid, cx);
         }
         self.refresh_active_quest_state();
         cx.notify();
@@ -641,7 +655,7 @@ impl SameAppView {
     pub(super) fn deliver_pending_leader_events(
         &mut self,
         run_id: &str,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let pending = self
             .storage
@@ -838,10 +852,28 @@ impl SameAppView {
                     AgentRunStatus::Failed,
                     Some(&err_str),
                 );
-                self.logs.push(format!(
-                    "[quest-runtime] failed to deliver leader events for quest '{}': {err_str}",
-                    quest.id
-                ));
+                let lower = err_str.to_lowercase();
+                let is_capacity_rejection = lower.contains("concurrent")
+                    || lower.contains("capacity")
+                    || lower.contains("simultaneous")
+                    || lower.contains("already running")
+                    || (lower.contains("max") && lower.contains("session"));
+                if is_capacity_rejection {
+                    if !self
+                        .quest_ui
+                        .deferred_dispatch_runs
+                        .iter()
+                        .any(|id| id == &run.id)
+                    {
+                        self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
+                    }
+                    self.schedule_deferred_dispatch_retry(cx);
+                } else {
+                    self.logs.push(format!(
+                        "[quest-runtime] failed to deliver leader events for quest '{}': {err_str}",
+                        quest.id
+                    ));
+                }
             }
         }
     }
