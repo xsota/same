@@ -409,7 +409,7 @@ impl SameAppView {
                         "Based on the inherited conversation context, clarify the Quest objective, success criteria, and constraints. Ask structured questions if critical information is missing, or propose an execution plan (quest_propose_plan) if you have enough information.",
                     )
                     .to_string();
-                    self.send_automated_prompt(kickoff, window, cx);
+                    self.prefill_prompt_input(kickoff, window, cx);
                 } else {
                     let _ = self.storage.delete_quest(&quest.id);
                     self.refresh_active_quest_state();

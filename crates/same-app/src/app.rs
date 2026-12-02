@@ -2722,7 +2722,7 @@ impl SameAppView {
                             )
                         )
                     };
-                    self.send_automated_prompt(kickoff, window, cx);
+                    self.prefill_prompt_input(kickoff, window, cx);
                 } else {
                     let _ = self.storage.delete_quest(&q.id);
                     self.refresh_active_quest_state();
@@ -4468,20 +4468,7 @@ impl SameAppView {
         }
     }
 
-    fn send_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.prompt_input.read(cx).value().trim().to_string();
-        if text.is_empty() && self.attachments.is_empty() && self.selected_prompt_skills.is_empty()
-        {
-            return;
-        }
-        // Local commands never reach the agent (and work while it runs).
-        if !text.is_empty() && self.try_model_command(&text, window, cx) {
-            return;
-        }
-        self.send_prompt_inner(text, true, window, cx);
-    }
-
-    pub(super) fn send_automated_prompt(
+    pub(super) fn prefill_prompt_input(
         &mut self,
         text: String,
         window: &mut Window,
@@ -4491,17 +4478,27 @@ impl SameAppView {
         if trimmed.is_empty() {
             return;
         }
-        self.send_prompt_inner(trimmed, false, window, cx);
+        self.prompt_input.update(cx, |ta, cx| {
+            ta.set_value(trimmed, window, cx);
+            ta.focus(window, cx);
+        });
+        self.prompt_empty = false;
+        self.prompt_is_command = false;
+        self.prompt_is_skill_mention = false;
+        cx.notify();
     }
 
-    fn send_prompt_inner(
-        &mut self,
-        text: String,
-        from_composer: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn send_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.config.language;
+        let text = self.prompt_input.read(cx).value().trim().to_string();
+        if text.is_empty() && self.attachments.is_empty() && self.selected_prompt_skills.is_empty()
+        {
+            return;
+        }
+        // Local commands never reach the agent (and work while it runs).
+        if !text.is_empty() && self.try_model_command(&text, window, cx) {
+            return;
+        }
         let Some(project) = self.current_project().cloned() else {
             self.note(
                 NoteKind::Warning,
@@ -4559,20 +4556,15 @@ impl SameAppView {
             return;
         }
 
-        let (attachments, picked_skills) = if from_composer {
-            self.prompt_input.update(cx, |ta, cx| {
-                ta.set_value("", window, cx);
-            });
-            self.prompt_empty = true;
-            self.prompt_is_command = false;
-            self.prompt_is_skill_mention = false;
-            let attachments = std::mem::take(&mut self.attachments);
-            let picked_skills = std::mem::take(&mut self.selected_prompt_skills);
-            self.pasted_attachments.clear();
-            (attachments, picked_skills)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        self.prompt_input.update(cx, |ta, cx| {
+            ta.set_value("", window, cx);
+        });
+        self.prompt_empty = true;
+        self.prompt_is_command = false;
+        self.prompt_is_skill_mention = false;
+        let attachments = std::mem::take(&mut self.attachments);
+        let picked_skills = std::mem::take(&mut self.selected_prompt_skills);
+        self.pasted_attachments.clear();
         let attachment_names: Vec<String> =
             attachments.iter().map(|p| attachment_name(p)).collect();
 
