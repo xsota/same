@@ -405,8 +405,8 @@ impl SameAppView {
                     );
                     let kickoff = t(
                         lang,
-                        "引き継いだ会話コンテキストをもとに、このクエストの目的・成功条件・制約を整理し、必要な確認事項があれば質問するか、十分な情報が揃っていれば実行計画案（quest_propose_plan）を作成してください。",
-                        "Based on the inherited conversation context, clarify the Quest objective, success criteria, and constraints. Ask structured questions if critical information is missing, or propose an execution plan (quest_propose_plan) if you have enough information.",
+                        "引き継いだ会話コンテキストとプロジェクトの現状を確認したうえで、このクエストの本来の意図・設計思想・優先事項や制約について認識を合わせるための確認を行ってください。方向性が揃ったら実行計画案（quest_propose_plan）を作成してください。",
+                        "Review the inherited conversation context and current project state, then align with me on the underlying intent, design philosophy, priorities, and constraints for this Quest. Once aligned, propose an execution plan (quest_propose_plan).",
                     )
                     .to_string();
                     self.prefill_prompt_input(kickoff, window, cx);
