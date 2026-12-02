@@ -9,10 +9,10 @@ use chrono::Utc;
 use same_acp::exec::{build_command, ExecTarget};
 use same_acp::{AcpClient, AcpClientConfig, AcpEvent, SessionUpdate};
 use same_core::{
-    apply_consolidation_plan, build_project_consolidation_prompt,
-    build_session_consolidation_prompt, parse_consolidation_output, ConsolidationApplyReport,
-    ConsolidationRunRecord, ContextManager, Language, MemoryScope, ProviderConfig, ProviderKind,
-    Storage,
+    apply_consolidation_plan, apply_quest_consolidation_plan, build_project_consolidation_prompt,
+    build_quest_consolidation_prompt, build_session_consolidation_prompt,
+    parse_consolidation_output, ConsolidationApplyReport, ConsolidationRunRecord, ContextManager,
+    Language, MemoryScope, ProviderConfig, ProviderKind, Storage,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,6 +27,7 @@ const CONSOLIDATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct ConsolidationOutcome {
     pub project_id: String,
     pub session_id: Option<String>,
+    pub quest_id: Option<String>,
     pub provider_id: String,
     pub model: Option<String>,
     pub proposals_created: usize,
@@ -95,6 +96,7 @@ pub async fn consolidate_session(
         return Ok(ConsolidationOutcome {
             project_id: pid,
             session_id: Some(sid),
+            quest_id: None,
             provider_id: provider.id.clone(),
             model,
             proposals_created: 0,
@@ -171,6 +173,7 @@ pub async fn consolidate_session(
     Ok(ConsolidationOutcome {
         project_id: pid,
         session_id: Some(sid),
+        quest_id: None,
         provider_id: provider.id.clone(),
         model,
         proposals_created: report.created_ids.len(),
@@ -207,6 +210,7 @@ pub async fn consolidate_project_memories(
         return Ok(ConsolidationOutcome {
             project_id: pid,
             session_id: None,
+            quest_id: None,
             provider_id: provider.id.clone(),
             model,
             proposals_created: 0,
@@ -282,6 +286,7 @@ pub async fn consolidate_project_memories(
     Ok(ConsolidationOutcome {
         project_id: pid,
         session_id: None,
+        quest_id: None,
         provider_id: provider.id.clone(),
         model,
         proposals_created: report.created_ids.len(),
@@ -290,6 +295,165 @@ pub async fn consolidate_project_memories(
         summary: report.summary,
         nothing_to_process: false,
     })
+}
+
+/// Extracts durable Project Memory proposals (`MemorySourceKind::QuestExtracted`) from a
+/// completed Quest's structured completion report, decisions, lessons learned, artifacts,
+/// and completed task results.
+///
+/// Always persists proposals as **Pending / Proposed** for explicit user approval — never
+/// auto-activates Project Memory. Uses the same isolated, tool-free, read-only runner as
+/// session/project consolidation.
+pub async fn consolidate_quest(
+    storage: Arc<Storage>,
+    provider: &ProviderConfig,
+    model_override: Option<&str>,
+    target: &ExecTarget,
+    project_id: &str,
+    quest_id: &str,
+    language: Language,
+) -> Result<ConsolidationOutcome> {
+    let model = resolve_model_override(provider, model_override);
+    let pid = project_id.to_string();
+    let qid = quest_id.to_string();
+
+    let (quest_input, existing_memories) = {
+        let storage = storage.clone();
+        let pid = pid.clone();
+        let qid = qid.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let input = storage.load_quest_consolidation_input(&qid, &pid)?;
+            let existing =
+                storage.list_memories_for_injection(MemoryScope::Project, Some(&pid), 100)?;
+            Ok((input, existing))
+        })
+        .await??
+    };
+
+    let Some(prompt) =
+        build_quest_consolidation_prompt(&quest_input, &existing_memories, language)
+    else {
+        return Ok(ConsolidationOutcome {
+            project_id: pid,
+            session_id: None,
+            quest_id: Some(qid),
+            provider_id: provider.id.clone(),
+            model,
+            proposals_created: 0,
+            skipped_duplicates: 0,
+            skipped_conflicts: 0,
+            summary: String::new(),
+            nothing_to_process: true,
+        });
+    };
+
+    let raw_res = run_isolated_oneshot(provider, model.as_deref(), target, &prompt).await;
+    let raw = match raw_res {
+        Ok(text) => text,
+        Err(err) => {
+            let err_str = ContextManager::sanitize_text(&format!("{err:#}"));
+            record_run_blocking(
+                storage,
+                ConsolidationRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: pid,
+                    session_id: None,
+                    provider_id: provider.id.clone(),
+                    model,
+                    last_message_id: None,
+                    proposals_created: 0,
+                    summary: format!("quest:{qid}"),
+                    status: "error".to_string(),
+                    error: Some(err_str),
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let plan = match parse_consolidation_output(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            let err_str = ContextManager::sanitize_text(&format!("{err:#}"));
+            record_run_blocking(
+                storage,
+                ConsolidationRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: pid,
+                    session_id: None,
+                    provider_id: provider.id.clone(),
+                    model,
+                    last_message_id: None,
+                    proposals_created: 0,
+                    summary: format!("quest:{qid}"),
+                    status: "error".to_string(),
+                    error: Some(err_str),
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let report = apply_and_record_quest(
+        storage,
+        pid.clone(),
+        qid.clone(),
+        provider.id.clone(),
+        model.clone(),
+        plan,
+    )
+    .await?;
+
+    Ok(ConsolidationOutcome {
+        project_id: pid,
+        session_id: None,
+        quest_id: Some(qid),
+        provider_id: provider.id.clone(),
+        model,
+        proposals_created: report.created_ids.len(),
+        skipped_duplicates: report.skipped_duplicates,
+        skipped_conflicts: report.skipped_conflicts,
+        summary: report.summary,
+        nothing_to_process: false,
+    })
+}
+
+async fn apply_and_record_quest(
+    storage: Arc<Storage>,
+    project_id: String,
+    quest_id: String,
+    provider_id: String,
+    model: Option<String>,
+    plan: same_core::ConsolidationPlan,
+) -> Result<ConsolidationApplyReport> {
+    tokio::task::spawn_blocking(move || {
+        let report = apply_quest_consolidation_plan(&storage, &project_id, &quest_id, &plan)?;
+        let summary = if report.summary.trim().is_empty() {
+            format!("quest:{quest_id}")
+        } else {
+            report.summary.clone()
+        };
+        let run = ConsolidationRunRecord {
+            id: Uuid::new_v4().to_string(),
+            project_id,
+            session_id: None,
+            provider_id,
+            model,
+            last_message_id: None,
+            proposals_created: report.created_ids.len(),
+            summary,
+            status: "ok".to_string(),
+            error: None,
+            created_at: Utc::now(),
+        };
+        storage.insert_consolidation_run(&run)?;
+        Ok(report)
+    })
+    .await?
 }
 
 async fn apply_and_record(
@@ -608,5 +772,138 @@ async fn run_acp_oneshot(
                 CONSOLIDATION_TIMEOUT.as_secs()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use same_core::{
+        ConsolidationKind, ConsolidationPlan, ConsolidationProposalDraft, MemoryApprovalStatus,
+        MemoryCategory, MemorySourceKind, MemoryStatus,
+    };
+
+    fn test_storage() -> Arc<Storage> {
+        let dir = std::env::temp_dir().join(format!("same-agent-cons-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("same.db");
+        Arc::new(Storage::open(&db).unwrap())
+    }
+
+    #[tokio::test]
+    async fn consolidate_quest_empty_returns_nothing_to_process_and_enforces_project_scope() {
+        let storage = test_storage();
+        let ws = storage.ensure_default_workspace().unwrap();
+        let p1 = storage
+            .create_project(&ws.id, "P1", "/tmp/p1", "")
+            .unwrap();
+        let p2 = storage
+            .create_project(&ws.id, "P2", "/tmp/p2", "")
+            .unwrap();
+        let quest = storage.create_quest(&p1.id, "Empty Quest", "").unwrap();
+
+        let provider = same_core::config::default_providers()
+            .into_iter()
+            .next()
+            .unwrap();
+        let target = ExecTarget::Host;
+
+        // Cross-project quest consolidation must fail closed
+        let err = consolidate_quest(
+            storage.clone(),
+            &provider,
+            None,
+            &target,
+            &p2.id,
+            &quest.id,
+            Language::En,
+        )
+        .await;
+        assert!(err.is_err());
+
+        // Empty quest with no goal/report/tasks returns nothing_to_process without invoking provider
+        let outcome = consolidate_quest(
+            storage.clone(),
+            &provider,
+            None,
+            &target,
+            &p1.id,
+            &quest.id,
+            Language::En,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.nothing_to_process);
+        assert_eq!(outcome.quest_id.as_deref(), Some(quest.id.as_str()));
+        assert_eq!(outcome.proposals_created, 0);
+    }
+
+    #[tokio::test]
+    async fn apply_and_record_quest_creates_pending_quest_extracted_proposals_only() {
+        let storage = test_storage();
+        let ws = storage.ensure_default_workspace().unwrap();
+        let p1 = storage
+            .create_project(&ws.id, "P1", "/tmp/p1", "")
+            .unwrap();
+        let quest = storage
+            .create_quest(&p1.id, "Runtime Quest", "Build dynamic runtime")
+            .unwrap();
+
+        let plan = ConsolidationPlan {
+            summary: "Extracted runtime architecture decision".to_string(),
+            proposals: vec![ConsolidationProposalDraft {
+                kind: ConsolidationKind::New,
+                category: MemoryCategory::Decision,
+                title: "Event-driven dynamic re-dispatch".to_string(),
+                content: "Leader MCP mutations trigger immediate DAG dispatch without waiting for turn end.".to_string(),
+                tags: vec!["runtime".to_string()],
+                pinned: false,
+                target_memory_id: None,
+                expected_revision: None,
+                duplicate_memory_ids: Vec::new(),
+                rationale: "Reduces latency during multi-member quest execution.".to_string(),
+            }],
+        };
+
+        let report = apply_and_record_quest(
+            storage.clone(),
+            p1.id.clone(),
+            quest.id.clone(),
+            "claude".to_string(),
+            Some("sonnet".to_string()),
+            plan,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.created_ids.len(), 1);
+
+        // Must be Proposed / Pending Approval + QuestExtracted (NEVER auto-activated!)
+        let active = storage
+            .list_memories(
+                MemoryScope::Project,
+                Some(&p1.id),
+                Some(MemoryStatus::Active),
+                None,
+                false,
+                50,
+            )
+            .unwrap();
+        assert!(active.is_empty());
+
+        let proposed = storage
+            .list_memories(
+                MemoryScope::Project,
+                Some(&p1.id),
+                Some(MemoryStatus::Proposed),
+                None,
+                false,
+                50,
+            )
+            .unwrap();
+        assert_eq!(proposed.len(), 1);
+        assert_eq!(proposed[0].source_kind, MemorySourceKind::QuestExtracted);
+        assert_eq!(proposed[0].approval_status, MemoryApprovalStatus::Pending);
+        assert_eq!(proposed[0].status, MemoryStatus::Proposed);
     }
 }

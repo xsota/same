@@ -276,6 +276,42 @@ pub fn is_claude_subscription_error(message: &str) -> bool {
         || (lower.contains("no active") && lower.contains("subscription"))
 }
 
+/// Provider-agnostic detection for quota, rate-limit, billing, or usage-cap errors
+/// across Claude CLI, Codex CLI, and ACP providers (Gemini CLI, OpenCode, etc.).
+/// Keeps provider-specific error patterns encapsulated inside `same-agent`.
+pub fn is_quota_exceeded_error(message: &str) -> bool {
+    if is_claude_subscription_error(message)
+        || same_core::TaskFailureKind::classify_error(message)
+            == same_core::TaskFailureKind::QuotaExhausted
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("too many requests")
+        || lower.contains("resource_exhausted")
+        || lower.contains("resource exhausted")
+        || lower.contains("insufficient_quota")
+        || lower.contains("rate_limit_exceeded")
+        || lower.contains("tokens per min")
+        || lower.contains("requests per min")
+        || lower.contains("hit your limit")
+        || lower.contains("out of extra usage")
+        || lower.contains("usage cap")
+        || lower.contains("billing hard limit")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("5-hour limit")
+        || lower.contains("weekly limit")
+}
+
+/// Classifies a provider turn error into [`same_core::TaskFailureKind`], applying
+/// provider-aware quota/subscription/availability heuristics inside `same-agent`.
+pub fn classify_provider_error(message: &str) -> same_core::TaskFailureKind {
+    if is_quota_exceeded_error(message) {
+        return same_core::TaskFailureKind::QuotaExhausted;
+    }
+    same_core::TaskFailureKind::classify_error(message)
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderCheckResult {
     pub provider_id: String,
@@ -534,7 +570,8 @@ impl AgentManager {
             .unwrap()
             .sessions
             .iter()
-            .filter_map(|(sid, pid)| (pid == provider_id).then(|| sid.clone()))
+            .filter(|&(_, pid)| pid == provider_id)
+            .map(|(sid, _)| sid.clone())
             .collect()
     }
 
@@ -3389,6 +3426,31 @@ mod tests {
             "403 oauth_not_allowed_for_organization"
         ));
         assert!(!is_claude_subscription_error("network connection reset"));
+        // Provider-agnostic quota/error classification
+        assert_eq!(
+            classify_provider_error("HTTP 429 Too Many Requests: rate_limit_exceeded"),
+            same_core::TaskFailureKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_provider_error("RESOURCE_EXHAUSTED: Gemini quota exceeded"),
+            same_core::TaskFailureKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_provider_error("You've hit your limit for the 5-hour window"),
+            same_core::TaskFailureKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_provider_error("Claude Code can't use your Claude subscription"),
+            same_core::TaskFailureKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_provider_error("connection refused to local agent"),
+            same_core::TaskFailureKind::ProviderUnavailable
+        );
+        assert_eq!(
+            classify_provider_error("unexpected JSON decode failure"),
+            same_core::TaskFailureKind::SessionError
+        );
         // Credential-overriding Claude args skip auth-status rejection
         assert!(has_claude_credential_arg_override(&[
             "--settings".to_string(),

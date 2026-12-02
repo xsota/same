@@ -14,12 +14,12 @@ pub mod skills;
 pub mod stats;
 
 pub use consolidation::{
-    consolidate_project_memories, consolidate_session, ConsolidationOutcome,
+    consolidate_project_memories, consolidate_quest, consolidate_session, ConsolidationOutcome,
 };
 pub use manager::{
-    is_claude_subscription_error, AgentManager, InteractiveLoginEvent, InteractiveLoginHandle,
-    PromptRequest, PromptSkillSync, ProviderAuthStatus, ProviderCheckResult, ProviderSetup,
-    SetupOutcome,
+    classify_provider_error, is_claude_subscription_error, is_quota_exceeded_error, AgentManager,
+    InteractiveLoginEvent, InteractiveLoginHandle, PromptRequest, PromptSkillSync,
+    ProviderAuthStatus, ProviderCheckResult, ProviderSetup, SetupOutcome,
 };
 pub use mcp::{prepare_mcp_delivery, McpDeliveryPlan, PromptMcpContext};
 pub use provider_updates::{
