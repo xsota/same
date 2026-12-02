@@ -462,3 +462,77 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
     drop(reopened);
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn retry_failed_task_respects_budget_and_unblocks_dependents() {
+    let storage = Storage::open_in_memory().unwrap();
+    let (pid, _leader_id, qid, plan_id, rev) = make_approved_quest(&storage);
+    let (run, _members, tasks) = storage
+        .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 1)
+        .unwrap();
+    let t1 = tasks.iter().find(|t| t.planned_task_id == "t1").unwrap();
+    let t2 = tasks.iter().find(|t| t.planned_task_id == "t2").unwrap();
+    let t3 = tasks.iter().find(|t| t.planned_task_id == "t3").unwrap();
+
+    // Fail t1 on attempt #1 -> t3 (which depends on t1 & t2) is auto-blocked.
+    let s1 = storage
+        .create_session(&pid, Some(&qid), "Dev1", "claude", None)
+        .unwrap();
+    let (_, a1, _) = storage
+        .claim_task_attempt(&run.id, &t1.id, &s1.id, Some("/tmp/wt1".into()), None, true)
+        .unwrap();
+    storage
+        .finalize_task_turn(
+            &t1.id,
+            &a1.id,
+            TurnFinishOutcome::Failed {
+                kind: TaskFailureKind::ProviderUnavailable,
+                error: "temporary network error".into(),
+            },
+        )
+        .unwrap();
+
+    let tasks_after_fail = storage.list_quest_tasks(&run.id).unwrap();
+    assert_eq!(
+        tasks_after_fail.iter().find(|t| t.id == t1.id).unwrap().status,
+        QuestTaskStatus::Failed
+    );
+    assert_eq!(
+        tasks_after_fail.iter().find(|t| t.id == t3.id).unwrap().status,
+        QuestTaskStatus::Blocked
+    );
+
+    // Retrying the dependency-blocked downstream task t3 directly must be rejected.
+    assert!(storage.retry_failed_task(&t3.id, &pid).is_err());
+
+    // Retry t1 within budget (attempt_count=1 <= max_retries=1) -> t1 becomes Ready, t3 returns to Pending.
+    let (_, retried_t1) = storage.retry_failed_task(&t1.id, &pid).unwrap();
+    assert_eq!(retried_t1.status, QuestTaskStatus::Ready);
+    let tasks_after_retry = storage.list_quest_tasks(&run.id).unwrap();
+    assert_eq!(
+        tasks_after_retry.iter().find(|t| t.id == t3.id).unwrap().status,
+        QuestTaskStatus::Pending
+    );
+
+    // Fail t1 a second time (attempt #2 > max_retries=1) -> retry budget exhausted.
+    let (_, a2, _) = storage
+        .claim_task_attempt(&run.id, &t1.id, &s1.id, Some("/tmp/wt1".into()), None, true)
+        .unwrap();
+    storage
+        .finalize_task_turn(
+            &t1.id,
+            &a2.id,
+            TurnFinishOutcome::Failed {
+                kind: TaskFailureKind::ProviderUnavailable,
+                error: "second failure".into(),
+            },
+        )
+        .unwrap();
+    assert!(storage.retry_failed_task(&t1.id, &pid).is_err());
+    // Ensure t2 is unaffected and still Ready.
+    let final_tasks = storage.list_quest_tasks(&run.id).unwrap();
+    assert_eq!(
+        final_tasks.iter().find(|t| t.id == t2.id).unwrap().status,
+        QuestTaskStatus::Ready
+    );
+}

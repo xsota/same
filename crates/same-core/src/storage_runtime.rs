@@ -1100,6 +1100,154 @@ impl Storage {
         Ok((run, task))
     }
 
+    /// Retries a `Failed` (or member-reported `Blocked`) task if it still has retry budget
+    /// remaining (`attempt_count <= max_retries`), resetting downstream dependency blockers
+    /// and re-evaluating the DAG schedule so the task becomes `Ready` for dispatch.
+    pub fn retry_failed_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+    ) -> Result<(QuestRun, QuestTaskRuntime)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let task: QuestTaskRuntime = tx
+            .query_row(
+                "SELECT id, run_id, quest_id, planned_task_id, title, description,
+                        assigned_party_member_id, depends_on_json, can_run_parallel,
+                        acceptance_criteria_json, status, active_attempt_id, attempt_count,
+                        max_retries, result_summary, artifacts_json, progress_notes_json,
+                        blocker_reason, failure_kind, error, started_at, finished_at, updated_at
+                 FROM quest_tasks WHERE id = ?1",
+                params![task_id],
+                row_to_quest_task,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("quest task not found"))?;
+        let run: QuestRun = tx
+            .query_row(
+                "SELECT id, quest_id, plan_id, plan_revision, status, base_commit,
+                        max_concurrency, max_retries, leader_summary, started_at, finished_at, updated_at
+                 FROM quest_runs WHERE id = ?1",
+                params![task.run_id],
+                row_to_quest_run,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("quest run not found"))?;
+
+        let quest_project_id: String = tx.query_row(
+            "SELECT project_id FROM quests WHERE id = ?1",
+            params![run.quest_id],
+            |r| r.get(0),
+        )?;
+        if quest_project_id != expected_project_id {
+            bail!("quest run does not belong to the active project");
+        }
+        if !matches!(run.status, QuestRunStatus::Running | QuestRunStatus::Paused) {
+            bail!(
+                "cannot retry task while quest run is in '{}' state",
+                run.status.as_str()
+            );
+        }
+        if !matches!(task.status, QuestTaskStatus::Failed | QuestTaskStatus::Blocked)
+            || task.active_attempt_id.is_some()
+        {
+            bail!(
+                "task '{}' is in '{}' state and cannot be retried",
+                task.planned_task_id,
+                task.status.as_str()
+            );
+        }
+        if task.status == QuestTaskStatus::Blocked
+            && task
+                .blocker_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("Prerequisite task '"))
+        {
+            bail!(
+                "task '{}' is blocked by a failed prerequisite; retry the failed prerequisite task instead",
+                task.planned_task_id
+            );
+        }
+        if task.attempt_count > task.max_retries {
+            bail!(
+                "task '{}' has exhausted its retry budget ({} attempts, max_retries={})",
+                task.planned_task_id,
+                task.attempt_count,
+                task.max_retries
+            );
+        }
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        tx.execute(
+            "UPDATE quest_tasks
+             SET status = 'pending',
+                 active_attempt_id = NULL,
+                 result_summary = NULL,
+                 artifacts_json = '[]',
+                 blocker_reason = NULL,
+                 failure_kind = NULL,
+                 error = NULL,
+                 finished_at = NULL,
+                 updated_at = ?2
+             WHERE id = ?1",
+            params![task.id, now_str],
+        )?;
+
+        tx.execute(
+            "UPDATE party_members
+             SET status = 'idle', current_task_id = NULL, updated_at = ?2
+             WHERE id = ?1 AND status IN ('failed', 'blocked')",
+            params![task.assigned_party_member_id, now_str],
+        )?;
+
+        // Reset downstream tasks that were previously auto-blocked due to failed prerequisites
+        // so `evaluate_dag_schedule` can re-evaluate them cleanly.
+        tx.execute(
+            "UPDATE quest_tasks
+             SET status = 'pending', blocker_reason = NULL, updated_at = ?2
+             WHERE run_id = ?1
+               AND status = 'blocked'
+               AND active_attempt_id IS NULL
+               AND blocker_reason LIKE 'Prerequisite task %'",
+            params![run.id, now_str],
+        )?;
+
+        let all_tasks = list_tasks_tx(&tx, &run.id)?;
+        let eval = evaluate_dag_schedule(&all_tasks);
+        for ready_id in &eval.promote_to_ready {
+            tx.execute(
+                "UPDATE quest_tasks SET status = 'ready', updated_at = ?2 WHERE id = ?1",
+                params![ready_id, now_str],
+            )?;
+        }
+        for (blocked_id, reason) in &eval.block_due_to_deps {
+            tx.execute(
+                "UPDATE quest_tasks
+                 SET status = 'blocked', blocker_reason = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                params![blocked_id, reason, now_str],
+            )?;
+        }
+
+        let updated_task: QuestTaskRuntime = tx
+            .query_row(
+                "SELECT id, run_id, quest_id, planned_task_id, title, description,
+                        assigned_party_member_id, depends_on_json, can_run_parallel,
+                        acceptance_criteria_json, status, active_attempt_id, attempt_count,
+                        max_retries, result_summary, artifacts_json, progress_notes_json,
+                        blocker_reason, failure_kind, error, started_at, finished_at, updated_at
+                 FROM quest_tasks WHERE id = ?1",
+                params![task.id],
+                row_to_quest_task,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("quest task missing after retry"))?;
+        tx.commit()?;
+        Ok((run, updated_task))
+    }
+
     /// Requests pausing an active `Running` Quest run.
     /// - Stops new task dispatches immediately by entering `Pausing`.
     /// - Transitions directly to `Paused` only if zero tasks are currently in flight;

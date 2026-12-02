@@ -114,40 +114,49 @@ impl SameAppView {
                         let _ = mgr.cancel_session(&sid_owned).await;
                     });
                 }
-                // Re-send cancel once after a brief delay while still Pausing, so turns that
-                // were just admitted and had not yet registered their cancel sender cannot miss it.
+                // Keep re-sending cancel periodically while still Pausing so turns that were
+                // just admitted and register their cancel sender >150ms later still receive it.
                 if run.status == QuestRunStatus::Pausing && !active_sessions.is_empty() {
                     let rid_owned = run.id.clone();
                     let pid_owned = pid.clone();
                     cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(150))
-                            .await;
-                        let _ = cx.update(|cx| {
-                            let _ = this.update(cx, |this, _cx| {
-                                let still_pausing = this
-                                    .storage
-                                    .get_quest_run(&rid_owned)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|r| r.status == QuestRunStatus::Pausing);
-                                if !still_pausing {
-                                    return;
-                                }
-                                if let Ok((still_run, still_active)) =
-                                    this.storage.request_pause_quest_run(&rid_owned, &pid_owned)
-                                {
-                                    if still_run.status == QuestRunStatus::Pausing {
-                                        for sid in still_active {
-                                            let mgr = this.agent_manager.clone();
-                                            this.rt.spawn(async move {
-                                                let _ = mgr.cancel_session(&sid).await;
-                                            });
+                        for _ in 0..30 {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(150))
+                                .await;
+                            let mut keep_polling = false;
+                            let _ = cx.update(|cx| {
+                                let _ = this.update(cx, |this, _cx| {
+                                    let still_pausing = this
+                                        .storage
+                                        .get_quest_run(&rid_owned)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|r| r.status == QuestRunStatus::Pausing);
+                                    if !still_pausing {
+                                        return;
+                                    }
+                                    if let Ok((still_run, still_active)) =
+                                        this.storage.request_pause_quest_run(&rid_owned, &pid_owned)
+                                    {
+                                        if still_run.status == QuestRunStatus::Pausing
+                                            && !still_active.is_empty()
+                                        {
+                                            keep_polling = true;
+                                            for sid in still_active {
+                                                let mgr = this.agent_manager.clone();
+                                                this.rt.spawn(async move {
+                                                    let _ = mgr.cancel_session(&sid).await;
+                                                });
+                                            }
                                         }
                                     }
-                                }
+                                });
                             });
-                        });
+                            if !keep_polling {
+                                break;
+                            }
+                        }
                     })
                     .detach();
                 }
@@ -223,6 +232,37 @@ impl SameAppView {
         }
     }
 
+    /// Retries a `Failed` (or member-blocked) Quest task within its retry budget,
+    /// re-evaluating downstream dependency blockers and dispatching if the run is `Running`.
+    pub(super) fn retry_quest_task_execution(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        match self.storage.retry_failed_task(task_id, &pid) {
+            Ok((run, task)) => {
+                self.note(
+                    NoteKind::Info,
+                    format!(
+                        "{} [{}]",
+                        t(lang, "タスクを再試行キューに戻しました", "Re-queued task for retry"),
+                        task.planned_task_id
+                    ),
+                );
+                if run.status == QuestRunStatus::Running {
+                    self.dispatch_ready_quest_tasks(&run.id, cx);
+                }
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
     /// Evaluates the DAG scheduler for `run_id` and dispatches all eligible `Ready` tasks
     /// tasks up to concurrency and parallelism constraints.
     pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, cx: &mut Context<Self>) {
@@ -269,12 +309,13 @@ impl SameAppView {
                 continue;
             };
 
-            let Some(provider) = self.resolve_member_provider(member) else {
-                self.logs.push(format!(
-                    "[quest-runtime] no enabled provider available for member '{}'",
-                    member.name
-                ));
-                continue;
+            let provider = match self.resolve_member_provider(member) {
+                Ok(p) => p,
+                Err(msg) => {
+                    self.logs.push(format!("[quest-runtime] {msg}"));
+                    self.note(NoteKind::Warning, msg);
+                    continue;
+                }
             };
             let base_mode = member
                 .approval_mode
@@ -333,9 +374,10 @@ impl SameAppView {
                 base_mode
             };
 
-            // If the target member session is already running (e.g. an interactive user turn),
-            // defer this task BEFORE claiming or touching live_drafts/active_runs so we never
-            // clobber bookkeeping for the in-flight turn.
+            // If the target member session is already running (e.g. an interactive user turn
+            // or a just-finished turn whose AgentManager active-session guard is still dropping),
+            // defer this task BEFORE claiming or touching live_drafts/active_runs and schedule
+            // a follow-up retry so it is never stranded.
             if self.is_session_running(&session_id) {
                 if !self
                     .quest_ui
@@ -345,6 +387,7 @@ impl SameAppView {
                 {
                     self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
                 }
+                self.schedule_deferred_dispatch_retry(cx);
                 continue;
             }
 
@@ -393,6 +436,24 @@ impl SameAppView {
                             } else {
                                 info.path.clone()
                             };
+                            if !effective_path.is_dir() {
+                                self.logs.push(format!(
+                                    "[quest-runtime] mapped project subdirectory '{}' does not exist in worktree '{}' (base commit {:?}), deferring task '{}'",
+                                    effective_path.display(),
+                                    info.path.display(),
+                                    start_point,
+                                    task.planned_task_id
+                                ));
+                                self.note(
+                                    NoteKind::Warning,
+                                    format!(
+                                        "worktree 内にプロジェクトディレクトリ ({}) が存在しないためタスク [{}] を開始できません",
+                                        effective_path.display(),
+                                        task.planned_task_id
+                                    ),
+                                );
+                                continue;
+                            }
                             let norm = simplify_path(&effective_path.to_string_lossy());
                             let sw = SessionWorkdir {
                                 session_id: session_id.clone(),
@@ -443,6 +504,21 @@ impl SameAppView {
                 self.session_workdirs.insert(session_id.clone(), sw);
                 (norm, current_branch(&project_dir), false)
             };
+
+            if !Path::new(&workdir_path).is_dir() {
+                self.logs.push(format!(
+                    "[quest-runtime] working directory '{}' does not exist for member '{}', skipping task '{}'",
+                    workdir_path, member.name, task.planned_task_id
+                ));
+                self.note(
+                    NoteKind::Warning,
+                    format!(
+                        "作業ディレクトリ ({}) が存在しないためタスク [{}] を開始できません",
+                        workdir_path, task.planned_task_id
+                    ),
+                );
+                continue;
+            }
 
             // Exclusively claim the task attempt in SQLite before spawning the agent turn.
             let (claimed_task, attempt, claimed_member) = match self.storage.claim_task_attempt(
@@ -762,9 +838,25 @@ impl SameAppView {
             return;
         };
         // Never start overlapping turns on the Party Leader; keep events queued until idle.
-        if self.is_session_running(&leader_sid)
-            || self.quest_ui.in_flight_leader_events.contains_key(&leader_sid)
-        {
+        // If `is_session_running` is true while `in_flight_leader_events` is empty (e.g. a
+        // Leader turn just emitted its terminal event before AgentManager dropped its guard),
+        // schedule a deferred retry so queued events are never stranded.
+        let in_flight_tracked = self
+            .quest_ui
+            .in_flight_leader_events
+            .contains_key(&leader_sid);
+        if self.is_session_running(&leader_sid) || in_flight_tracked {
+            if !in_flight_tracked {
+                if !self
+                    .quest_ui
+                    .deferred_dispatch_runs
+                    .iter()
+                    .any(|id| id == &run.id)
+                {
+                    self.quest_ui.deferred_dispatch_runs.push(run.id.clone());
+                }
+                self.schedule_deferred_dispatch_retry(cx);
+            }
             return;
         }
         let Some(project) = self
@@ -976,17 +1068,36 @@ impl SameAppView {
     fn resolve_member_provider(
         &self,
         member: &PartyMemberRuntime,
-    ) -> Option<same_core::ProviderConfig> {
-        if let Some(ref pid) = member.provider_id {
-            if let Some(p) = self.config.find_provider(pid).filter(|p| p.enabled) {
-                return Some(p.clone());
-            }
+    ) -> Result<same_core::ProviderConfig, String> {
+        if let Some(pid) = member
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self
+                .config
+                .find_provider(pid)
+                .filter(|p| p.enabled)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Approved provider '{}' for member '{}' is disabled or unavailable; re-enable it or approve a revised plan.",
+                        pid, member.name
+                    )
+                });
         }
         self.config
             .find_provider(&self.config.default_provider_id)
             .filter(|p| p.enabled)
             .cloned()
             .or_else(|| self.config.providers.iter().find(|p| p.enabled).cloned())
+            .ok_or_else(|| {
+                format!(
+                    "No enabled provider available for member '{}'",
+                    member.name
+                )
+            })
     }
 }
 

@@ -1717,7 +1717,11 @@ impl SameAppView {
                 }
 
                 // Runtime Tasks + Dependencies + Artifacts + Attempts
-                for t_item in cached_run_tasks {
+                let run_can_retry = matches!(
+                    run.status,
+                    QuestRunStatus::Running | QuestRunStatus::Paused
+                );
+                for (t_idx, t_item) in cached_run_tasks.into_iter().enumerate() {
                     let t_color = match t_item.status {
                         QuestTaskStatus::Completed => status_green(),
                         QuestTaskStatus::Running | QuestTaskStatus::CompletionReported => {
@@ -1745,6 +1749,18 @@ impl SameAppView {
                             .collect();
                         format!(" | attempts: {}", list.join(", "))
                     };
+                    let can_retry_task = run_can_retry
+                        && matches!(
+                            t_item.status,
+                            QuestTaskStatus::Failed | QuestTaskStatus::Blocked
+                        )
+                        && t_item.active_attempt_id.is_none()
+                        && t_item.attempt_count <= t_item.max_retries
+                        && !t_item
+                            .blocker_reason
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("Prerequisite task '"));
+                    let retry_tid = t_item.id.clone();
 
                     let mut t_row = div()
                         .v_flex()
@@ -1771,14 +1787,34 @@ impl SameAppView {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t_color)
-                                        .child(format!(
-                                            "{}{}",
-                                            t_item.status.as_str(),
-                                            attempts_summary
-                                        )),
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t_color)
+                                                .child(format!(
+                                                    "{}{}",
+                                                    t_item.status.as_str(),
+                                                    attempts_summary
+                                                )),
+                                        )
+                                        .when(can_retry_task, |el| {
+                                            el.child(
+                                                Button::new(("quest-run-task-retry", t_idx))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(t(lang, "再試行", "Retry"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.retry_quest_task_execution(
+                                                            &retry_tid,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        }),
                                 ),
                         );
 
