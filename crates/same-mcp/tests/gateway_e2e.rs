@@ -1107,3 +1107,282 @@ async fn party_member_read_only_task_reporting_and_authority_boundaries() {
     let _ = lh.await;
     leader_gw.shutdown().await;
 }
+
+#[tokio::test]
+async fn party_leader_dynamic_runtime_tools_and_autonomy_boundaries_e2e() {
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let ws = storage.create_workspace("WS").unwrap();
+    let proj = storage
+        .create_project(&ws.id, "Proj", "/tmp/proj", "")
+        .unwrap();
+    let leader = storage
+        .create_session(&proj.id, None, "Leader", "claude", None)
+        .unwrap();
+    let quest = storage
+        .create_quest_clarifying(&proj.id, "Dynamic Runtime E2E", "Ship dynamic MCP", "")
+        .unwrap();
+    storage
+        .set_quest_leader_session(&quest.id, &proj.id, &leader.id)
+        .unwrap();
+    storage
+        .update_quest_definition(
+            &quest.id,
+            &proj.id,
+            Some(&leader.id),
+            same_core::QuestDefinitionUpdate {
+                goal: Some("Approved E2E Goal".into()),
+                constraints: Some(vec!["Require user approval for new members".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let plan = storage
+        .propose_quest_plan(
+            &quest.id,
+            &proj.id,
+            Some(&leader.id),
+            "Approved two-member plan".into(),
+            vec![
+                same_core::PlannedPartyMember {
+                    id: "dev-1".into(),
+                    name: "Dev 1".into(),
+                    role: "developer".into(),
+                    description: "Core".into(),
+                    provider_id: Some("claude".into()),
+                    model: None,
+                    skills: vec![],
+                    approval_mode: Some(same_core::ApprovalMode::AcceptEdits),
+                    constraints: vec![],
+                },
+                same_core::PlannedPartyMember {
+                    id: "rev-1".into(),
+                    name: "Reviewer".into(),
+                    role: "reviewer".into(),
+                    description: "Audit".into(),
+                    provider_id: Some("claude".into()),
+                    model: None,
+                    skills: vec![],
+                    approval_mode: Some(same_core::ApprovalMode::Plan),
+                    constraints: vec!["Read-only".into()],
+                },
+            ],
+            vec![
+                same_core::PlannedTask {
+                    id: "t1".into(),
+                    title: "Implement feature".into(),
+                    description: "".into(),
+                    assigned_member_id: "dev-1".into(),
+                    depends_on: vec![],
+                    can_run_parallel: true,
+                    acceptance_criteria: vec![],
+                },
+                same_core::PlannedTask {
+                    id: "t2".into(),
+                    title: "Review feature".into(),
+                    description: "".into(),
+                    assigned_member_id: "rev-1".into(),
+                    depends_on: vec!["t1".into()],
+                    can_run_parallel: false,
+                    acceptance_criteria: vec![],
+                },
+            ],
+        )
+        .unwrap();
+    storage
+        .approve_quest_plan(&quest.id, &proj.id, &plan.id, plan.revision, None)
+        .unwrap();
+    let (run, _, _) = storage
+        .start_quest_run(&quest.id, &proj.id, &plan.id, plan.revision, None, 2, 2)
+        .unwrap();
+
+    // Leader runs in read_only=true with allow_quest_planning_mutations=true (runtime coordination gate)
+    let leader_policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            disable_project_memory: false,
+            allow_personal_memory_read: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let gw = McpGatewayServer::new(
+        "prof-leader-dynamic".into(),
+        Some(leader.id.clone()),
+        leader_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+    let (c, s) = tokio::io::duplex(64 * 1024);
+    let h = tokio::spawn({
+        let gw = gw.clone();
+        async move {
+            let r = gw.serve(s).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let client = TestClient.serve(c).await.unwrap();
+
+    let tool_names: Vec<String> = client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for expected in [
+        "party_get_status",
+        "task_create",
+        "task_update",
+        "task_cancel",
+        "party_send_message",
+        "party_propose_member",
+    ] {
+        assert!(tool_names.contains(&expected.to_string()), "missing {expected}");
+    }
+
+    // 1. party_get_status
+    let status_res = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("party_get_status"))
+        .await
+        .unwrap();
+    assert_ne!(status_res.is_error, Some(true));
+
+    // 2. Autonomous task_create, task_update, party_send_message, task_cancel within approved scope
+    let create_res = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("task_create").with_arguments(
+                serde_json::from_value(json!({
+                    "planned_task_id": "t3",
+                    "title": "Add regression test",
+                    "assigned_member_id": "dev-1",
+                    "depends_on": ["t1"],
+                    "can_run_parallel": true
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(create_res.is_error, Some(true));
+
+    let upd_res = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("task_update").with_arguments(
+                serde_json::from_value(json!({
+                    "task_id": "t3",
+                    "assigned_member_id": "rev-1",
+                    "title": "Audit regression test"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(upd_res.is_error, Some(true));
+
+    let msg_res = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("party_send_message").with_arguments(
+                serde_json::from_value(json!({
+                    "member_id": "dev-1",
+                    "task_id": "t1",
+                    "message": "Keep SQLite migrations backward-compatible"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(msg_res.is_error, Some(true));
+
+    let cancel_res = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("task_cancel").with_arguments(
+                serde_json::from_value(json!({
+                    "task_id": "t3",
+                    "reason": "Covered by t2"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(cancel_res.is_error, Some(true));
+
+    // 3. Autonomy boundaries: unapproved member denied; party_propose_member & objective change stay pending approval
+    let denied_unapproved = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("task_create").with_arguments(
+                serde_json::from_value(json!({
+                    "planned_task_id": "t4",
+                    "title": "Unapproved member task",
+                    "assigned_member_id": "ghost-1"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_unapproved.is_error, Some(true));
+
+    let prop_res = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("party_propose_member").with_arguments(
+                serde_json::from_value(json!({
+                    "id": "qa-1",
+                    "name": "QA Engineer",
+                    "role": "reviewer",
+                    "approval_mode": "plan",
+                    "rationale": "Dedicated verification"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(prop_res.is_error, Some(true));
+    assert_eq!(storage.list_party_members(&run.id).unwrap().len(), 2);
+
+    let obj_res = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("quest_update_objective").with_arguments(
+                serde_json::from_value(json!({
+                    "goal": "Unauthorized mid-run goal pivot"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(obj_res.is_error, Some(true));
+    let q_now = storage
+        .get_quest_scoped(&quest.id, &proj.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_now.goal, "Approved E2E Goal");
+
+    client.cancel().await.unwrap();
+    let _ = h.await;
+    gw.shutdown().await;
+}
