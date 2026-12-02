@@ -587,6 +587,38 @@ pub fn evaluate_dag_schedule(tasks: &[QuestTaskRuntime]) -> DagEvaluation {
     eval
 }
 
+/// Returns `true` if `task` is currently `Blocked` (with no active attempt) AND at least one
+/// direct or transitive prerequisite task in `all_tasks` has ended in a terminal failure
+/// (`Failed` or `Cancelled`).
+///
+/// This distinguishes scheduler-propagated dependency blockers from member-reported blockers
+/// without relying on free-text `blocker_reason` prefixes.
+pub fn is_dependency_blocked(task: &QuestTaskRuntime, all_tasks: &[QuestTaskRuntime]) -> bool {
+    if task.status != QuestTaskStatus::Blocked || task.active_attempt_id.is_some() {
+        return false;
+    }
+    let by_planned_id: HashMap<&str, &QuestTaskRuntime> = all_tasks
+        .iter()
+        .map(|t| (t.planned_task_id.as_str(), t))
+        .collect();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = task.depends_on.iter().map(String::as_str).collect();
+    while let Some(dep_id) = stack.pop() {
+        if !visited.insert(dep_id) {
+            continue;
+        }
+        if let Some(dep) = by_planned_id.get(dep_id) {
+            if dep.status.is_terminal_failure() {
+                return true;
+            }
+            for parent_dep in &dep.depends_on {
+                stack.push(parent_dep.as_str());
+            }
+        }
+    }
+    false
+}
+
 /// Selects the next batch of tasks eligible for dispatch under concurrency,
 /// `can_run_parallel`, per-member exclusivity, and retry limits.
 pub fn select_dispatchable_tasks(run: &QuestRun, tasks: &[QuestTaskRuntime]) -> Vec<String> {

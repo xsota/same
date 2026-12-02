@@ -535,4 +535,28 @@ fn retry_failed_task_respects_budget_and_unblocks_dependents() {
         final_tasks.iter().find(|t| t.id == t2.id).unwrap().status,
         QuestTaskStatus::Ready
     );
+
+    // Member-reported blocker whose text starts with "Prerequisite task '" must NOT be
+    // misclassified as a scheduler-generated dependency blocker and must remain retryable.
+    let s2 = storage
+        .create_session(&pid, Some(&qid), "Dev2", "codex", None)
+        .unwrap();
+    let (_, a2_t2, _) = storage
+        .claim_task_attempt(&run.id, &t2.id, &s2.id, Some("/tmp/wt2".into()), None, true)
+        .unwrap();
+    storage
+        .report_task_blocked(
+            &t2.id,
+            &pid,
+            &s2.id,
+            &a2_t2.id,
+            "Prerequisite task 'setup' left an unexpected schema",
+            vec![],
+        )
+        .unwrap();
+    storage
+        .finalize_task_turn(&t2.id, &a2_t2.id, TurnFinishOutcome::Succeeded)
+        .unwrap();
+    let (_, retried_t2) = storage.retry_failed_task(&t2.id, &pid).unwrap();
+    assert_eq!(retried_t2.status, QuestTaskStatus::Ready);
 }

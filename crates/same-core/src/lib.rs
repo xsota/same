@@ -51,10 +51,11 @@ pub use quest::{
     QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
 };
 pub use runtime::{
-    evaluate_dag_schedule, instantiate_run_entities, select_dispatchable_tasks, DagEvaluation,
-    LeaderEvent, LeaderEventKind, LeaderEventPromptBuilder, PartyMemberRuntime, PartyMemberStatus,
-    QuestRun, QuestRunStatus, QuestTaskRuntime, QuestTaskStatus, TaskArtifact, TaskArtifactKind,
-    TaskAttempt, TaskAttemptStatus, TaskContextBuilder, TaskFailureKind, TurnFinishOutcome,
+    evaluate_dag_schedule, instantiate_run_entities, is_dependency_blocked,
+    select_dispatchable_tasks, DagEvaluation, LeaderEvent, LeaderEventKind,
+    LeaderEventPromptBuilder, PartyMemberRuntime, PartyMemberStatus, QuestRun, QuestRunStatus,
+    QuestTaskRuntime, QuestTaskStatus, TaskArtifact, TaskArtifactKind, TaskAttempt,
+    TaskAttemptStatus, TaskContextBuilder, TaskFailureKind, TurnFinishOutcome,
 };
 pub use provider_version::{
     extract_semver, is_newer_semver, CompatibilityStatus, InstallMethod, LatestVersionInfo,

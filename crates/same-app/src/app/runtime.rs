@@ -312,6 +312,7 @@ impl SameAppView {
             let provider = match self.resolve_member_provider(member) {
                 Ok(p) => p,
                 Err(msg) => {
+                    let _ = self.storage.record_task_setup_error(&task.id, &msg);
                     self.logs.push(format!("[quest-runtime] {msg}"));
                     self.note(NoteKind::Warning, msg);
                     continue;
@@ -437,6 +438,12 @@ impl SameAppView {
                                 info.path.clone()
                             };
                             if !effective_path.is_dir() {
+                                let msg = format!(
+                                    "worktree 内にプロジェクトディレクトリ ({}) が存在しないためタスク [{}] を開始できません",
+                                    effective_path.display(),
+                                    task.planned_task_id
+                                );
+                                let _ = self.storage.record_task_setup_error(&task.id, &msg);
                                 self.logs.push(format!(
                                     "[quest-runtime] mapped project subdirectory '{}' does not exist in worktree '{}' (base commit {:?}), deferring task '{}'",
                                     effective_path.display(),
@@ -444,14 +451,7 @@ impl SameAppView {
                                     start_point,
                                     task.planned_task_id
                                 ));
-                                self.note(
-                                    NoteKind::Warning,
-                                    format!(
-                                        "worktree 内にプロジェクトディレクトリ ({}) が存在しないためタスク [{}] を開始できません",
-                                        effective_path.display(),
-                                        task.planned_task_id
-                                    ),
-                                );
+                                self.note(NoteKind::Warning, msg);
                                 continue;
                             }
                             let norm = simplify_path(&effective_path.to_string_lossy());
@@ -471,17 +471,16 @@ impl SameAppView {
                         Err(err) => {
                             // Never silently fall back to the shared checkout when Git isolation
                             // fails; preserve user uncommitted changes and leave the task Ready.
+                            let msg = format!(
+                                "worktree 作成に失敗したためタスク [{}] を保留しました: {err}",
+                                task.planned_task_id
+                            );
+                            let _ = self.storage.record_task_setup_error(&task.id, &msg);
                             self.logs.push(format!(
                                 "[quest-runtime] worktree isolation failed for '{}', deferring task '{}': {err:#}",
                                 member.name, task.planned_task_id
                             ));
-                            self.note(
-                                NoteKind::Warning,
-                                format!(
-                                    "worktree 作成に失敗したためタスク [{}] を保留しました: {err}",
-                                    task.planned_task_id
-                                ),
-                            );
+                            self.note(NoteKind::Warning, msg);
                             continue;
                         }
                     }
@@ -506,17 +505,16 @@ impl SameAppView {
             };
 
             if !Path::new(&workdir_path).is_dir() {
+                let msg = format!(
+                    "作業ディレクトリ ({}) が存在しないためタスク [{}] を開始できません",
+                    workdir_path, task.planned_task_id
+                );
+                let _ = self.storage.record_task_setup_error(&task.id, &msg);
                 self.logs.push(format!(
                     "[quest-runtime] working directory '{}' does not exist for member '{}', skipping task '{}'",
                     workdir_path, member.name, task.planned_task_id
                 ));
-                self.note(
-                    NoteKind::Warning,
-                    format!(
-                        "作業ディレクトリ ({}) が存在しないためタスク [{}] を開始できません",
-                        workdir_path, task.planned_task_id
-                    ),
-                );
+                self.note(NoteKind::Warning, msg);
                 continue;
             }
 

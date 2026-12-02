@@ -1158,12 +1158,8 @@ impl Storage {
                 task.status.as_str()
             );
         }
-        if task.status == QuestTaskStatus::Blocked
-            && task
-                .blocker_reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with("Prerequisite task '"))
-        {
+        let all_tasks_before = list_tasks_tx(&tx, &run.id)?;
+        if crate::runtime::is_dependency_blocked(&task, &all_tasks_before) {
             bail!(
                 "task '{}' is blocked by a failed prerequisite; retry the failed prerequisite task instead",
                 task.planned_task_id
@@ -1202,17 +1198,32 @@ impl Storage {
             params![task.assigned_party_member_id, now_str],
         )?;
 
-        // Reset downstream tasks that were previously auto-blocked due to failed prerequisites
-        // so `evaluate_dag_schedule` can re-evaluate them cleanly.
-        tx.execute(
-            "UPDATE quest_tasks
-             SET status = 'pending', blocker_reason = NULL, updated_at = ?2
-             WHERE run_id = ?1
-               AND status = 'blocked'
-               AND active_attempt_id IS NULL
-               AND blocker_reason LIKE 'Prerequisite task %'",
-            params![run.id, now_str],
-        )?;
+        // Reset ONLY downstream tasks that were scheduler-blocked due to failed prerequisites
+        // (never touching tasks whose latest attempt was explicitly blocked by a Party Member).
+        for other in &all_tasks_before {
+            if other.id == task.id || !crate::runtime::is_dependency_blocked(other, &all_tasks_before) {
+                continue;
+            }
+            let latest_attempt_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM task_attempts
+                     WHERE task_id = ?1
+                     ORDER BY attempt_number DESC
+                     LIMIT 1",
+                    params![other.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if latest_attempt_status.as_deref() == Some("blocked") {
+                continue;
+            }
+            tx.execute(
+                "UPDATE quest_tasks
+                 SET status = 'pending', blocker_reason = NULL, updated_at = ?2
+                 WHERE id = ?1",
+                params![other.id, now_str],
+            )?;
+        }
 
         let all_tasks = list_tasks_tx(&tx, &run.id)?;
         let eval = evaluate_dag_schedule(&all_tasks);
@@ -1246,6 +1257,21 @@ impl Storage {
             .ok_or_else(|| anyhow::anyhow!("quest task missing after retry"))?;
         tx.commit()?;
         Ok((run, updated_task))
+    }
+
+    /// Records a non-terminal setup/dispatch error on a `Ready` task (e.g. disabled approved
+    /// provider or missing worktree subdirectory) so it remains visible in the execution UI
+    /// without consuming retry budget. Cleared automatically on the next successful claim.
+    pub fn record_task_setup_error(&self, task_id: &str, message: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let clean = ContextManager::sanitize_text(message.trim());
+        conn.execute(
+            "UPDATE quest_tasks
+             SET error = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'ready' AND active_attempt_id IS NULL",
+            params![task_id, clean, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
     }
 
     /// Requests pausing an active `Running` Quest run.

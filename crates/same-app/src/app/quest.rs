@@ -1607,21 +1607,46 @@ impl SameAppView {
                                         base_label
                                     )),
                             )
-                            .child(
+                            .child({
+                                let rid_deliver = run.id.clone();
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(if pending_leader_event_count > 0 {
-                                        format!(
-                                            "{} ({} {})",
-                                            leader_state_label,
-                                            pending_leader_event_count,
-                                            t(lang, "件待機", "queued")
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if pending_leader_event_count > 0 {
+                                                format!(
+                                                    "{} ({} {})",
+                                                    leader_state_label,
+                                                    pending_leader_event_count,
+                                                    t(lang, "件待機", "queued")
+                                                )
+                                            } else {
+                                                leader_state_label.to_string()
+                                            }),
+                                    )
+                                    .when(
+                                        pending_leader_event_count > 0 && !leader_is_running,
+                                        |el| {
+                                        el.child(
+                                            Button::new("quest-run-deliver-leader-btn")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(t(lang, "Leader へ送信", "Deliver"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.deliver_pending_leader_events(
+                                                        &rid_deliver,
+                                                        cx,
+                                                    );
+                                                    this.refresh_active_quest_state();
+                                                    cx.notify();
+                                                })),
                                         )
-                                    } else {
-                                        leader_state_label.to_string()
-                                    }),
-                            ),
+                                    })
+                            }),
                     );
 
                 if let Some(ref eval_summary) = run.leader_summary {
@@ -1721,7 +1746,9 @@ impl SameAppView {
                     run.status,
                     QuestRunStatus::Running | QuestRunStatus::Paused
                 );
-                for (t_idx, t_item) in cached_run_tasks.into_iter().enumerate() {
+                let run_is_running = run.status == QuestRunStatus::Running;
+                let run_id_for_tasks = run.id.clone();
+                for (t_idx, t_item) in cached_run_tasks.iter().enumerate() {
                     let t_color = match t_item.status {
                         QuestTaskStatus::Completed => status_green(),
                         QuestTaskStatus::Running | QuestTaskStatus::CompletionReported => {
@@ -1756,11 +1783,12 @@ impl SameAppView {
                         )
                         && t_item.active_attempt_id.is_none()
                         && t_item.attempt_count <= t_item.max_retries
-                        && !t_item
-                            .blocker_reason
-                            .as_deref()
-                            .is_some_and(|r| r.starts_with("Prerequisite task '"));
+                        && !same_core::is_dependency_blocked(t_item, &cached_run_tasks);
+                    let can_dispatch_ready = run_is_running
+                        && t_item.status == QuestTaskStatus::Ready
+                        && t_item.active_attempt_id.is_none();
                     let retry_tid = t_item.id.clone();
+                    let dispatch_rid = run_id_for_tasks.clone();
 
                     let mut t_row = div()
                         .v_flex()
@@ -1801,6 +1829,22 @@ impl SameAppView {
                                                     attempts_summary
                                                 )),
                                         )
+                                        .when(can_dispatch_ready, |el| {
+                                            el.child(
+                                                Button::new(("quest-run-task-dispatch", t_idx))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(t(lang, "実行", "Dispatch"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.dispatch_ready_quest_tasks(
+                                                            &dispatch_rid,
+                                                            cx,
+                                                        );
+                                                        this.refresh_active_quest_state();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
                                         .when(can_retry_task, |el| {
                                             el.child(
                                                 Button::new(("quest-run-task-retry", t_idx))
