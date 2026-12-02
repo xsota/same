@@ -112,6 +112,14 @@ fn quest_plan_dag_validation_and_multi_member_same_role() {
     cyclic[0].depends_on = vec!["t2".into()];
     cyclic[1].depends_on = vec!["t1".into()];
     assert!(validate_quest_plan(&members, &cyclic).is_err());
+
+    // Non-canonical whitespace around IDs rejected consistently
+    let mut padded_id = tasks.clone();
+    padded_id[0].id = " t1 ".into();
+    assert!(validate_quest_plan(&members, &padded_id).is_err());
+    let mut padded_dep = tasks.clone();
+    padded_dep[2].depends_on = vec![" t1".into()];
+    assert!(validate_quest_plan(&members, &padded_dep).is_err());
 }
 
 #[test]
@@ -254,6 +262,36 @@ fn quest_approval_invalidated_on_premise_change_but_preserved_on_context_note() 
 
     let latest = storage.get_latest_quest_plan(&quest.id, &pid).unwrap().unwrap();
     assert_eq!(latest.status, QuestPlanStatus::Invalidated);
+
+    // Pending proposed plan is ALSO invalidated on premise change even if quest moved to Paused
+    let p2 = storage
+        .propose_quest_plan(
+            &quest.id,
+            &pid,
+            Some(&leader_sid),
+            "Plan v2".into(),
+            sample_members(),
+            sample_tasks(),
+        )
+        .unwrap();
+    storage
+        .transition_quest_status(&quest.id, &pid, QuestStatus::Paused)
+        .unwrap();
+    let (_, paused_invalidated) = storage
+        .update_quest_definition(
+            &quest.id,
+            &pid,
+            Some(&leader_sid),
+            QuestDefinitionUpdate {
+                goal: Some("Changed goal while paused".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(paused_invalidated);
+    let latest_after_pause = storage.get_latest_quest_plan(&quest.id, &pid).unwrap().unwrap();
+    assert_eq!(latest_after_pause.id, p2.id);
+    assert_eq!(latest_after_pause.status, QuestPlanStatus::Invalidated);
 }
 
 #[test]

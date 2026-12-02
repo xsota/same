@@ -282,6 +282,9 @@ pub fn validate_quest_plan(
         if mid.is_empty() {
             bail!("Party member ID must be non-empty");
         }
+        if mid != m.id {
+            bail!("Party member ID '{}' must not have leading or trailing whitespace", m.id);
+        }
         if m.role.trim().is_empty() {
             bail!("Party member '{mid}' must have a non-empty role");
         }
@@ -296,15 +299,19 @@ pub fn validate_quest_plan(
         if tid.is_empty() {
             bail!("Task ID must be non-empty");
         }
+        if tid != t.id {
+            bail!("Task ID '{}' must not have leading or trailing whitespace", t.id);
+        }
         if t.title.trim().is_empty() {
             bail!("Task '{tid}' must have a non-empty title");
         }
         if !task_ids.insert(tid.to_string()) {
             bail!("Duplicate task ID '{tid}'");
         }
-        if !member_ids.contains(t.assigned_member_id.trim()) {
+        let assignee = t.assigned_member_id.trim();
+        if assignee != t.assigned_member_id || !member_ids.contains(assignee) {
             bail!(
-                "Task '{tid}' references unknown party member '{}'",
+                "Task '{tid}' references unknown or non-canonical party member '{}'",
                 t.assigned_member_id
             );
         }
@@ -312,29 +319,32 @@ pub fn validate_quest_plan(
 
     // Build adjacency list & in-degrees for cycle detection (Kahn's algorithm).
     let mut in_degree: HashMap<&str, usize> =
-        tasks.iter().map(|t| (t.id.as_str(), 0usize)).collect();
+        tasks.iter().map(|t| (t.id.trim(), 0usize)).collect();
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
 
     for t in tasks {
+        let tid = t.id.trim();
         let mut seen_deps = HashSet::new();
         for dep in &t.depends_on {
             let dep_trimmed = dep.trim();
-            if dep_trimmed == t.id.trim() {
-                bail!("Task '{}' cannot depend on itself", t.id);
-            }
-            if !task_ids.contains(dep_trimmed) {
-                bail!("Task '{}' depends on unknown task '{}'", t.id, dep_trimmed);
-            }
-            if !seen_deps.insert(dep_trimmed) {
+            if dep_trimmed != dep {
                 bail!(
-                    "Task '{}' lists duplicate dependency '{}'",
-                    t.id,
-                    dep_trimmed
+                    "Task '{tid}' dependency '{}' must not have leading or trailing whitespace",
+                    dep
                 );
             }
-            dependents.entry(dep_trimmed).or_default().push(t.id.as_str());
+            if dep_trimmed == tid {
+                bail!("Task '{tid}' cannot depend on itself");
+            }
+            if !task_ids.contains(dep_trimmed) {
+                bail!("Task '{tid}' depends on unknown task '{dep_trimmed}'");
+            }
+            if !seen_deps.insert(dep_trimmed) {
+                bail!("Task '{tid}' lists duplicate dependency '{dep_trimmed}'");
+            }
+            dependents.entry(dep_trimmed).or_default().push(tid);
             *in_degree
-                .get_mut(t.id.as_str())
+                .get_mut(tid)
                 .ok_or_else(|| anyhow!("Internal DAG error"))? += 1;
         }
     }

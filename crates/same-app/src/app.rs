@@ -2690,7 +2690,7 @@ impl SameAppView {
                 self.new_quest_goal
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 self.quest_ui.expanded = true;
-                self.create_quest_leader_session(&pid, &q, window, cx);
+                self.create_quest_leader_session(&pid, &q, None, window, cx);
             }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
         }
@@ -4877,7 +4877,15 @@ impl SameAppView {
             }
         }
 
-        let mode = if read_only {
+        let quest_pre_approval_gate = active_leader_quest.as_ref().is_some_and(|q| {
+            matches!(
+                q.status,
+                same_core::QuestStatus::Clarifying
+                    | same_core::QuestStatus::Planning
+                    | same_core::QuestStatus::AwaitingApproval
+            )
+        });
+        let mode = if read_only || quest_pre_approval_gate {
             ApprovalMode::Plan
         } else {
             self.session_mode(&session)

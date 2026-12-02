@@ -131,10 +131,14 @@ impl SameAppView {
     }
 
     /// Creates a new session bound as the Party Leader for `quest` and selects it.
+    /// When `inherited_workdir` is provided (e.g. promoting an isolated worktree session),
+    /// the leader session points to the same workspace path in `Shared` mode (without taking
+    /// worktree deletion ownership) so it can inspect the promoted context directly.
     pub(super) fn create_quest_leader_session(
         &mut self,
         pid: &str,
         quest: &Quest,
+        inherited_workdir: Option<same_core::SessionWorkdir>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Session> {
@@ -160,7 +164,19 @@ impl SameAppView {
                     let _ = self.storage.set_session_effort(&sess.id, effort.as_deref());
                     sess.effort = effort;
                 }
-                if let Some(workdir) = self.current_project().map(|p| p.workdir.clone()) {
+                if let Some(src_wd) = inherited_workdir {
+                    let sw = same_core::SessionWorkdir {
+                        session_id: sess.id.clone(),
+                        mode: same_core::WorkdirMode::Shared,
+                        path: src_wd.path,
+                        base_branch: src_wd.base_branch,
+                        branch_name: src_wd.branch_name,
+                        is_worktree: false,
+                        created_at: chrono::Utc::now(),
+                    };
+                    let _ = self.storage.upsert_session_workdir(&sw);
+                    self.session_workdirs.insert(sess.id.clone(), sw);
+                } else if let Some(workdir) = self.current_project().map(|p| p.workdir.clone()) {
                     self.apply_default_workdir_mode(&sess.id, &workdir);
                 }
                 if let Err(err) = self
@@ -168,6 +184,7 @@ impl SameAppView {
                     .set_quest_leader_session(&quest.id, pid, &sess.id)
                 {
                     let _ = self.storage.delete_session(&sess.id);
+                    self.session_workdirs.remove(&sess.id);
                     self.note(NoteKind::Error, format!("{err:#}"));
                     return None;
                 }
@@ -265,13 +282,19 @@ impl SameAppView {
             ContextManager::sanitize_text(&lines.join("\n"))
         };
 
+        let inherited_workdir = self
+            .session_workdirs
+            .get(&session.id)
+            .filter(|w| w.is_worktree)
+            .cloned();
+
         match self
             .storage
             .create_quest_clarifying(&pid, &title, &initial_request, &context_summary)
         {
             Ok(quest) => {
                 self.quests.insert(0, quest.clone());
-                self.create_quest_leader_session(&pid, &quest, window, cx);
+                self.create_quest_leader_session(&pid, &quest, inherited_workdir, window, cx);
                 self.quest_ui.expanded = true;
                 self.note(
                     NoteKind::Success,
@@ -302,7 +325,7 @@ impl SameAppView {
             return;
         };
         if self
-            .create_quest_leader_session(&pid, &quest, window, cx)
+            .create_quest_leader_session(&pid, &quest, None, window, cx)
             .is_some()
         {
             self.note(
@@ -316,26 +339,31 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn approve_active_quest_plan(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn approve_active_quest_plan(
+        &mut self,
+        quest_id: &str,
+        plan_id: &str,
+        expected_revision: i64,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.config.language;
         let Some(pid) = self.selected_project_id.clone() else {
             return;
         };
-        let Some(qid) = self.quest_ui.active_quest_id.clone() else {
-            return;
-        };
-        let Some(plan) = self.quest_ui.latest_plan.clone() else {
-            return;
-        };
-        let members = if !self.quest_ui.draft_members.is_empty() {
+        let members = if self.quest_ui.draft_plan_id.as_deref() == Some(plan_id)
+            && !self.quest_ui.draft_members.is_empty()
+        {
             Some(self.quest_ui.draft_members.clone())
         } else {
             None
         };
-        match self
-            .storage
-            .approve_quest_plan(&qid, &pid, &plan.id, plan.revision, members)
-        {
+        match self.storage.approve_quest_plan(
+            quest_id,
+            &pid,
+            plan_id,
+            expected_revision,
+            members,
+        ) {
             Ok((_quest, approved_plan)) => {
                 self.refresh_active_quest_state();
                 self.note(
@@ -1193,6 +1221,9 @@ impl SameAppView {
                 // Explicit Approval Action Bar
                 if can_edit_and_approve {
                     let qid_revise = quest.id.clone();
+                    let qid_approve = quest.id.clone();
+                    let pid_approve = plan.id.clone();
+                    let rev_approve = plan.revision;
                     plan_box = plan_box.child(
                         div()
                             .h_flex()
@@ -1219,10 +1250,15 @@ impl SameAppView {
                                     .label(format!(
                                         "{} (v{})",
                                         t(lang, "計画を承認", "Approve Plan"),
-                                        plan.revision
+                                        rev_approve
                                     ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.approve_active_quest_plan(cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.approve_active_quest_plan(
+                                            &qid_approve,
+                                            &pid_approve,
+                                            rev_approve,
+                                            cx,
+                                        );
                                     })),
                             ),
                     );

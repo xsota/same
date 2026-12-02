@@ -991,33 +991,37 @@ impl Storage {
 
         let now = Utc::now();
         let mut invalidated = false;
-        if premise_changed
-            && (quest.approved_plan_id.is_some()
-                || matches!(
-                    quest.status,
-                    QuestStatus::Approved | QuestStatus::AwaitingApproval
-                ))
-        {
-            invalidated = true;
+        if premise_changed {
+            let had_approved = quest.approved_plan_id.is_some();
             if let Some(ref pid) = quest.approved_plan_id {
                 tx.execute(
                     "UPDATE quest_plans SET status = 'invalidated', updated_at = ?2 WHERE id = ?1",
                     params![pid, now.to_rfc3339()],
                 )?;
             }
-            tx.execute(
+            let pending_invalidated = tx.execute(
                 "UPDATE quest_plans SET status = 'invalidated', updated_at = ?2
-                 WHERE quest_id = ?1 AND status = 'proposed'",
+                 WHERE quest_id = ?1 AND status IN ('draft', 'proposed')",
                 params![quest.id, now.to_rfc3339()],
             )?;
-            quest.approved_plan_id = None;
-            if matches!(
-                quest.status,
-                QuestStatus::Approved | QuestStatus::AwaitingApproval
-            ) {
-                quest.status = QuestStatus::Clarifying;
+            if had_approved
+                || pending_invalidated > 0
+                || matches!(
+                    quest.status,
+                    QuestStatus::Approved | QuestStatus::AwaitingApproval
+                )
+            {
+                invalidated = true;
+                quest.approved_plan_id = None;
+                if matches!(
+                    quest.status,
+                    QuestStatus::Approved | QuestStatus::AwaitingApproval
+                ) {
+                    quest.status = QuestStatus::Clarifying;
+                }
             }
-        } else if quest.status == QuestStatus::Clarifying && !quest.goal.is_empty() {
+        }
+        if !invalidated && quest.status == QuestStatus::Clarifying && !quest.goal.is_empty() {
             quest.status = QuestStatus::Planning;
         }
 
