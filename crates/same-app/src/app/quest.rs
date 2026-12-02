@@ -31,6 +31,8 @@ pub(super) struct QuestUiState {
     /// Quest run IDs that have tasks deferred due to temporary global concurrency limits,
     /// tracked independently of the currently selected project in the UI.
     pub deferred_dispatch_runs: Vec<String>,
+    /// Coalesces deferred-dispatch retry timers so at most one timer is pending at a time.
+    pub deferred_retry_scheduled: bool,
     /// Editable per-plan copies of `party_members` keyed by `plan.id`, preserved across
     /// session switches until the plan is approved or superseded.
     pub draft_members_by_plan: HashMap<String, Vec<PlannedPartyMember>>,
@@ -56,6 +58,7 @@ impl QuestUiState {
             pending_leader_events: Vec::new(),
             in_flight_leader_events: HashMap::new(),
             deferred_dispatch_runs: Vec::new(),
+            deferred_retry_scheduled: false,
             draft_members_by_plan: HashMap::new(),
             answering_question_id: None,
             question_answer_input,

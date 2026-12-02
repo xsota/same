@@ -114,6 +114,34 @@ impl SameAppView {
                         let _ = mgr.cancel_session(&sid_owned).await;
                     });
                 }
+                // Re-send cancel once after a brief delay while still Pausing, so turns that
+                // were just admitted and had not yet registered their cancel sender cannot miss it.
+                if run.status == QuestRunStatus::Pausing && !active_sessions.is_empty() {
+                    let rid_owned = run.id.clone();
+                    let pid_owned = pid.clone();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(150))
+                            .await;
+                        let _ = cx.update(|cx| {
+                            let _ = this.update(cx, |this, _cx| {
+                                if let Ok((still_run, still_active)) =
+                                    this.storage.request_pause_quest_run(&rid_owned, &pid_owned)
+                                {
+                                    if still_run.status == QuestRunStatus::Pausing {
+                                        for sid in still_active {
+                                            let mgr = this.agent_manager.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = mgr.cancel_session(&sid).await;
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    })
+                    .detach();
+                }
                 let msg = if run.status == QuestRunStatus::Paused {
                     t(lang, "クエストを一時停止しました", "Quest run paused")
                 } else {
@@ -299,10 +327,13 @@ impl SameAppView {
             //   parallel writers do not collide (and never auto-delete worktrees on finish).
             // - For Read Only members or non-Git projects, use the project directory.
             let (workdir_path, branch_name, is_wt) = if let Some(ref existing_wd) =
-                member.workdir_path
+                member
+                    .workdir_path
+                    .as_ref()
+                    .filter(|p| Path::new(p.as_str()).is_dir())
             {
                 (
-                    existing_wd.clone(),
+                    (*existing_wd).clone(),
                     member.branch_name.clone(),
                     member.is_worktree,
                 )
@@ -325,7 +356,17 @@ impl SameAppView {
                     let wt_path = default_worktree_path(repo, &slug);
                     match create_worktree(repo, &wt_path, &slug, start_point.as_deref()) {
                         Ok(info) => {
-                            let norm = simplify_path(&info.path.to_string_lossy());
+                            // Preserve the project's relative subdirectory inside the new worktree.
+                            let effective_path = if let Ok(rel) = project_dir.strip_prefix(repo) {
+                                if rel.as_os_str().is_empty() {
+                                    info.path.clone()
+                                } else {
+                                    info.path.join(rel)
+                                }
+                            } else {
+                                info.path.clone()
+                            };
+                            let norm = simplify_path(&effective_path.to_string_lossy());
                             let sw = SessionWorkdir {
                                 session_id: session_id.clone(),
                                 mode: WorkdirMode::Isolated,
@@ -527,12 +568,8 @@ impl SameAppView {
                     self.active_runs.remove(&session_id);
                     let err_str = format!("{err:#}");
                     let lower = err_str.to_lowercase();
-                    let is_capacity_rejection = lower.contains("concurrent")
-                        || lower.contains("capacity")
-                        || lower.contains("simultaneous")
-                        || lower.contains("already running")
-                        || (lower.contains("max") && lower.contains("session"));
-                    if is_capacity_rejection {
+                    let is_temporary_rejection = is_transient_admission_error(&lower);
+                    if is_temporary_rejection {
                         // Temporary admission limit: release attempt back to Ready and schedule
                         // an asynchronous retry independent of UI project selection.
                         let _ = self
@@ -638,12 +675,17 @@ impl SameAppView {
     }
 
     fn schedule_deferred_dispatch_retry(&mut self, cx: &mut Context<Self>) {
+        if self.quest_ui.deferred_retry_scheduled {
+            return;
+        }
+        self.quest_ui.deferred_retry_scheduled = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
             let _ = cx.update(|cx| {
                 let _ = this.update(cx, |this, cx| {
+                    this.quest_ui.deferred_retry_scheduled = false;
                     this.retry_deferred_quest_dispatches(cx);
                 });
             });
@@ -863,12 +905,7 @@ impl SameAppView {
                 self.active_runs.remove(&leader_sid);
                 let err_str = format!("{err:#}");
                 let lower = err_str.to_lowercase();
-                let is_capacity_rejection = lower.contains("concurrent")
-                    || lower.contains("capacity")
-                    || lower.contains("simultaneous")
-                    || lower.contains("already running")
-                    || (lower.contains("max") && lower.contains("session"));
-                if is_capacity_rejection {
+                if is_transient_admission_error(&lower) {
                     if !self
                         .quest_ui
                         .deferred_dispatch_runs
@@ -914,6 +951,16 @@ impl SameAppView {
             .cloned()
             .or_else(|| self.config.providers.iter().find(|p| p.enabled).cloned())
     }
+}
+
+fn is_transient_admission_error(lower_err: &str) -> bool {
+    lower_err.contains("concurrent")
+        || lower_err.contains("capacity")
+        || lower_err.contains("simultaneous")
+        || lower_err.contains("already running")
+        || (lower_err.contains("max") && lower_err.contains("session"))
+        || lower_err.contains("updating")
+        || lower_err.contains("update in progress")
 }
 
 /// Normalizes a planned member ID into a Git-ref-safe branch name segment.
