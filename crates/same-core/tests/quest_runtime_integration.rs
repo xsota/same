@@ -211,10 +211,15 @@ fn duplicate_claim_and_stale_attempt_reports_are_rejected() {
         .record_task_progress(&t1.id, &pid, &s1_other.id, &a1.id, "Spoof", vec![])
         .is_err());
 
-    // Interrupt attempt #1, claim attempt #2 -> stale attempt #1 reports must be rejected
+    // Interrupt attempt #1 -> NOT auto-dispatchable while Running; explicit pause+resume promotes back to Ready
     storage
         .finalize_task_turn(&t1.id, &a1.id, TurnFinishOutcome::Cancelled)
         .unwrap();
+    let tasks_after_stop = storage.list_quest_tasks(&run.id).unwrap();
+    assert!(!select_dispatchable_tasks(&run, &tasks_after_stop).contains(&t1.id));
+    storage.request_pause_quest_run(&run.id, &pid).unwrap();
+    storage.resume_quest_run(&run.id, &pid).unwrap();
+
     let (_, a2, _) = storage
         .claim_task_attempt(&run.id, &tasks[0].id, &s1.id, None, None, false)
         .unwrap();
@@ -442,6 +447,12 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
     assert_eq!(eval_run.status, QuestRunStatus::AwaitingCompletion);
     let q_final = reopened.get_quest_scoped(&qid, &pid).unwrap().unwrap();
     assert_eq!(q_final.status, QuestStatus::AwaitingCompletion);
+
+    // Explicit user completion transitions both Quest and Run to Completed
+    let completed_run = reopened.complete_quest_run(&qid, &pid).unwrap();
+    assert_eq!(completed_run.status, QuestRunStatus::Completed);
+    let q_done = reopened.get_quest_scoped(&qid, &pid).unwrap().unwrap();
+    assert_eq!(q_done.status, QuestStatus::Completed);
 
     drop(reopened);
     let _ = std::fs::remove_file(&db_path);

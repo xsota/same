@@ -346,10 +346,7 @@ impl Storage {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found in run '{run_id}'"))?;
 
-        if !matches!(
-            task.status,
-            QuestTaskStatus::Ready | QuestTaskStatus::Interrupted
-        ) {
+        if task.status != QuestTaskStatus::Ready {
             bail!(
                 "Task '{}' is not claimable (status='{}')",
                 task.planned_task_id,
@@ -367,7 +364,7 @@ impl Storage {
 
         let in_flight: Vec<&QuestTaskRuntime> = all_tasks
             .iter()
-            .filter(|t| t.status.is_in_flight())
+            .filter(|t| t.active_attempt_id.is_some() || t.status.is_in_flight())
             .collect();
         if in_flight.iter().any(|t| !t.can_run_parallel) {
             bail!("Another non-parallel task is currently running in run '{run_id}'");
@@ -509,7 +506,45 @@ impl Storage {
         Ok((task, attempt, member))
     }
 
+    /// Releases a freshly claimed attempt back to `Ready` when the agent manager rejects
+    /// admission due to temporary capacity limits (so the task is deferred, not failed).
+    pub fn release_claimed_attempt_as_ready(&self, task_id: &str, attempt_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (active_aid, member_id, attempt_cnt): (Option<String>, String, i64) = tx
+            .query_row(
+                "SELECT active_attempt_id, assigned_party_member_id, attempt_count
+                 FROM quest_tasks WHERE id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
+        if active_aid.as_deref() != Some(attempt_id) {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        tx.execute("DELETE FROM task_attempts WHERE id = ?1", params![attempt_id])?;
+        tx.execute(
+            "UPDATE quest_tasks
+             SET status = 'ready', active_attempt_id = NULL,
+                 attempt_count = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![task_id, (attempt_cnt - 1).max(0), now],
+        )?;
+        tx.execute(
+            "UPDATE party_members
+             SET current_task_id = NULL, current_attempt_id = NULL, status = 'idle', updated_at = ?2
+             WHERE id = ?1",
+            params![member_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Looks up the currently active `(task, attempt)` bound to `session_id`, if any.
+    /// Uses `quest_tasks.active_attempt_id` as the source of truth so attempts that reported
+    /// `blocked` remain finalizable until their provider turn actually exits.
     pub fn get_active_attempt_for_session(
         &self,
         session_id: &str,
@@ -517,12 +552,13 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let attempt: Option<TaskAttempt> = conn
             .query_row(
-                "SELECT id, task_id, run_id, party_member_id, session_id, attempt_number,
-                        status, workdir_path, branch_name, commit_sha, result_summary,
-                        error, failure_kind, started_at, finished_at
-                 FROM task_attempts
-                 WHERE session_id = ?1 AND status IN ('running', 'completion_reported')
-                 ORDER BY started_at DESC LIMIT 1",
+                "SELECT a.id, a.task_id, a.run_id, a.party_member_id, a.session_id, a.attempt_number,
+                        a.status, a.workdir_path, a.branch_name, a.commit_sha, a.result_summary,
+                        a.error, a.failure_kind, a.started_at, a.finished_at
+                 FROM task_attempts a
+                 JOIN quest_tasks t ON t.active_attempt_id = a.id
+                 WHERE a.session_id = ?1
+                 ORDER BY a.started_at DESC LIMIT 1",
                 params![session_id],
                 row_to_task_attempt,
             )
@@ -1021,9 +1057,12 @@ impl Storage {
             }
         }
 
-        // Complete `Pausing -> Paused` transition only after all in-flight tasks have stopped.
+        // Complete `Pausing -> Paused` transition only after all active turns have stopped.
         if run.status == QuestRunStatus::Pausing {
-            let remaining_in_flight = all_tasks.iter().filter(|t| t.status.is_in_flight()).count();
+            let remaining_in_flight = all_tasks
+                .iter()
+                .filter(|t| t.active_attempt_id.is_some() || t.status.is_in_flight())
+                .count();
             if remaining_in_flight == 0 {
                 run.status = QuestRunStatus::Paused;
                 run.updated_at = now;
@@ -1094,7 +1133,7 @@ impl Storage {
             "SELECT DISTINCT a.session_id
              FROM task_attempts a
              JOIN quest_tasks t ON t.active_attempt_id = a.id
-             WHERE t.run_id = ?1 AND t.status IN ('running', 'completion_reported')",
+             WHERE t.run_id = ?1 AND t.active_attempt_id IS NOT NULL",
         )?;
         let active_sessions: Vec<String> = stmt
             .query_map(params![run_id], |r| r.get(0))?
@@ -1188,8 +1227,90 @@ impl Storage {
              WHERE run_id = ?1 AND status = 'paused'",
             params![run.id, now.to_rfc3339()],
         )?;
+        // Promote Interrupted tasks back to Ready on explicit user resume so they can be
+        // dispatched again (without auto-relaunching user-stopped tasks while Running).
+        tx.execute(
+            "UPDATE quest_tasks SET status = 'ready', updated_at = ?2
+             WHERE run_id = ?1 AND status = 'interrupted'",
+            params![run.id, now.to_rfc3339()],
+        )?;
         tx.commit()?;
         Ok(run)
+    }
+
+    /// Explicitly completes an `AwaitingCompletion` Quest and its latest Run on user approval.
+    pub fn complete_quest_run(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+    ) -> Result<QuestRun> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (proj_id, status_str): (String, String) = tx
+            .query_row(
+                "SELECT project_id, status FROM quests WHERE id = ?1",
+                params![quest_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+        if proj_id != expected_project_id {
+            bail!("Quest '{quest_id}' does not belong to the active project");
+        }
+        if QuestStatus::from_str(&status_str) != QuestStatus::AwaitingCompletion {
+            bail!(
+                "Quest '{quest_id}' cannot be completed from status '{}' (must be 'awaiting_completion')",
+                status_str
+            );
+        }
+        let mut run: QuestRun = tx
+            .query_row(
+                "SELECT id, quest_id, plan_id, plan_revision, status, base_commit,
+                        max_concurrency, max_retries, leader_summary, started_at, finished_at, updated_at
+                 FROM quest_runs WHERE quest_id = ?1
+                 ORDER BY started_at DESC LIMIT 1",
+                params![quest_id],
+                row_to_quest_run,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("No run found for quest '{quest_id}'"))?;
+        if run.status != QuestRunStatus::AwaitingCompletion {
+            bail!(
+                "Quest run '{}' is not awaiting completion (status='{}')",
+                run.id,
+                run.status.as_str()
+            );
+        }
+        let now = Utc::now();
+        run.status = QuestRunStatus::Completed;
+        run.finished_at = Some(now);
+        run.updated_at = now;
+        tx.execute(
+            "UPDATE quest_runs SET status = 'completed', finished_at = ?2, updated_at = ?2 WHERE id = ?1",
+            params![run.id, now.to_rfc3339()],
+        )?;
+        tx.execute(
+            "UPDATE quests SET status = 'completed', updated_at = ?2 WHERE id = ?1",
+            params![quest_id, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(run)
+    }
+
+    /// Resolves the `(quest_id, project_id)` currently led by `leader_session_id` directly from SQLite,
+    /// independent of which project is currently selected in the UI.
+    pub fn get_quest_by_leader_session(
+        &self,
+        leader_session_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project_id FROM quests WHERE leader_session_id = ?1 LIMIT 1",
+            params![leader_session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     /// Called once on application startup to safely recover any runs/tasks that were still
@@ -1215,13 +1336,13 @@ impl Storage {
         tx.execute(
             "UPDATE quest_tasks
              SET status = 'interrupted', active_attempt_id = NULL, updated_at = ?1
-             WHERE status IN ('running', 'completion_reported')",
+             WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
             params![now],
         )?;
         tx.execute(
             "UPDATE task_attempts
              SET status = 'interrupted', finished_at = COALESCE(finished_at, ?1)
-             WHERE status IN ('running', 'completion_reported')",
+             WHERE status IN ('running', 'completion_reported') OR finished_at IS NULL",
             params![now],
         )?;
         tx.execute(

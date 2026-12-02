@@ -25,6 +25,9 @@ pub(super) struct QuestUiState {
     pub run_tasks: Vec<QuestTaskRuntime>,
     pub run_attempts: Vec<TaskAttempt>,
     pub pending_leader_events: Vec<LeaderEvent>,
+    /// Leader event IDs currently in flight per leader session; only marked delivered in SQLite
+    /// after the corresponding Leader turn finishes with `Succeeded`.
+    pub in_flight_leader_events: HashMap<String, Vec<String>>,
     /// Editable per-plan copies of `party_members` keyed by `plan.id`, preserved across
     /// session switches until the plan is approved or superseded.
     pub draft_members_by_plan: HashMap<String, Vec<PlannedPartyMember>>,
@@ -48,6 +51,7 @@ impl QuestUiState {
             run_tasks: Vec::new(),
             run_attempts: Vec::new(),
             pending_leader_events: Vec::new(),
+            in_flight_leader_events: HashMap::new(),
             draft_members_by_plan: HashMap::new(),
             answering_question_id: None,
             question_answer_input,
@@ -899,6 +903,19 @@ impl SameAppView {
                                     )
                                 },
                             )
+                            .when(quest.status == QuestStatus::AwaitingCompletion, |el| {
+                                let qid_complete = quest.id.clone();
+                                el.child(
+                                    Button::new("quest-complete-run-btn")
+                                        .xsmall()
+                                        .primary()
+                                        .disabled(running || any_quest_session_running)
+                                        .label(t(lang, "✓ クエストを完了", "✓ Complete Quest"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.complete_quest_execution(&qid_complete, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("quest-handover-leader-btn")
                                     .xsmall()

@@ -1454,10 +1454,17 @@ impl Storage {
         }
 
         let now = Utc::now();
-        // Supersede any older approved plan without mutating its content.
+        // Supersede any older approved plan without mutating its content, and retire any
+        // old paused run tied to a previous plan revision so the replacement plan can start.
         tx.execute(
             "UPDATE quest_plans SET status = 'superseded', updated_at = ?2
              WHERE quest_id = ?1 AND status = 'approved' AND id != ?3",
+            params![quest_id, now.to_rfc3339(), plan.id],
+        )?;
+        tx.execute(
+            "UPDATE quest_runs
+             SET status = 'cancelled', finished_at = COALESCE(finished_at, ?2), updated_at = ?2
+             WHERE quest_id = ?1 AND status = 'paused' AND plan_id != ?3",
             params![quest_id, now.to_rfc3339(), plan.id],
         )?;
 

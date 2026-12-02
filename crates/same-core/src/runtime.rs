@@ -568,8 +568,10 @@ pub fn select_dispatchable_tasks(run: &QuestRun, tasks: &[QuestTaskRuntime]) -> 
         return Vec::new();
     }
 
-    let in_flight: Vec<&QuestTaskRuntime> =
-        tasks.iter().filter(|t| t.status.is_in_flight()).collect();
+    let in_flight: Vec<&QuestTaskRuntime> = tasks
+        .iter()
+        .filter(|t| t.active_attempt_id.is_some() || t.status.is_in_flight())
+        .collect();
 
     // If any currently running task is non-parallel, no additional tasks may start.
     if in_flight.iter().any(|t| !t.can_run_parallel) {
@@ -588,13 +590,11 @@ pub fn select_dispatchable_tasks(run: &QuestRun, tasks: &[QuestTaskRuntime]) -> 
     let mut selected = Vec::new();
     let mut running_count = in_flight.len();
 
-    // Eligible candidates: Ready or Interrupted (resumed after pause/restart),
-    // still within retry budget (attempt_count <= max_retries).
+    // Only `Ready` tasks are auto-dispatched. `Interrupted` tasks require an explicit
+    // `resume_quest_run` (or user retry) to move back to `Ready`, preventing user-stopped
+    // member turns from automatically relaunching.
     for task in tasks {
-        if !matches!(
-            task.status,
-            QuestTaskStatus::Ready | QuestTaskStatus::Interrupted
-        ) {
+        if task.status != QuestTaskStatus::Ready {
             continue;
         }
         if task.attempt_count > task.max_retries {

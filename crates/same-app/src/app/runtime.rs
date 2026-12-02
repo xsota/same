@@ -160,7 +160,31 @@ impl SameAppView {
         }
     }
 
-    /// Evaluates the DAG scheduler for `run_id` and dispatches all eligible `Ready` / `Interrupted`
+    /// Explicitly marks an `AwaitingCompletion` Quest and its latest Run as `Completed`
+    /// upon user confirmation.
+    pub(super) fn complete_quest_execution(&mut self, quest_id: &str, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        match self.storage.complete_quest_run(quest_id, &pid) {
+            Ok(_) => {
+                self.note(
+                    NoteKind::Success,
+                    t(lang, "クエストを完了しました", "Quest marked as Completed"),
+                );
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.note(NoteKind::Warning, format!("{err:#}"));
+                self.refresh_active_quest_state();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Evaluates the DAG scheduler for `run_id` and dispatches all eligible `Ready` tasks
     /// tasks up to concurrency and parallelism constraints.
     pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, _cx: &mut Context<Self>) {
         let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
@@ -277,16 +301,19 @@ impl SameAppView {
                         member.planned_member_id
                     );
                     let slug = unique_worktree_branch(repo, &base_slug);
-                    let base = current_branch(repo);
+                    let start_point = run
+                        .base_commit
+                        .clone()
+                        .or_else(|| current_branch(repo));
                     let wt_path = default_worktree_path(repo, &slug);
-                    match create_worktree(repo, &wt_path, &slug, base.as_deref()) {
+                    match create_worktree(repo, &wt_path, &slug, start_point.as_deref()) {
                         Ok(info) => {
                             let norm = simplify_path(&info.path.to_string_lossy());
                             let sw = SessionWorkdir {
                                 session_id: session_id.clone(),
                                 mode: WorkdirMode::Isolated,
                                 path: norm.clone(),
-                                base_branch: base,
+                                base_branch: start_point,
                                 branch_name: info.branch.clone(),
                                 is_worktree: true,
                                 created_at: Utc::now(),
@@ -296,12 +323,20 @@ impl SameAppView {
                             (norm, info.branch, true)
                         }
                         Err(err) => {
+                            // Never silently fall back to the shared checkout when Git isolation
+                            // fails; preserve user uncommitted changes and leave the task Ready.
                             self.logs.push(format!(
-                                "[quest-runtime] worktree creation failed for '{}', using shared dir: {err:#}",
-                                member.name
+                                "[quest-runtime] worktree isolation failed for '{}', deferring task '{}': {err:#}",
+                                member.name, task.planned_task_id
                             ));
-                            let norm = simplify_path(&project.workdir);
-                            (norm, current_branch(&project_dir), false)
+                            self.note(
+                                NoteKind::Warning,
+                                format!(
+                                    "worktree 作成に失敗したためタスク [{}] を保留しました: {err}",
+                                    task.planned_task_id
+                                ),
+                            );
+                            continue;
                         }
                     }
                 } else {
@@ -457,15 +492,30 @@ impl SameAppView {
                     AgentRunStatus::Failed,
                     Some(&err_str),
                 );
-                let kind = TaskFailureKind::classify_error(&err_str);
-                let _ = self.storage.finalize_task_turn(
-                    &claimed_task.id,
-                    &attempt.id,
-                    TurnFinishOutcome::Failed {
-                        kind,
-                        error: err_str,
-                    },
-                );
+                let lower = err_str.to_lowercase();
+                let is_capacity_rejection = lower.contains("concurrent")
+                    || lower.contains("capacity")
+                    || lower.contains("simultaneous")
+                    || lower.contains("already running")
+                    || lower.contains("max") && lower.contains("session");
+                if is_capacity_rejection {
+                    // Temporary admission limit: release attempt back to Ready so it dispatches
+                    // automatically once a concurrency slot frees up.
+                    let _ = self
+                        .storage
+                        .release_claimed_attempt_as_ready(&claimed_task.id, &attempt.id);
+                    break;
+                } else {
+                    let kind = TaskFailureKind::classify_error(&err_str);
+                    let _ = self.storage.finalize_task_turn(
+                        &claimed_task.id,
+                        &attempt.id,
+                        TurnFinishOutcome::Failed {
+                            kind,
+                            error: err_str,
+                        },
+                    );
+                }
             }
         }
     }
@@ -482,6 +532,8 @@ impl SameAppView {
         outcome: TurnFinishOutcome,
         cx: &mut Context<Self>,
     ) {
+        let succeeded = matches!(outcome, TurnFinishOutcome::Succeeded);
+
         // 1. Party Member attempt completion path
         if let Ok(Some((task, attempt))) = self.storage.get_active_attempt_for_session(session_id) {
             match self
@@ -504,18 +556,33 @@ impl SameAppView {
             return;
         }
 
-        // 2. Party Leader turn completion path: deliver any queued events accumulated while busy.
-        if let Some(quest) = self
-            .quests
-            .iter()
-            .find(|q| q.leader_session_id.as_deref() == Some(session_id))
-            .cloned()
+        // 2. Party Leader turn completion path: acknowledge delivered events ONLY on Succeeded,
+        //    and resolve Quest from SQLite so project switches never orphan pending events.
+        if let Some(in_flight_ids) = self.quest_ui.in_flight_leader_events.remove(session_id) {
+            if succeeded {
+                let _ = self.storage.mark_leader_events_delivered(&in_flight_ids);
+            }
+        }
+        if let Ok(Some((quest_id, project_id))) = self.storage.get_quest_by_leader_session(session_id)
         {
-            if let Ok(Some(run)) = self
-                .storage
-                .get_latest_quest_run(&quest.id, &quest.project_id)
-            {
-                self.deliver_pending_leader_events(&run.id, cx);
+            if let Ok(Some(run)) = self.storage.get_latest_quest_run(&quest_id, &project_id) {
+                if run.status == QuestRunStatus::Running {
+                    self.dispatch_ready_quest_tasks(&run.id, cx);
+                }
+                if succeeded {
+                    self.deliver_pending_leader_events(&run.id, cx);
+                }
+                self.refresh_active_quest_state();
+                return;
+            }
+        }
+
+        // 3. Any other session finishing frees a global concurrency slot: try dispatching
+        //    deferred Ready tasks on the currently viewed running Quest if any.
+        if let Some(ref run) = self.quest_ui.latest_run {
+            if run.status == QuestRunStatus::Running {
+                let rid = run.id.clone();
+                self.dispatch_ready_quest_tasks(&rid, cx);
                 self.refresh_active_quest_state();
             }
         }
@@ -545,7 +612,9 @@ impl SameAppView {
             return;
         };
         // Never start overlapping turns on the Party Leader; keep events queued until idle.
-        if self.is_session_running(&leader_sid) {
+        if self.is_session_running(&leader_sid)
+            || self.quest_ui.in_flight_leader_events.contains_key(&leader_sid)
+        {
             return;
         }
         let Some(project) = self
@@ -698,8 +767,11 @@ impl SameAppView {
 
         match start_res {
             Ok(()) => {
+                // Track in flight; only mark delivered in SQLite once this Leader turn succeeds.
                 let ids: Vec<String> = pending.into_iter().map(|e| e.id).collect();
-                let _ = self.storage.mark_leader_events_delivered(&ids);
+                self.quest_ui
+                    .in_flight_leader_events
+                    .insert(leader_sid, ids);
             }
             Err(err) => {
                 self.live_drafts.remove(&leader_sid);
