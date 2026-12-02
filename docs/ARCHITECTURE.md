@@ -5,31 +5,58 @@ SAME is structured as a modular Rust workspace with strict layer separation so t
 ## Layers
 
 1. **Presentation Layer (`same-app`)**
-   - Native GPU-accelerated desktop GUI built with `GPUI` + `gpui-component`.
+   - Native GPU-accelerated desktop GUI built with `GPUI` + `gpui-component` (bilingual Japanese/English UI).
    - Dedicated Provider Connection & Management screen (Antigravity, Claude Code, Codex, OpenCode, and Custom ACP agents).
    - Shows provider CLI installation and update status for the current execution environment, with manual checks, background notifications, update actions, and logs.
+   - **Quest Panel & Quest Board (`app/quest.rs`, `app/quest_board.rs`, `app/runtime.rs`)**:
+     - Surfaces high-priority user actions (open clarifying questions, pending plan/member approvals, awaiting completion, startup/quota recovery banners) in both the Chat Quest Panel and the full-screen Quest Board.
+     - Provides 5 operational Quest Board views (**Kanban** across 6 status columns, **DAG**, **Timeline**, **Artifacts**, **Party & Quota**), one-click session jump, live run/task/member interventions (Start/Pause/Resume/Cancel, Retry/Quota Recover, inline model/provider override preserving approved permissions, additional instructions to Leader or Members, worktree Folder/Merge confirmation), the **Quest Clear Confirmation View** (success criteria checklist, editable final report, unmerged worktree reminder, opt-in Project Memory extraction), and the **Selective Checkbox Quest Inheritance** creation modal.
    - Never blocks the GUI thread on agent I/O; communicates with the background Tokio runtime via async channels.
    - Adapts available controls based on each provider's `ProviderCapabilities`.
 
 2. **SAME Core (`same-core`)**
-   - Domain entities: `Workspace`, `Project`, `Quest`, `Session`, `Message`, `ToolCallRecord`, `ProviderConfig`, `ProviderSession`, `AgentRun`, `ContextCheckpoint`, `SessionWorkdir`.
+   - Domain entities (`models.rs`): `Workspace`, `Project`, `Quest`, `Session`, `Message`, `ToolCallRecord`, `ProviderConfig`, `ProviderSession`, `AgentRun`, `ContextCheckpoint`, `SessionWorkdir`.
+   - **Quest Lifecycle & Inheritance (`quest.rs`, `storage.rs`)**:
+     - Enforces legal Quest status transitions (`Clarifying` → `Planning` → `AwaitingApproval` → `Approved` → `Running` → `AwaitingCompletion` → `Completed`, plus `Paused` and `Archived`).
+     - Revisioned, immutable-when-approved `QuestPlan` (with `PlannedPartyMember` and acyclic `PlannedTask` DAG validation), structured `QuestQuestion` records, `PartyMemberProposalResult`, and `reject_quest_plan` (without mutating already-approved plans).
+     - Strict opt-in selective Quest inheritance (`QuestInheritableSnapshot`, `QuestInheritanceSelection`, `QuestInheritanceRequest`, `QuestInheritanceField`: `background`, `context`, `constraints`, `artifacts`, `decisions`, `unresolved_items`), sanitizing copied text, recording `parent_quest_id` / `inherited_fields`, and always starting child Quests in `Clarifying` without inheriting prior plan approvals or leader authority.
+   - **Dynamic Quest Runtime (`runtime.rs`, `storage_runtime.rs`)**:
+     - Manages `QuestRun`, `PartyMemberRuntime`, `QuestTaskRuntime`, `TaskAttempt`, `TaskArtifact`, `LeaderEvent`, and durable `MemberInstruction` records inside SQLite `IMMEDIATE` transactions.
+     - Supports dynamic task mutations within the approved plan and approved party roster (`add_runtime_task`, `update_runtime_task`, `reassign_runtime_task`, `cancel_runtime_task`, `retry_runtime_task`, `enqueue_member_instruction`) with strict acyclic DAG re-validation, stale-leader rejection, and pending-proposal guards.
+     - Supports mid-run member provider/model overrides (`override_party_member_model`) strictly preserving approved `approval_mode`, `role`, `skills`, and `constraints`.
+     - Provides structured completion reports (`QuestCompletionReport` with outcomes, artifacts, decisions, lessons learned, unresolved items, and verified criteria), safe startup recovery (`recover_interrupted_runs_detailed` pausing in-flight runs and marking interrupted tasks without burning retries), and quota exhaustion tracking/recovery (`TaskFailureKind::QuotaExhausted`, `record_quota_exceeded`, `recover_quota_exceeded_task`).
    - `ContextManager` (`context.rs`): Provider-agnostic structured context extraction, best-effort secret redaction, internal thinking exclusion, delta synchronization for resumed native sessions, and checkpoint compaction.
    - `worktree` (`worktree.rs`): Git worktree creation, listing, dirty-state protection, merging, and removal (graceful no-op in non-Git projects).
-   - `EventBus`: Broadcasts typed `SameEvent` notifications (streaming deltas, thinking chunks, tool calls, permission and user-input requests, provider session bindings, handoff fallbacks, session state changes) to UI and future orchestrators/plugins.
-   - `memory`: Project and Global memory storage, full-text search, revision history, proposal approval, and context assembly.
-   - `Storage`: Local SQLite persistence (`rusqlite` with bundled SQLite, versioned migrations) and TOML configuration.
+   - `EventBus`: Broadcasts typed `SameEvent` notifications (streaming deltas, thinking chunks, tool calls, permission and user-input requests, provider session bindings, handoff fallbacks, session state changes) to UI and orchestrators.
+   - `memory` & `consolidation` (`memory.rs`, `consolidation.rs`): Project and Global memory storage, SQLite FTS5 search, revision history, proposal approval, context assembly, and prompt/apply pipelines for `SessionExtracted`, `AiInferred`, and `QuestExtracted` consolidation (all persisted strictly as `Proposed` / `Pending` until explicitly approved by the user).
+   - `Storage`: Local SQLite persistence (`rusqlite` with bundled SQLite, versioned schema migrations) and TOML configuration.
 
 3. **Agent Runtime (`same-agent` & `same-acp`)**
-   - `same-acp`: Spec-compliant ACP v1 client over stdio (NDJSON JSON-RPC 2.0). Supports `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, model selection (`session/set_model`, or `session/set_config_option` when the agent exposes the model as a config option), `session/update` notifications, `session/request_permission`, `fs/read_text_file`, `fs/write_text_file`, `terminal/*`, and `spawn_read_only` for read-only sessions.
-   - `same-agent`: `AgentManager` and the provider adapters, enforcing per-session duplicate-run guards, optional global concurrency limits, Read Only restrictions, and automatic context-handoff fallback when native session resume fails. ACP agents go through `same-acp`. Claude Code (`claude.rs`) runs `claude -p` with `stream-json` on stdin and stdout and `--permission-prompt-tool stdio`; permission prompts, AskUserQuestion and ExitPlanMode arrive as `can_use_tool` control requests, and `set_permission_mode` / `interrupt` control requests switch the mode and stop a turn. Codex (`codex.rs`) drives `codex app-server` (`thread/start` / `thread/resume`, `turn/start` with the turn's approval policy, sandbox and collaboration mode, `turn/interrupt`) and answers command and file-change approvals and `request_user_input`. Both CLI and ACP pools release processes after 10 idle minutes; the next turn resumes the conversation. `permissions.rs` routes prompts and questions to the UI and applies the session's approval mode; `diff.rs` builds the diffs shown on edit approvals. `discovery.rs` asks each agent for its models and `quota.rs` (the Quota Adapter) for its plan limits (Claude Code `get_usage`, Codex `account/rateLimits/read`), each in a short-lived process without running a turn. `stats.rs` totals token usage per day and model from the CLIs' local history (Claude Code and Codex transcripts, `opencode stats`).
-
-   - `provider_updates`: Detects CLI installations, checks configured release feeds, selects supported update commands, and coordinates updates with session admission and idle process eviction.
+   - `same-acp`: Spec-compliant ACP v1 client over stdio (NDJSON JSON-RPC 2.0). Supports `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, model selection (`session/set_model`, or `session/set_config_option` when the agent exposes the model as a config option), `session/update` notifications, `session/request_permission`, `fs/read_text_file`, `fs/write_text_file`, `terminal/*`, `spawn_read_only` (allowing read-only inspection and SAME Native MCP gateway tools), and `spawn_no_tools_with_timeout` for isolated consolidation.
+   - `same-agent`: `AgentManager` and the provider adapters, enforcing per-session duplicate-run guards, optional global concurrency limits, Read Only restrictions, and automatic context-handoff fallback when native session resume fails. ACP agents go through `same-acp`. Claude Code (`claude.rs`) runs `claude -p` with `stream-json` on stdin and stdout and `--permission-prompt-tool stdio`; permission prompts, AskUserQuestion and ExitPlanMode arrive as `can_use_tool` control requests, and `set_permission_mode` / `interrupt` control requests switch the mode and stop a turn. Codex (`codex.rs`) drives `codex app-server` (`thread/start` / `thread/resume`, `turn/start` with the turn's approval policy, sandbox and collaboration mode, `turn/interrupt`) and answers command and file-change approvals and `request_user_input`. Both CLI and ACP pools release processes after 10 idle minutes; the next turn resumes the conversation.
+   - `consolidation.rs`: Isolated, tool-free, read-only one-shot runner supporting `consolidate_session`, `consolidate_project_memories`, and `consolidate_quest` across Claude Code, Codex, and ACP providers.
+   - `permissions.rs`, `diff.rs`, `discovery.rs`, `quota.rs`, `stats.rs`, `skills/`, and `provider_updates/`: Route approvals/questions, build edit diffs, discover models, inspect provider quotas without spending tokens, aggregate local CLI token stats, synchronize project/global skills, and coordinate CLI version checks and updates.
 
 4. **MCP Gateway (`same-mcp`)**
    - Centralized MCP management and stdio gateway (`same mcp serve --profile <id>`) built with `rmcp`, supporting both stdio and Streamable HTTP upstream servers.
    - Stores authentication tokens and multi-secret header/env bundles in the OS credential store (with split-entry manifests and a persistent SQLite cleanup outbox), keeping secrets out of plaintext config and exports.
-   - Exposes SAME Native MCP memory tools subject to project scope, permissions, and proposal approval.
+   - **SAME Native MCP Tools (`native.rs`)**: Enforces immutable server-side `NativeMcpPolicy` bindings (`project_id`, `quest_id`, `session_id`, `role`, `task_id`, `attempt_id`, `read_only`) persisted in SQLite so AI callers can never cross project boundaries, impersonate another session/attempt, or bypass approvals:
+     - **Memory tools**: `memory_list`, `memory_search`, `memory_get`, `memory_propose`, `memory_update_propose`.
+     - **Party Leader tools** (`NativeMcpRole::PartyLeader`, bound to `quest.leader_session_id`): `quest_get`, `quest_update_objective`, `quest_propose_plan`, `quest_request_input`, `quest_submit_evaluation`, `party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`, `party_propose_member`.
+     - **Party Member tools** (`NativeMcpRole::PartyMember`, bound to active `task_id` + `attempt_id`): `task_get`, `task_report_progress`, `task_complete`, `task_report_blocked`.
    - Resolves Global and Project server overrides, namespaces tools across upstreams, enforces per-tool permission rules, and locks down unapproved servers/tools in Read Only sessions.
+
+## Autonomy & Human in Control Boundaries
+
+| Action | Executor | Enforcement |
+| --- | --- | --- |
+| Dynamic task create / update / reassign / retry / cancel within approved roster & acyclic DAG | Party Leader (autonomous) or User | `same-mcp` + `same-core` (`verify_run_mutable_tx`, `resolve_approved_member_tx`, `validate_runtime_task_dag`) |
+| Queue additional instructions to approved Party Members | Party Leader (autonomous) or User | `same-mcp` (`party_send_message`) + `same-core` (`enqueue_member_instruction`) |
+| Change Quest objective / success criteria / constraints while Running or AwaitingCompletion | **User approval required** | `same-mcp` (`quest_update_objective`) records an open approval question instead of mutating; outside running, invalidates prior plan approval |
+| Approve execution plan / add new party member / change member permissions, role, skills, constraints | **User approval required** | `party_propose_member` & `quest_propose_plan` only create `Proposed` revisions; `approve_quest_plan` requires explicit user action |
+| Mark Quest Completed (Quest Clear) | **User approval required** | `quest_submit_evaluation` only moves to `AwaitingCompletion`; only user confirmation (`complete_quest_run_with_report`) marks `Completed` |
+| Activate Project Memory (`Proposed` → `Active`) | **User approval required** | All AI / session / Quest consolidation outputs are persisted strictly as `Proposed` / `Pending` until approved in Settings → Memory |
+| Merge isolated Git worktree or resume interrupted runs after restart | **User approval required** | Explicit merge confirmation with dirty-state checks; startup recovery pauses runs without auto-restarting |
 
 ## Local Data Locations
 
