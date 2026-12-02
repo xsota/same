@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 const MAX_SESSION_CONSOLIDATION_TOKENS: usize = 8_000;
 const MAX_EXISTING_MEMORIES_IN_PROMPT: usize = 100;
-const MAX_PROPOSALS_PER_RUN: usize = 12;
+const MAX_PROPOSALS_PER_RUN: usize = 64;
 
 /// Standard `same-memory-consolidation` System Skill template.
 pub fn same_memory_consolidation_system_skill_md() -> &'static str {

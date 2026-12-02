@@ -56,14 +56,17 @@ pub async fn consolidate_session(
         let pid = pid.clone();
         let sid = sid.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
+            let session = storage
+                .get_session(&sid)?
+                .ok_or_else(|| anyhow!("Session '{sid}' not found"))?;
+            if session.project_id != pid {
+                bail!("Session '{sid}' does not belong to project '{pid}'");
+            }
             let all_msgs = storage.list_messages(&sid)?;
-            let session = storage.get_session(&sid)?;
             // 1. Honor the session's persisted Fresh history cutoff first so pre-Fresh
             //    messages are NEVER disclosed during consolidation.
-            let post_fresh_slice: &[same_core::Message] = match session
-                .as_ref()
-                .and_then(|s| s.handoff_cutoff_message_id.as_deref())
-            {
+            let post_fresh_slice: &[same_core::Message] =
+                match session.handoff_cutoff_message_id.as_deref() {
                 Some(cutoff_id) => match all_msgs.iter().position(|m| m.id == cutoff_id) {
                     Some(pos) => &all_msgs[pos + 1..],
                     None => &all_msgs,
@@ -432,12 +435,12 @@ async fn run_claude_oneshot(
     }
     let out = child.wait_with_output().await?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() && stdout.is_empty() {
+    if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(
             "Claude CLI consolidation failed ({}): {}",
             out.status.code().unwrap_or(-1),
-            stderr
+            if stderr.is_empty() { &stdout } else { &stderr }
         );
     }
     Ok(stdout)
@@ -483,12 +486,12 @@ async fn run_codex_oneshot(
     }
     let out = child.wait_with_output().await?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() && stdout.is_empty() {
+    if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(
             "Codex CLI consolidation failed ({}): {}",
             out.status.code().unwrap_or(-1),
-            stderr
+            if stderr.is_empty() { &stdout } else { &stderr }
         );
     }
     Ok(stdout)
@@ -502,24 +505,18 @@ async fn run_acp_oneshot(
     prompt: &str,
 ) -> Result<String> {
     let deadline = tokio::time::Instant::now() + CONSOLIDATION_TIMEOUT;
-    let (client, mut rx) = tokio::time::timeout_at(
-        deadline,
-        AcpClient::spawn_read_only(AcpClientConfig {
+    let (client, mut rx) = AcpClient::spawn_no_tools_with_timeout(
+        AcpClientConfig {
             command: provider.command.clone(),
             args: provider.args.clone(),
             env: provider.env.clone(),
             cwd: cwd.to_path_buf(),
             auto_approve: false,
             target: target.clone(),
-        }),
+        },
+        CONSOLIDATION_TIMEOUT,
     )
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "Memory consolidation timed out after {}s during ACP initialization",
-            CONSOLIDATION_TIMEOUT.as_secs()
-        )
-    })??;
+    .await?;
 
     let session = match tokio::time::timeout_at(deadline, client.new_session(cwd)).await {
         Ok(Ok(s)) => s,
@@ -581,12 +578,8 @@ async fn run_acp_oneshot(
             Ok(text.trim().to_string())
         }
         Ok(Err(e)) => {
-            let text = collector.await.unwrap_or_default();
-            if text.trim().is_empty() {
-                Err(e)
-            } else {
-                Ok(text.trim().to_string())
-            }
+            collector.abort();
+            Err(e)
         }
         Err(_) => {
             collector.abort();

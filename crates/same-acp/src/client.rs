@@ -101,12 +101,19 @@ fn is_transcript_update(update: &SessionUpdate) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientToolPolicy {
+    Full,
+    ReadOnly,
+    NoTools,
+}
+
 impl AcpClient {
     pub async fn spawn(
         config: AcpClientConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>)> {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(config.auto_approve));
-        Self::spawn_inner(config, flag, false).await
+        Self::spawn_inner(config, flag, ClientToolPolicy::Full, None).await
     }
 
     /// Spawns an ACP client restricted to read-only operations: does not
@@ -116,7 +123,18 @@ impl AcpClient {
         config: AcpClientConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>)> {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Self::spawn_inner(config, flag, true).await
+        Self::spawn_inner(config, flag, ClientToolPolicy::ReadOnly, None).await
+    }
+
+    /// Spawns an ACP client with ALL client tools disabled (no `readTextFile`,
+    /// `writeTextFile`, `terminal`, or permissions) and bounds `initialize`
+    /// with `init_timeout`, shutting down the child cleanly if it stalls.
+    pub async fn spawn_no_tools_with_timeout(
+        config: AcpClientConfig,
+        init_timeout: std::time::Duration,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>)> {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Self::spawn_inner(config, flag, ClientToolPolicy::NoTools, Some(init_timeout)).await
     }
 
     /// Spawns an ACP client whose permission policy is read live from
@@ -125,13 +143,14 @@ impl AcpClient {
         config: AcpClientConfig,
         auto_approve_flag: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>)> {
-        Self::spawn_inner(config, auto_approve_flag, false).await
+        Self::spawn_inner(config, auto_approve_flag, ClientToolPolicy::Full, None).await
     }
 
     async fn spawn_inner(
         config: AcpClientConfig,
         auto_approve_flag: Arc<std::sync::atomic::AtomicBool>,
-        read_only: bool,
+        tool_policy: ClientToolPolicy,
+        init_timeout: Option<std::time::Duration>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>)> {
         let mut cmd = build_command(
             &config.target,
@@ -287,7 +306,7 @@ impl AcpClient {
                                 &base_cwd,
                                 &target,
                                 auto_approve,
-                                read_only,
+                                tool_policy,
                                 terminals,
                                 event_tx,
                             )
@@ -331,27 +350,46 @@ impl AcpClient {
             },
         };
 
-        let init_val = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": {
-                            "readTextFile": true,
-                            "writeTextFile": !read_only
-                        },
-                        "terminal": !read_only
+        let allow_read_file = tool_policy != ClientToolPolicy::NoTools;
+        let allow_write_and_term = tool_policy == ClientToolPolicy::Full;
+        let init_fut = client.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {
+                        "readTextFile": allow_read_file,
+                        "writeTextFile": allow_write_and_term
                     },
-                    "clientInfo": {
-                        "name": "same",
-                        "title": "SAME",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
-            )
-            .await
-            .context("ACP initialize failed")?;
+                    "terminal": allow_write_and_term
+                },
+                "clientInfo": {
+                    "name": "same",
+                    "title": "SAME",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        );
+        let init_val = match init_timeout {
+            Some(dur) => match tokio::time::timeout(dur, init_fut).await {
+                Ok(Ok(val)) => val,
+                Ok(Err(err)) => {
+                    client.shutdown().await;
+                    return Err(err).context("ACP initialize failed");
+                }
+                Err(_) => {
+                    client.shutdown().await;
+                    return Err(anyhow!("ACP initialize timed out after {}s", dur.as_secs()));
+                }
+            },
+            None => match init_fut.await {
+                Ok(val) => val,
+                Err(err) => {
+                    client.shutdown().await;
+                    return Err(err).context("ACP initialize failed");
+                }
+            },
+        };
 
         client.init_result = serde_json::from_value(init_val).unwrap_or(InitializeResult {
             protocol_version: json!(1),
@@ -640,10 +678,12 @@ async fn handle_agent_request(
     base_cwd: &Path,
     target: &ExecTarget,
     auto_approve: bool,
-    read_only: bool,
+    tool_policy: ClientToolPolicy,
     terminals: Arc<Mutex<HashMap<String, ManagedTerminal>>>,
     event_tx: mpsc::UnboundedSender<AcpEvent>,
 ) -> JsonRpcResponse {
+    let read_only = tool_policy != ClientToolPolicy::Full;
+    let no_tools = tool_policy == ClientToolPolicy::NoTools;
     let result = match method {
         "session/request_permission" if read_only => Ok(json!({
             "outcome": { "outcome": "cancelled" }
@@ -651,6 +691,10 @@ async fn handle_agent_request(
         "session/request_permission" => {
             handle_permission_request(params, auto_approve, event_tx).await
         }
+        "fs/read_text_file" if no_tools => Err((
+            -32601,
+            "fs/read_text_file is disabled in tool-free mode".to_string(),
+        )),
         "fs/read_text_file" => handle_read_text_file(params, base_cwd, target).await,
         "fs/write_text_file" if read_only => Err((
             -32601,
