@@ -442,6 +442,7 @@ pub fn validate_quest_status_transition(from: QuestStatus, to: QuestStatus) -> R
                 | QuestStatus::Planning
                 | QuestStatus::AwaitingApproval
                 | QuestStatus::Approved
+                | QuestStatus::Running
                 | QuestStatus::Active
                 | QuestStatus::Archived
         ),

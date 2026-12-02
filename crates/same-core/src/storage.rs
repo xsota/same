@@ -1097,6 +1097,17 @@ impl Storage {
                     "Cannot start quest '{quest_id}': attached plan '{approved_plan_id}' is not approved"
                 );
             }
+            let pending_proposals: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM quest_plans
+                 WHERE quest_id = ?1 AND status IN ('draft', 'proposed')",
+                params![quest_id],
+                |r| r.get(0),
+            )?;
+            if pending_proposals > 0 {
+                anyhow::bail!(
+                    "Cannot start or resume quest '{quest_id}': a pending replacement plan awaits approval"
+                );
+            }
         }
         let now = Utc::now();
         quest.status = next_status;

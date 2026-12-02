@@ -4694,13 +4694,15 @@ impl SameAppView {
         };
 
         // Load the Quest attached to this session (if any) directly from SQLite so handover
-        // and MCP updates are always authoritative.
-        let session_quest = session.quest_id.as_deref().and_then(|qid| {
-            self.storage
-                .get_quest_scoped(qid, &project.id)
-                .ok()
-                .flatten()
-        });
+        // and MCP updates are always authoritative. Fail closed if a quest_id is attached
+        // but cannot be loaded.
+        let (session_quest, quest_lookup_failed) = match session.quest_id.as_deref() {
+            Some(qid) => match self.storage.get_quest_scoped(qid, &project.id) {
+                Ok(Some(q)) => (Some(q), false),
+                Ok(None) | Err(_) => (None, true),
+            },
+            None => (None, false),
+        };
         let active_leader_quest = session_quest
             .as_ref()
             .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
@@ -4883,21 +4885,28 @@ impl SameAppView {
         }
 
         // Lock workspace writes and external MCP mutations whenever:
+        // - an attached Quest could not be resolved (fail closed), OR
         // - the session is a former/non-leader session on a leader-managed Quest, OR
         // - the Quest is in a planning/pre-execution status (Clarifying, Planning, AwaitingApproval,
-        //   or Approved — actual party execution starts in Phase 4 when transitioning to Running).
-        // Keeping Approved turns read-only also ensures proposing a replacement plan mid-turn
-        // never leaves write permissions active while the replacement awaits approval.
-        let quest_write_gate = session_quest.as_ref().is_some_and(|q| {
-            is_former_leader
-                || matches!(
-                    q.status,
-                    same_core::QuestStatus::Clarifying
-                        | same_core::QuestStatus::Planning
-                        | same_core::QuestStatus::AwaitingApproval
-                        | same_core::QuestStatus::Approved
-                )
-        });
+        //   Approved), OR a leader-managed Quest is in Active/Paused where proposing a plan
+        //   would move it back to AwaitingApproval mid-turn.
+        // Legacy quests without a leader (`leader_session_id == None` & `Active`) keep normal behavior.
+        let quest_write_gate = quest_lookup_failed
+            || session_quest.as_ref().is_some_and(|q| {
+                is_former_leader
+                    || matches!(
+                        q.status,
+                        same_core::QuestStatus::Clarifying
+                            | same_core::QuestStatus::Planning
+                            | same_core::QuestStatus::AwaitingApproval
+                            | same_core::QuestStatus::Approved
+                    )
+                    || (q.leader_session_id.is_some()
+                        && matches!(
+                            q.status,
+                            same_core::QuestStatus::Active | same_core::QuestStatus::Paused
+                        ))
+            });
         let mode = if read_only || quest_write_gate {
             ApprovalMode::Plan
         } else {

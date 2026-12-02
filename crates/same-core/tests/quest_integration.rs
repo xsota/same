@@ -358,6 +358,13 @@ fn quest_invalid_status_transitions_are_rejected() {
             },
         )
         .is_err());
+    // Paused execution can resume directly on its unchanged approved plan
+    assert!(storage
+        .transition_quest_status(&quest.id, &pid, QuestStatus::Paused)
+        .is_ok());
+    assert!(storage
+        .transition_quest_status(&quest.id, &pid, QuestStatus::Running)
+        .is_ok());
     assert!(storage
         .transition_quest_status(&quest.id, &pid, QuestStatus::AwaitingCompletion)
         .is_ok());
