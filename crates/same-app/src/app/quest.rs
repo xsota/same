@@ -403,6 +403,13 @@ impl SameAppView {
                             "Created Quest with inherited conversation context",
                         ),
                     );
+                    let kickoff = t(
+                        lang,
+                        "引き継いだ会話コンテキストをもとに、このクエストの目的・成功条件・制約を整理し、必要な確認事項があれば質問するか、十分な情報が揃っていれば実行計画案（quest_propose_plan）を作成してください。",
+                        "Based on the inherited conversation context, clarify the Quest objective, success criteria, and constraints. Ask structured questions if critical information is missing, or propose an execution plan (quest_propose_plan) if you have enough information.",
+                    )
+                    .to_string();
+                    self.send_automated_prompt(kickoff, window, cx);
                 } else {
                     let _ = self.storage.delete_quest(&quest.id);
                     self.refresh_active_quest_state();

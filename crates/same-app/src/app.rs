@@ -2696,6 +2696,33 @@ impl SameAppView {
                     self.new_quest_goal
                         .update(cx, |i, cx| i.set_value("", window, cx));
                     self.quest_ui.expanded = true;
+                    let lang = self.config.language;
+                    let kickoff = if goal.is_empty() {
+                        format!(
+                            "{}: {}\n{}",
+                            t(lang, "クエスト", "Quest"),
+                            title,
+                            t(
+                                lang,
+                                "このクエストの目的・成功条件・制約を整理し、必要な確認事項があれば質問するか、十分な情報が揃っていれば実行計画案（quest_propose_plan）を作成してください。",
+                                "Clarify the objective, success criteria, and constraints for this Quest. Ask structured questions if critical information is missing, or propose an execution plan (quest_propose_plan) if you have enough information."
+                            )
+                        )
+                    } else {
+                        format!(
+                            "{}: {}\n{}: {}\n{}",
+                            t(lang, "クエスト", "Quest"),
+                            title,
+                            t(lang, "目的", "Goal"),
+                            goal,
+                            t(
+                                lang,
+                                "この内容をもとに目的・成功条件・制約を整理し、必要な確認事項があれば質問するか、十分な情報が揃っていれば実行計画案（quest_propose_plan）を作成してください。",
+                                "Based on this goal, clarify the objective, success criteria, and constraints. Ask structured questions if critical information is missing, or propose an execution plan (quest_propose_plan) if you have enough information."
+                            )
+                        )
+                    };
+                    self.send_automated_prompt(kickoff, window, cx);
                 } else {
                     let _ = self.storage.delete_quest(&q.id);
                     self.refresh_active_quest_state();
@@ -4442,7 +4469,6 @@ impl SameAppView {
     }
 
     fn send_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lang = self.config.language;
         let text = self.prompt_input.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() && self.selected_prompt_skills.is_empty()
         {
@@ -4452,6 +4478,30 @@ impl SameAppView {
         if !text.is_empty() && self.try_model_command(&text, window, cx) {
             return;
         }
+        self.send_prompt_inner(text, true, window, cx);
+    }
+
+    pub(super) fn send_automated_prompt(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.send_prompt_inner(trimmed, false, window, cx);
+    }
+
+    fn send_prompt_inner(
+        &mut self,
+        text: String,
+        from_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
         let Some(project) = self.current_project().cloned() else {
             self.note(
                 NoteKind::Warning,
@@ -4509,15 +4559,20 @@ impl SameAppView {
             return;
         }
 
-        self.prompt_input.update(cx, |ta, cx| {
-            ta.set_value("", window, cx);
-        });
-        self.prompt_empty = true;
-        self.prompt_is_command = false;
-        self.prompt_is_skill_mention = false;
-        let attachments = std::mem::take(&mut self.attachments);
-        let picked_skills = std::mem::take(&mut self.selected_prompt_skills);
-        self.pasted_attachments.clear();
+        let (attachments, picked_skills) = if from_composer {
+            self.prompt_input.update(cx, |ta, cx| {
+                ta.set_value("", window, cx);
+            });
+            self.prompt_empty = true;
+            self.prompt_is_command = false;
+            self.prompt_is_skill_mention = false;
+            let attachments = std::mem::take(&mut self.attachments);
+            let picked_skills = std::mem::take(&mut self.selected_prompt_skills);
+            self.pasted_attachments.clear();
+            (attachments, picked_skills)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let attachment_names: Vec<String> =
             attachments.iter().map(|p| attachment_name(p)).collect();
 
