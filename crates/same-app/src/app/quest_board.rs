@@ -1884,18 +1884,6 @@ impl SameAppView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded_full()
-                                    .bg(accent().opacity(0.18))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .child("🦈"),
-                            )
-                            .child(
-                                div()
                                     .v_flex()
                                     .min_w_0()
                                     .child(
@@ -2745,9 +2733,9 @@ impl SameAppView {
                                     .when(self.quest_board_ui.leader_pane_open, |b| b.primary())
                                     .when(!self.quest_board_ui.leader_pane_open, |b| b.outline())
                                     .label(if self.quest_board_ui.leader_pane_open {
-                                        t(lang, "🦈 Leader ▸", "🦈 Leader ▸")
+                                        "Leader ▸"
                                     } else {
-                                        t(lang, "🦈 Leader ◂", "🦈 Leader ◂")
+                                        "Leader ◂"
                                     })
                                     .tooltip(t(
                                         lang,
@@ -3036,10 +3024,10 @@ impl SameAppView {
                     .text_color(accent_text())
                     .child(match lang {
                         Language::Ja => format!(
-                            "🦈 Party Leader がメンバーの権限要求（{triaging_count} 件）を一次確認中です…"
+                            "Party Leader がメンバーの権限要求（{triaging_count} 件）を一次確認中です…"
                         ),
                         Language::En => format!(
-                            "🦈 Party Leader is triaging {triaging_count} member permission request(s)…"
+                            "Party Leader is triaging {triaging_count} member permission request(s)…"
                         ),
                     })
                     .into_any_element(),
@@ -4670,7 +4658,6 @@ impl SameAppView {
                                     );
                                     cx.notify();
                                 }))
-                                .child(div().text_xs().child("🦈"))
                                 .child(
                                     div()
                                         .w(px(7.0))
@@ -4737,7 +4724,6 @@ impl SameAppView {
                                         }
                                         cx.notify();
                                     }))
-                                    .child(div().text_xs().child("🦈"))
                                     .child(
                                         div()
                                             .w(px(7.0))
@@ -4767,7 +4753,6 @@ impl SameAppView {
                                     .bg(theme.background)
                                     .border_1()
                                     .border_color(theme.border)
-                                    .child(div().text_xs().child("🦈"))
                                     .child(
                                         div()
                                             .text_xs()
@@ -6131,18 +6116,6 @@ impl SameAppView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded(px(8.0))
-                                    .bg(accent().opacity(0.18))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_base()
-                                    .child("🦈"),
-                            )
-                            .child(
-                                div()
                                     .v_flex()
                                     .gap_0p5()
                                     .min_w_0()
@@ -6394,7 +6367,6 @@ impl SameAppView {
                                     .gap_2()
                                     .flex_wrap()
                                     .min_w_0()
-                                    .child(div().text_xs().child("🦈"))
                                     .child(
                                         div()
                                             .text_xs()
