@@ -187,19 +187,21 @@ fn set_mode_request(mode: &str) -> (String, Value) {
 }
 
 /// What a process must have been started with to be reused for a turn:
-/// model and effort are launch flags.
+/// model, effort, and read-only enforcement are launch flags.
+#[allow(clippy::too_many_arguments)]
 fn claude_fingerprint(
     provider: &ProviderConfig,
     model: Option<&str>,
     effort: Option<&str>,
     cwd: &Path,
     target: &ExecTarget,
+    read_only: bool,
     skill_args: &[String],
     skill_hash: &str,
     mcp_hash: &str,
 ) -> String {
     format!(
-        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{}",
+        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}",
         provider.command,
         provider.args,
         provider.env,
@@ -207,6 +209,7 @@ fn claude_fingerprint(
         target,
         model.unwrap_or(""),
         effort.unwrap_or(""),
+        read_only,
         skill_args,
         skill_hash,
         mcp_hash,
@@ -229,6 +232,7 @@ pub(crate) struct ClaudeTurn<'a> {
     pub target: &'a ExecTarget,
     pub prompt: &'a str,
     pub fallback_handoff_prompt: Option<&'a str>,
+    pub read_only: bool,
     pub skill_args: &'a [String],
     pub skill_hash: &'a str,
     pub mcp_args: &'a [String],
@@ -249,6 +253,7 @@ pub(crate) async fn run_claude_turn(
         t.effort,
         t.cwd,
         t.target,
+        t.read_only,
         t.skill_args,
         t.skill_hash,
         t.mcp_hash,
@@ -348,7 +353,12 @@ async fn spawn_claude(
     resume: Option<&str>,
     fingerprint: &str,
 ) -> Result<ClaudeProcess> {
-    let mode = claude_permission_mode(t.gate.mode(t.session_id));
+    let effective_mode = if t.read_only {
+        ApprovalMode::Plan
+    } else {
+        t.gate.mode(t.session_id)
+    };
+    let mode = claude_permission_mode(effective_mode);
     let mut args = ArgList::new(&t.provider.args);
     args.arg("-p")
         .arg("--input-format")
@@ -357,12 +367,14 @@ async fn spawn_claude(
         .arg("stream-json")
         .arg("--verbose")
         .arg("--permission-prompt-tool")
-        .arg("stdio")
+        .arg("stdio");
+    if !t.read_only {
         // Lets the session switch to full access later without a restart;
-        // the mode below decides whether it is on.
-        .arg("--allow-dangerously-skip-permissions")
-        .arg("--permission-mode")
-        .arg(mode);
+        // the mode below decides whether it is on. Omitted in Read Only mode so
+        // the process can never elevate to bypassPermissions.
+        args.arg("--allow-dangerously-skip-permissions");
+    }
+    args.arg("--permission-mode").arg(mode);
     if let Some(m) = t.model.filter(|s| !s.trim().is_empty()) {
         args.arg("--model").arg(m);
     }
@@ -421,7 +433,11 @@ async fn run_turn_on(
     }
     let stdin = process.proc.stdin.clone();
 
-    let wanted = claude_permission_mode(t.gate.mode(session_id));
+    let wanted = claude_permission_mode(if t.read_only {
+        ApprovalMode::Plan
+    } else {
+        t.gate.mode(session_id)
+    });
     let needs_mode_sync = *process.mode.lock().unwrap() != wanted
         || !process.pending_modes.lock().unwrap().is_empty();
     if needs_mode_sync {
@@ -554,12 +570,14 @@ async fn run_turn_on(
                                     rid,
                                     val.get("request").unwrap_or(&Value::Null),
                                     None,
+                                    t.read_only,
                                 );
                                 write_json_line(&stdin, &reply).await?;
                             }
                         } else if let Some((rid, handle)) = spawn_claude_control_request(
                             &val,
                             session_id,
+                            t.read_only,
                             t.gate,
                             &stdin,
                             &state.denied,
@@ -673,13 +691,26 @@ fn spawn_reply(tasks: &mut PromptTasks, stdin: &SharedStdin, reply: Value) {
     });
 }
 
+/// Text Claude sees when a file-editing tool is blocked in Read Only mode.
+const CLAUDE_READ_ONLY_EDIT_DENY_MESSAGE: &str =
+    "File edits are disabled in Read Only mode. Delegate edits to an approved Party Member instead.";
+
+/// Text Claude sees when attempting to leave plan mode in Read Only mode.
+const CLAUDE_READ_ONLY_EXIT_PLAN_DENY_MESSAGE: &str =
+    "Cannot exit plan mode because this session is locked to Read Only mode.";
+
 /// Answers a control request from Claude Code. `can_use_tool` asks the user
 /// in a background task (returned so it can be aborted): questions go to a
 /// question card, a proposed plan to a plan card, anything else to an
-/// approval prompt. Other requests get an error response right away.
+/// approval prompt. In `read_only` mode, file edits and plan-mode exits are
+/// auto-denied while command execution (`Bash`) asks the user for single-use
+/// approval only (no `allow_session` / `allow_always` rule persistence).
+/// Other requests get an error response right away.
+#[allow(clippy::too_many_arguments)]
 fn spawn_claude_control_request(
     val: &Value,
     session_id: &str,
+    read_only: bool,
     gate: &PermissionGate,
     stdin: &SharedStdin,
     denied: &DeniedTools,
@@ -702,7 +733,9 @@ fn spawn_claude_control_request(
         return None;
     }
 
-    if request.get("tool_name").and_then(Value::as_str) == Some("ExitPlanMode") {
+    let tool_name = request.get("tool_name").and_then(Value::as_str);
+
+    if tool_name == Some("ExitPlanMode") {
         let plan = request
             .pointer("/input/plan")
             .and_then(Value::as_str)
@@ -721,11 +754,31 @@ fn spawn_claude_control_request(
             spawn_reply(tasks, stdin, reply);
             return None;
         }
+        if read_only {
+            let reply = claude_success(
+                &request_id,
+                json!({"behavior": "deny", "message": CLAUDE_READ_ONLY_EXIT_PLAN_DENY_MESSAGE}),
+            );
+            spawn_reply(tasks, stdin, reply);
+            return None;
+        }
         // No inline plan text (e.g. written to a file): fall through to
         // a normal approval prompt so the user can still review/decide.
     }
 
-    match request.get("tool_name").and_then(Value::as_str) {
+    if read_only && tool_name.is_some_and(diff::is_claude_edit_tool) {
+        if let Some(id) = request.get("tool_use_id").and_then(Value::as_str) {
+            denied.lock().unwrap().insert(id.to_string());
+        }
+        let reply = claude_success(
+            &request_id,
+            json!({"behavior": "deny", "message": CLAUDE_READ_ONLY_EDIT_DENY_MESSAGE}),
+        );
+        spawn_reply(tasks, stdin, reply);
+        return None;
+    }
+
+    match tool_name {
         Some("AskUserQuestion") => {
             let gate = gate.clone();
             let sid = session_id.to_string();
@@ -751,8 +804,11 @@ fn spawn_claude_control_request(
             let rid = request_id.clone();
             let stdin = stdin.clone();
             let handle = tasks.spawn(async move {
-                let choice = gate.ask(&sid, claude_permission_prompt(&request)).await;
-                let reply = claude_permission_response(&rid, &request, choice.as_deref());
+                let choice = gate
+                    .ask(&sid, claude_permission_prompt(&request, read_only))
+                    .await;
+                let reply =
+                    claude_permission_response(&rid, &request, choice.as_deref(), read_only);
                 if reply
                     .pointer("/response/response/behavior")
                     .and_then(Value::as_str)
@@ -862,8 +918,10 @@ fn claude_answers_response(
     })
 }
 
-/// The approval prompt for a `can_use_tool` request.
-fn claude_permission_prompt(request: &Value) -> ApprovalPrompt {
+/// The approval prompt for a `can_use_tool` request. In `read_only` mode,
+/// persistent rule suggestions (`allow_session` / `allow_always`) are withheld
+/// so user confirmation only grants single-use execution.
+fn claude_permission_prompt(request: &Value, read_only: bool) -> ApprovalPrompt {
     let tool_name = request
         .get("tool_name")
         .and_then(Value::as_str)
@@ -913,26 +971,28 @@ fn claude_permission_prompt(request: &Value) -> ApprovalPrompt {
         description.push_str("replace_all: true (replaces all occurrences in the file)");
     }
     let mut options = vec![permissions::option("allow", "Allow", "allow_once")];
-    let rule_suggestions = claude_rule_suggestions(request);
-    if !rule_suggestions.is_empty() {
-        let summary = format_claude_rule_suggestions(&rule_suggestions);
-        if !summary.is_empty() {
-            if !description.is_empty() {
-                description.push_str("\n\n");
+    if !read_only {
+        let rule_suggestions = claude_rule_suggestions(request);
+        if !rule_suggestions.is_empty() {
+            let summary = format_claude_rule_suggestions(&rule_suggestions);
+            if !summary.is_empty() {
+                if !description.is_empty() {
+                    description.push_str("\n\n");
+                }
+                description.push_str("Always allow rules:\n");
+                description.push_str(&summary);
             }
-            description.push_str("Always allow rules:\n");
-            description.push_str(&summary);
+            options.push(permissions::option(
+                "allow_session",
+                "Allow for this session",
+                "allow_always",
+            ));
+            options.push(permissions::option(
+                "allow_always",
+                "Always allow",
+                "allow_always",
+            ));
         }
-        options.push(permissions::option(
-            "allow_session",
-            "Allow for this session",
-            "allow_always",
-        ));
-        options.push(permissions::option(
-            "allow_always",
-            "Always allow",
-            "allow_always",
-        ));
     }
     options.push(permissions::option("deny", "Deny", "reject_once"));
     ApprovalPrompt {
@@ -999,17 +1059,23 @@ fn format_claude_rule_suggestions(suggestions: &[Value]) -> String {
 
 /// The control response for a `can_use_tool` request. `choice` is the
 /// selected option id; `None` (stopped or dismissed) denies and interrupts.
-fn claude_permission_response(request_id: &str, request: &Value, choice: Option<&str>) -> Value {
+/// In `read_only` mode, persistent `updatedPermissions` are never emitted.
+fn claude_permission_response(
+    request_id: &str,
+    request: &Value,
+    choice: Option<&str>,
+    read_only: bool,
+) -> Value {
     let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
     let decision = match choice {
         Some("allow") => json!({"behavior": "allow", "updatedInput": input}),
-        Some("allow_always") => json!({
+        Some("allow_always") if !read_only => json!({
             "behavior": "allow",
             "updatedInput": input,
             "updatedPermissions": claude_rule_suggestions(request),
         }),
         // The same rules, kept only while this Claude Code process runs.
-        Some("allow_session") => json!({
+        Some("allow_session") if !read_only => json!({
             "behavior": "allow",
             "updatedInput": input,
             "updatedPermissions": claude_rule_suggestions(request)
@@ -1297,7 +1363,7 @@ mod tests {
             ],
             "tool_use_id": "toolu_1"
         });
-        let prompt = claude_permission_prompt(&request);
+        let prompt = claude_permission_prompt(&request, false);
         assert_eq!(prompt.title, "Bash touch a.txt");
         assert_eq!(prompt.tool_call_id.as_deref(), Some("toolu_1"));
         let ids: Vec<&str> = prompt.options.iter().map(|o| o.id.as_str()).collect();
@@ -1305,7 +1371,7 @@ mod tests {
         assert!(prompt.diff.is_none());
         assert_eq!(prompt.auto, AutoAllow::Never);
 
-        let allow = claude_permission_response("r1", &request, Some("allow"));
+        let allow = claude_permission_response("r1", &request, Some("allow"), false);
         assert_eq!(allow["type"], "control_response");
         assert_eq!(allow["response"]["request_id"], "r1");
         assert_eq!(allow["response"]["response"]["behavior"], "allow");
@@ -1314,7 +1380,7 @@ mod tests {
             "touch a.txt"
         );
 
-        let always = claude_permission_response("r1", &request, Some("allow_always"));
+        let always = claude_permission_response("r1", &request, Some("allow_always"), false);
         let updates = always["response"]["response"]["updatedPermissions"]
             .as_array()
             .unwrap();
@@ -1322,29 +1388,157 @@ mod tests {
         assert_eq!(updates[0]["type"], "addRules");
         assert_eq!(updates[0]["destination"], "localSettings");
 
-        let session = claude_permission_response("r1", &request, Some("allow_session"));
+        let session = claude_permission_response("r1", &request, Some("allow_session"), false);
         let updates = session["response"]["response"]["updatedPermissions"]
             .as_array()
             .unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0]["destination"], "session");
 
-        let deny = claude_permission_response("r1", &request, Some("deny"));
+        let deny = claude_permission_response("r1", &request, Some("deny"), false);
         assert_eq!(deny["response"]["response"]["behavior"], "deny");
         assert!(deny["response"]["response"].get("interrupt").is_none());
-        let stopped = claude_permission_response("r1", &request, None);
+        let stopped = claude_permission_response("r1", &request, None, false);
         assert_eq!(stopped["response"]["response"]["interrupt"], true);
 
         let edit = json!({"tool_name": "Edit", "input": {
             "file_path": "x", "old_string": "a\n", "new_string": "b\n"
         }});
-        let prompt = claude_permission_prompt(&edit);
+        let prompt = claude_permission_prompt(&edit, false);
         let kinds: Vec<String> = prompt.options.into_iter().map(|o| o.kind).collect();
         assert_eq!(kinds, ["allow_once", "reject_once"]);
         let diff = prompt.diff.unwrap();
         assert!(diff.contains("-a") && diff.contains("+b"));
         // The diff replaces the raw input in the description.
         assert!(!prompt.description.contains("old_string"));
+    }
+
+    #[test]
+    fn read_only_claude_permission_strips_persistent_rules_and_allows_single_use_bash() {
+        let request = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "display_name": "Bash",
+            "input": {"command": "git log -n 5", "description": "Inspect recent commits"},
+            "description": "Inspect recent commits",
+            "permission_suggestions": [
+                {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "git log:*"}],
+                 "behavior": "allow", "destination": "localSettings"}
+            ],
+            "tool_use_id": "toolu_ro_1"
+        });
+        let prompt = claude_permission_prompt(&request, true);
+        let ids: Vec<&str> = prompt.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["allow", "deny"]);
+        assert!(!prompt.description.contains("Always allow rules:"));
+        assert_eq!(prompt.auto, AutoAllow::Never);
+
+        let allow = claude_permission_response("r1", &request, Some("allow"), true);
+        assert_eq!(allow["response"]["response"]["behavior"], "allow");
+        assert!(allow["response"]["response"]
+            .get("updatedPermissions")
+            .is_none());
+
+        // Persistent choices fail closed in Read Only mode
+        for persistent in ["allow_always", "allow_session"] {
+            let resp = claude_permission_response("r1", &request, Some(persistent), true);
+            assert_eq!(resp["response"]["response"]["behavior"], "deny");
+            assert!(resp["response"]["response"]
+                .get("updatedPermissions")
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_claude_control_request_auto_denies_edits_and_asks_for_bash() {
+        let events = EventBus::new(16);
+        let mut rx = events.subscribe();
+        let responders = permissions::Responders::default();
+        let modes = permissions::ModeStore::default();
+        modes.lock().unwrap().insert("s-ro".into(), ApprovalMode::Plan);
+        let gate = PermissionGate::new(
+            events.clone(),
+            responders.clone(),
+            Default::default(),
+            modes,
+        );
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(None));
+        let denied = DeniedTools::default();
+        let mut tasks = PromptTasks::new();
+
+        // 1. File-editing tools are auto-denied without prompting the user
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            let req = json!({
+                "type": "control_request",
+                "request_id": format!("req-{tool}"),
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": tool,
+                    "tool_use_id": format!("tu-{tool}"),
+                    "input": {"file_path": "README.md", "content": "x"}
+                }
+            });
+            assert!(
+                spawn_claude_control_request(
+                    &req, "s-ro", true, &gate, &stdin, &denied, &events, &mut tasks
+                )
+                .is_none(),
+                "Read Only should auto-deny {tool} without awaiting user confirmation"
+            );
+            assert!(denied.lock().unwrap().contains(&format!("tu-{tool}")));
+        }
+
+        // 2. ExitPlanMode without inline plan text is also auto-denied in Read Only
+        let exit_plan = json!({
+            "type": "control_request",
+            "request_id": "req-exit-plan",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "ExitPlanMode",
+                "input": {}
+            }
+        });
+        assert!(spawn_claude_control_request(
+            &exit_plan, "s-ro", true, &gate, &stdin, &denied, &events, &mut tasks
+        )
+        .is_none());
+        assert!(rx.try_recv().is_err());
+
+        // 3. Bash command is forwarded to PermissionGate with only single-use allow/deny
+        let bash_req = json!({
+            "type": "control_request",
+            "request_id": "req-bash",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "tool_use_id": "tu-bash",
+                "input": {"command": "python3 stats.py"},
+                "permission_suggestions": [
+                    {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "python3:*"}],
+                     "behavior": "allow", "destination": "localSettings"}
+                ]
+            }
+        });
+        assert!(spawn_claude_control_request(
+            &bash_req, "s-ro", true, &gate, &stdin, &denied, &events, &mut tasks
+        )
+        .is_some());
+        let perm = loop {
+            if let SameEvent::ApprovalRequested { request } = rx.recv().await.unwrap() {
+                break request;
+            }
+        };
+        let opt_kinds: Vec<&str> = perm.options.iter().map(|o| o.kind.as_str()).collect();
+        assert_eq!(opt_kinds, ["allow_once", "reject_once"]);
+        responders
+            .lock()
+            .await
+            .remove(&perm.request_id)
+            .unwrap()
+            .respond(same_acp::PermissionDecision::Selected {
+                option_id: "allow".into(),
+            });
+        while tasks.join_next().await.is_some() {}
     }
 
     #[test]

@@ -2516,6 +2516,32 @@ impl SameAppView {
             return false;
         };
 
+        // ReadOnly members require direct human confirmation for any surfaced permission
+        // request (such as command execution); never let AI triage auto-approve them.
+        let wd_read_only = self
+            .storage
+            .get_session_workdir(sid)
+            .ok()
+            .flatten()
+            .map(|w| w.mode == WorkdirMode::ReadOnly)
+            .unwrap_or(self.config.default_workdir_mode == WorkdirMode::ReadOnly);
+        let session_is_plan = self
+            .storage
+            .get_session(sid)
+            .ok()
+            .flatten()
+            .and_then(|s| s.approval_mode)
+            == Some(ApprovalMode::Plan);
+        let member_is_read_only = member
+            .approval_mode
+            .unwrap_or(self.config.default_approval_mode)
+            == ApprovalMode::Plan
+            || session_is_plan
+            || wd_read_only;
+        if member_is_read_only {
+            return false;
+        }
+
         // Route any surfaced Party Member permission request (including safety prompts that a
         // provider intentionally surfaced even in FullAccess mode) to the Party Leader for
         // first-line triage before escalating to the human user. Routine FullAccess tool calls
@@ -3029,7 +3055,7 @@ impl SameAppView {
         );
         let instruction_body = format!(
             "{quest_ctx}\n\n[User Additional Instruction]\n{instruction}\n\n\
-             Respond in Read Only (delegation-only) mode: NEVER edit files or implement changes yourself. Coordinate party tasks with approved Party Members (`party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`) or propose changes requiring explicit approval (`party_propose_member`, `quest_request_input`)."
+             Respond in Read Only (delegation-only) mode: NEVER edit files or implement changes yourself (non-modifying investigation/analysis commands may be requested with explicit user confirmation). Coordinate party tasks with approved Party Members (`party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`) or propose changes requiring explicit approval (`party_propose_member`, `quest_request_input`)."
         );
 
         let cwd = persisted_leader_wd

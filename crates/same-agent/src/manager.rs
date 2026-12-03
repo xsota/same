@@ -1736,6 +1736,7 @@ impl AgentManager {
                                 target: &target,
                                 prompt: &prompt,
                                 fallback_handoff_prompt: fallback_prompt.as_deref(),
+                                read_only: req.read_only,
                                 skill_args,
                                 skill_hash,
                                 mcp_args: &mcp_plan.claude_args,
@@ -2165,6 +2166,7 @@ impl AgentManager {
             let agent_cwd = target.to_target_path(&req.cwd);
             let same_session_id = req.session_id.clone();
             let provider_id = req.provider.id.clone();
+            let session_read_only = req.read_only;
             let modes = self.modes.clone();
 
             tokio::spawn(async move {
@@ -2262,11 +2264,14 @@ impl AgentManager {
                             tool_call_id,
                             title,
                             description,
-                            options,
+                            mut options,
                             tool_call,
                             responder,
                             ..
                         } => {
+                            if session_read_only {
+                                options.retain(|o| o.kind != "allow_always");
+                            }
                             let is_edit =
                                 tool_call.get("kind").and_then(Value::as_str) == Some("edit");
                             let auto = if is_edit
@@ -2276,7 +2281,9 @@ impl AgentManager {
                             } else {
                                 AutoAllow::InFullAccess
                             };
-                            if auto.allows(mode_of(&modes, &same_session_id)) {
+                            if !session_read_only
+                                && auto.allows(mode_of(&modes, &same_session_id))
+                            {
                                 if let Some(opt) = options.iter().find(|o| o.kind == "allow_once") {
                                     responder.respond(PermissionDecision::Selected {
                                         option_id: opt.option_id.clone(),
@@ -2535,16 +2542,32 @@ impl AgentManager {
     }
 
     pub async fn respond_permission(&self, request_id: &str, option_id: Option<String>) {
-        {
+        let acp_session_resumed = {
             let mut pending = self.acp_pending_permissions.lock().await;
-            for ids in pending.values_mut() {
+            let mut resumed = None;
+            for (sid, ids) in pending.iter_mut() {
+                let before = ids.len();
                 ids.retain(|(_, id)| id != request_id);
+                if ids.len() < before && ids.is_empty() {
+                    resumed = Some(sid.clone());
+                }
             }
-        }
+            pending.retain(|_, ids| !ids.is_empty());
+            resumed
+        };
         if let Some(responder) = self.permission_responders.lock().await.remove(request_id) {
+            let selected = option_id.is_some();
             match option_id {
                 Some(id) => responder.respond(PermissionDecision::Selected { option_id: id }),
                 None => responder.respond(PermissionDecision::Cancelled),
+            }
+            if selected {
+                if let Some(sid) = acp_session_resumed {
+                    self.events.publish(SameEvent::SessionStatusChanged {
+                        session_id: sid,
+                        status: SessionStatus::Running,
+                    });
+                }
             }
         }
     }

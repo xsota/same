@@ -283,8 +283,8 @@ pub(super) fn party_leader_read_only_badge_label(lang: Language) -> &'static str
 pub(super) fn party_leader_read_only_tooltip(lang: Language) -> &'static str {
     t(
         lang,
-        "Party Leader セッションは ReadOnly（委譲専用）に固定されています。コード編集や実装は承認済み Party Member へ割り振られます。",
-        "Party Leader sessions are locked to Read Only (delegation-only) mode. Code edits and implementation are delegated to approved Party Members.",
+        "Party Leader セッションは ReadOnly（委譲専用）に固定されています。ファイル編集は承認済み Party Member へ委譲され、調査・分析などのコマンド実行のみユーザー確認のうえ許可されます。",
+        "Party Leader sessions are locked to Read Only (delegation-only) mode. File edits are delegated to approved Party Members; commands for investigation or analysis require explicit user confirmation.",
     )
 }
 
@@ -3424,7 +3424,9 @@ mod tests {
         let en_badge = party_leader_read_only_badge_label(Language::En);
         assert!(ja_badge.contains("ReadOnly") && ja_badge.contains("委譲専用"));
         assert!(en_badge.contains("Read Only") && en_badge.contains("Delegation"));
-        assert!(!party_leader_read_only_tooltip(Language::Ja).is_empty());
-        assert!(!party_leader_read_only_tooltip(Language::En).is_empty());
+        let ja_tip = party_leader_read_only_tooltip(Language::Ja);
+        let en_tip = party_leader_read_only_tooltip(Language::En);
+        assert!(ja_tip.contains("コマンド") && ja_tip.contains("確認"));
+        assert!(en_tip.contains("commands") && en_tip.contains("confirmation"));
     }
 }

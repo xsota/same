@@ -64,8 +64,8 @@ pub(super) fn mode_hint(lang: Language, mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::Plan => t(
             lang,
-            "読むだけで変更はせず、計画を提案します",
-            "Reads only and proposes a plan",
+            "ファイル編集はせず計画を提案します（コマンド実行は都度確認）",
+            "Reads and proposes a plan without file edits (commands ask each time)",
         ),
         ApprovalMode::Ask => t(
             lang,

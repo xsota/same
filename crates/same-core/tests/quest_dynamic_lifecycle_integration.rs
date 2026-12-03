@@ -1359,12 +1359,13 @@ fn party_leader_prompts_mandate_read_only_and_member_delegation() {
     let quest = storage.get_quest_scoped(&qid, &pid).unwrap().unwrap();
     let plan = storage.get_latest_quest_plan(&qid, &pid).unwrap();
 
-    // 1. System skill explicitly enforces Read Only & delegation-only
+    // 1. System skill explicitly enforces Read Only & delegation-only while noting user-confirmed commands
     let skill = same_core::same_party_leader_system_skill_md();
     for token in [
         "Read Only",
         "Delegation-Only",
         "NEVER directly edit files",
+        "explicit user confirmation",
         "task_create",
         "party_send_message",
         "party_propose_member",
@@ -1375,12 +1376,13 @@ fn party_leader_prompts_mandate_read_only_and_member_delegation() {
         );
     }
 
-    // 2. Leader context explicitly enforces Read Only & delegation-only
+    // 2. Leader context explicitly enforces Read Only & delegation-only while noting user-confirmed commands
     let ctx = QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[], false);
     for token in [
         "Read Only",
         "Delegation-Only",
         "NEVER directly edit files",
+        "explicit user confirmation",
         "task_create",
         "party_send_message",
         "party_propose_member",
@@ -1419,6 +1421,7 @@ fn party_leader_prompts_mandate_read_only_and_member_delegation() {
         for token in [
             "Read Only",
             "NEVER directly edit files",
+            "explicit user confirmation",
             "task_create",
             "party_send_message",
             "party_propose_member",

@@ -116,9 +116,13 @@ impl AcpClient {
         Self::spawn_inner(config, flag, ClientToolPolicy::Full, None).await
     }
 
-    /// Spawns an ACP client restricted to read-only operations: does not
-    /// advertise `writeTextFile` or `terminal`, refuses any write/terminal RPC,
-    /// and denies permission requests.
+    /// Spawns an ACP client restricted to read-only workspace operations: does
+    /// not advertise `writeTextFile` or `terminal`, refuses any write/terminal
+    /// RPC directly (preventing unconfirmed command execution via `terminal/*`),
+    /// auto-allows read/search/think and SAME MCP Gateway tools, auto-denies
+    /// file edits/deletes/moves and unclassified external tools, and delegates
+    /// command execution (`kind == "execute"`) to explicit single-use user
+    /// confirmation via `AcpEvent::PermissionRequest`.
     pub async fn spawn_read_only(
         config: AcpClientConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>)> {
@@ -689,7 +693,7 @@ async fn handle_agent_request(
             "outcome": { "outcome": "cancelled" }
         })),
         "session/request_permission" if read_only => {
-            Ok(handle_read_only_permission_request(&params))
+            handle_read_only_permission_request(params, event_tx).await
         }
         "session/request_permission" => {
             handle_permission_request(params, auto_approve, event_tx).await
@@ -741,24 +745,37 @@ async fn handle_agent_request(
     }
 }
 
-/// Returns `true` when an ACP `session/request_permission` request is safe to
-/// auto-allow in `ClientToolPolicy::ReadOnly` mode:
-/// - Read-only inspection kinds (`read`, `search`, `think`).
-/// - SAME MCP Gateway tools (`mcp_same_*`, `mcp__same__*`, `same__*`), where
-///   `same mcp serve` independently enforces `read_only`, `NativeMcpRole`, and
-///   project/quest/task boundaries server-side.
-///
-/// Write/exec/delete/move tools and arbitrary external tools remain denied.
-fn is_allowed_in_read_only_acp(params: &Value) -> bool {
+/// How `ClientToolPolicy::ReadOnly` handles an ACP `session/request_permission`
+/// request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnlyPermissionDecision {
+    /// Safe read-only workspace inspection (`read`, `search`, `think`) or SAME
+    /// MCP Gateway tools (`mcp_same_*`, `mcp__same__*`, `same__*`), where
+    /// `same mcp serve` independently enforces `read_only`, `NativeMcpRole`, and
+    /// project/quest/task boundaries server-side.
+    AutoAllow,
+    /// Command execution (`kind == "execute"`): delegated to the user via
+    /// `AcpEvent::PermissionRequest` with single-use confirmation only
+    /// (`allow_always` options stripped).
+    AskUser,
+    /// File edits/writes/deletes/moves and unclassified external tools:
+    /// automatically cancelled.
+    AutoDeny,
+}
+
+fn classify_read_only_permission(params: &Value) -> ReadOnlyPermissionDecision {
     let Some(tool_call) = params.get("toolCall") else {
-        return false;
+        return ReadOnlyPermissionDecision::AutoDeny;
     };
     let kind = tool_call
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or("");
     if matches!(kind, "read" | "search" | "think") {
-        return true;
+        return ReadOnlyPermissionDecision::AutoAllow;
+    }
+    if kind == "execute" {
+        return ReadOnlyPermissionDecision::AskUser;
     }
     if matches!(kind, "" | "other") {
         let title = tool_call
@@ -775,7 +792,7 @@ fn is_allowed_in_read_only_acp(params: &Value) -> bool {
                     || name.starts_with("same__"))
         };
         if is_same_gateway_tool(candidate) {
-            return true;
+            return ReadOnlyPermissionDecision::AutoAllow;
         }
         if let Some(raw_name) = tool_call
             .get("toolName")
@@ -784,32 +801,54 @@ fn is_allowed_in_read_only_acp(params: &Value) -> bool {
             .map(str::trim)
         {
             if is_same_gateway_tool(raw_name) {
-                return true;
+                return ReadOnlyPermissionDecision::AutoAllow;
             }
         }
     }
-    false
+    ReadOnlyPermissionDecision::AutoDeny
 }
 
-fn handle_read_only_permission_request(params: &Value) -> Value {
-    if is_allowed_in_read_only_acp(params) {
-        let options: Vec<AcpPermissionOption> = params
-            .get("options")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        if let Some(opt) = options.iter().find(|o| o.kind == "allow_once") {
-            return json!({
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": opt.option_id
-                }
-            });
-        }
+/// Removes `allow_always` options from an ACP `session/request_permission`
+/// payload so ReadOnly confirmations can only grant single-use execution
+/// (`allow_once`) and never persist elevated permissions inside the agent.
+fn strip_persistent_allow_options(mut params: Value) -> Value {
+    if let Some(options) = params.get_mut("options").and_then(Value::as_array_mut) {
+        options.retain(|opt| opt.get("kind").and_then(Value::as_str) != Some("allow_always"));
     }
-    json!({
-        "outcome": { "outcome": "cancelled" }
-    })
+    params
+}
+
+async fn handle_read_only_permission_request(
+    params: Value,
+    event_tx: mpsc::UnboundedSender<AcpEvent>,
+) -> std::result::Result<Value, (i64, String)> {
+    match classify_read_only_permission(&params) {
+        ReadOnlyPermissionDecision::AutoAllow => {
+            let options: Vec<AcpPermissionOption> = params
+                .get("options")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if let Some(opt) = options.iter().find(|o| o.kind == "allow_once") {
+                return Ok(json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": opt.option_id
+                    }
+                }));
+            }
+            Ok(json!({
+                "outcome": { "outcome": "cancelled" }
+            }))
+        }
+        ReadOnlyPermissionDecision::AskUser => {
+            let sanitized = strip_persistent_allow_options(params);
+            handle_permission_request(sanitized, false, event_tx).await
+        }
+        ReadOnlyPermissionDecision::AutoDeny => Ok(json!({
+            "outcome": { "outcome": "cancelled" }
+        })),
+    }
 }
 
 async fn handle_permission_request(
@@ -1400,32 +1439,63 @@ mod file_uri_tests {
         );
     }
 
-    #[test]
-    fn read_only_permission_allows_reads_and_same_mcp_only() {
-        use super::{handle_read_only_permission_request, is_allowed_in_read_only_acp};
+    #[tokio::test]
+    async fn read_only_permission_allows_reads_same_mcp_asks_execute_and_denies_writes() {
+        use super::{
+            classify_read_only_permission, handle_agent_request, AcpEvent, ClientToolPolicy,
+            ExecTarget, ManagedTerminal, PermissionDecision, ReadOnlyPermissionDecision,
+        };
         use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, Mutex};
 
         let make_params = |kind: &str, title: &str| {
             json!({
+                "sessionId": "sess-ro",
                 "toolCall": {
+                    "toolCallId": "tc-1",
                     "kind": kind,
                     "title": title,
                 },
                 "options": [
                     { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "always-1", "name": "Always allow", "kind": "allow_always" },
                     { "optionId": "deny-1", "name": "Deny", "kind": "reject_once" }
                 ]
             })
         };
 
-        // Read-only workspace inspection and SAME MCP gateway tools are allowed
-        assert!(is_allowed_in_read_only_acp(&make_params("read", "File README.md")));
-        assert!(is_allowed_in_read_only_acp(&make_params("search", "Search codebase")));
-        assert!(is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_memory_list")));
-        assert!(is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_quest_propose_plan")));
-        assert!(is_allowed_in_read_only_acp(&make_params("other", "mcp_same_task_complete")));
+        // Read-only workspace inspection and SAME MCP gateway tools are auto-allowed
+        assert_eq!(
+            classify_read_only_permission(&make_params("read", "File README.md")),
+            ReadOnlyPermissionDecision::AutoAllow
+        );
+        assert_eq!(
+            classify_read_only_permission(&make_params("search", "Search codebase")),
+            ReadOnlyPermissionDecision::AutoAllow
+        );
+        assert_eq!(
+            classify_read_only_permission(&make_params("think", "Plan next step")),
+            ReadOnlyPermissionDecision::AutoAllow
+        );
+        assert_eq!(
+            classify_read_only_permission(&make_params("other", "Run mcp_same_memory_list")),
+            ReadOnlyPermissionDecision::AutoAllow
+        );
+        assert_eq!(
+            classify_read_only_permission(&make_params(
+                "other",
+                "Run mcp_same_quest_propose_plan"
+            )),
+            ReadOnlyPermissionDecision::AutoAllow
+        );
+        assert_eq!(
+            classify_read_only_permission(&make_params("other", "mcp_same_task_complete")),
+            ReadOnlyPermissionDecision::AutoAllow
+        );
 
-        // Every Party Leader SAME Native MCP tool is allowed in ReadOnly ACP
+        // Every Party Leader SAME Native MCP tool is auto-allowed in ReadOnly ACP
         for leader_tool in [
             "quest_get",
             "quest_update_objective",
@@ -1439,40 +1509,233 @@ mod file_uri_tests {
             "party_send_message",
             "party_propose_member",
         ] {
-            assert!(
-                is_allowed_in_read_only_acp(&make_params(
+            assert_eq!(
+                classify_read_only_permission(&make_params(
                     "other",
                     &format!("Run mcp_same_{leader_tool}")
                 )),
-                "ReadOnly ACP should allow mcp_same_{leader_tool}"
+                ReadOnlyPermissionDecision::AutoAllow,
+                "ReadOnly ACP should auto-allow mcp_same_{leader_tool}"
             );
-            assert!(
-                is_allowed_in_read_only_acp(&make_params(
+            assert_eq!(
+                classify_read_only_permission(&make_params(
                     "",
                     &format!("mcp__same__{leader_tool}")
                 )),
-                "ReadOnly ACP should allow mcp__same__{leader_tool} when kind is omitted"
+                ReadOnlyPermissionDecision::AutoAllow,
+                "ReadOnly ACP should auto-allow mcp__same__{leader_tool} when kind is omitted"
             );
         }
 
-        let allowed_resp = handle_read_only_permission_request(&make_params(
-            "other",
-            "Run mcp_same_quest_get",
-        ));
-        assert_eq!(allowed_resp["outcome"]["outcome"], "selected");
-        assert_eq!(allowed_resp["outcome"]["optionId"], "allow-1");
+        // Command execution asks the user; edits/writes/deletes/moves and external tools are denied
+        assert_eq!(
+            classify_read_only_permission(&make_params("execute", "git status -sb")),
+            ReadOnlyPermissionDecision::AskUser
+        );
+        for (kind, title) in [
+            ("edit", "Edit README.md"),
+            ("write", "Write output.txt"),
+            ("delete", "Delete foo.rs"),
+            ("move", "Move a.rs to b.rs"),
+            ("switch_mode", "Switch to full access"),
+            ("other", "Run external_write_tool"),
+            ("other", "Run mcp_same_foo && rm -rf /"),
+        ] {
+            assert_eq!(
+                classify_read_only_permission(&make_params(kind, title)),
+                ReadOnlyPermissionDecision::AutoDeny,
+                "ReadOnly ACP should auto-deny kind='{kind}', title='{title}'"
+            );
+        }
 
-        // Write, execute, delete, external tools, and malformed titles are denied
-        assert!(!is_allowed_in_read_only_acp(&make_params("execute", "git status -sb")));
-        assert!(!is_allowed_in_read_only_acp(&make_params("edit", "Edit README.md")));
-        assert!(!is_allowed_in_read_only_acp(&make_params("delete", "Delete foo.rs")));
-        assert!(!is_allowed_in_read_only_acp(&make_params("other", "Run external_write_tool")));
-        assert!(!is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_foo && rm -rf /")));
+        let cwd = std::env::temp_dir();
+        let terminals: Arc<Mutex<HashMap<String, ManagedTerminal>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
-        let denied_resp = handle_read_only_permission_request(&make_params(
-            "execute",
-            "git status -sb",
-        ));
-        assert_eq!(denied_resp["outcome"]["outcome"], "cancelled");
+        // 1. Auto-allowed SAME MCP tool selects allow_once without prompting the user
+        let allowed_resp = handle_agent_request(
+            json!(1),
+            "session/request_permission",
+            make_params("other", "Run mcp_same_quest_get"),
+            &cwd,
+            &ExecTarget::Host,
+            false,
+            ClientToolPolicy::ReadOnly,
+            terminals.clone(),
+            event_tx.clone(),
+        )
+        .await;
+        assert!(allowed_resp.error.is_none());
+        let allowed_res = allowed_resp.result.unwrap();
+        assert_eq!(allowed_res["outcome"]["outcome"], "selected");
+        assert_eq!(allowed_res["outcome"]["optionId"], "allow-1");
+        assert!(event_rx.try_recv().is_err());
+
+        // 2. Edit/delete/move/external tools are auto-cancelled without prompting the user
+        for (kind, title) in [
+            ("edit", "Edit README.md"),
+            ("delete", "Delete foo.rs"),
+            ("move", "Move foo.rs"),
+            ("other", "Run external_write_tool"),
+        ] {
+            let resp = handle_agent_request(
+                json!(2),
+                "session/request_permission",
+                make_params(kind, title),
+                &cwd,
+                &ExecTarget::Host,
+                false,
+                ClientToolPolicy::ReadOnly,
+                terminals.clone(),
+                event_tx.clone(),
+            )
+            .await;
+            assert!(resp.error.is_none());
+            assert_eq!(resp.result.unwrap()["outcome"]["outcome"], "cancelled");
+            assert!(event_rx.try_recv().is_err());
+        }
+
+        // 3. Execute in ReadOnly forwards PermissionRequest with allow_always stripped:
+        //    3a. User selects allow_once -> selected
+        let tx_allow = event_tx.clone();
+        let terms_allow = terminals.clone();
+        let cwd_allow = cwd.clone();
+        let allow_task = tokio::spawn(async move {
+            handle_agent_request(
+                json!(3),
+                "session/request_permission",
+                make_params("execute", "python3 analyze.py"),
+                &cwd_allow,
+                &ExecTarget::Host,
+                true, // even if auto_approve flag were true, ReadOnly must still ask
+                ClientToolPolicy::ReadOnly,
+                terms_allow,
+                tx_allow,
+            )
+            .await
+        });
+        let ev = event_rx.recv().await.expect("expected PermissionRequest");
+        match ev {
+            AcpEvent::PermissionRequest {
+                title,
+                options,
+                responder,
+                ..
+            } => {
+                assert_eq!(title, "python3 analyze.py");
+                let kinds: Vec<&str> = options.iter().map(|o| o.kind.as_str()).collect();
+                assert_eq!(kinds, vec!["allow_once", "reject_once"]);
+                responder.respond(PermissionDecision::Selected {
+                    option_id: "allow-1".to_string(),
+                });
+            }
+            _ => panic!("expected AcpEvent::PermissionRequest"),
+        }
+        let exec_allow_resp = allow_task.await.unwrap();
+        assert!(exec_allow_resp.error.is_none());
+        let exec_allow_res = exec_allow_resp.result.unwrap();
+        assert_eq!(exec_allow_res["outcome"]["outcome"], "selected");
+        assert_eq!(exec_allow_res["outcome"]["optionId"], "allow-1");
+
+        //    3b. User cancels -> cancelled
+        let tx_deny = event_tx.clone();
+        let terms_deny = terminals.clone();
+        let cwd_deny = cwd.clone();
+        let deny_task = tokio::spawn(async move {
+            handle_agent_request(
+                json!(4),
+                "session/request_permission",
+                make_params("execute", "git status -sb"),
+                &cwd_deny,
+                &ExecTarget::Host,
+                false,
+                ClientToolPolicy::ReadOnly,
+                terms_deny,
+                tx_deny,
+            )
+            .await
+        });
+        let ev = event_rx.recv().await.expect("expected PermissionRequest");
+        match ev {
+            AcpEvent::PermissionRequest { responder, .. } => {
+                responder.respond(PermissionDecision::Cancelled);
+            }
+            _ => panic!("expected AcpEvent::PermissionRequest"),
+        }
+        let exec_deny_resp = deny_task.await.unwrap();
+        assert!(exec_deny_resp.error.is_none());
+        assert_eq!(
+            exec_deny_resp.result.unwrap()["outcome"]["outcome"],
+            "cancelled"
+        );
+
+        // 4. fs/write_text_file and terminal/create remain disabled in ReadOnly
+        let write_resp = handle_agent_request(
+            json!(5),
+            "fs/write_text_file",
+            json!({ "path": "blocked.txt", "content": "nope" }),
+            &cwd,
+            &ExecTarget::Host,
+            false,
+            ClientToolPolicy::ReadOnly,
+            terminals.clone(),
+            event_tx.clone(),
+        )
+        .await;
+        assert_eq!(write_resp.error.as_ref().map(|e| e.code), Some(-32601));
+
+        let term_resp = handle_agent_request(
+            json!(6),
+            "terminal/create",
+            json!({ "command": "echo", "args": ["hi"] }),
+            &cwd,
+            &ExecTarget::Host,
+            false,
+            ClientToolPolicy::ReadOnly,
+            terminals.clone(),
+            event_tx.clone(),
+        )
+        .await;
+        assert_eq!(term_resp.error.as_ref().map(|e| e.code), Some(-32601));
+        assert!(event_rx.try_recv().is_err());
+
+        // 5. ClientToolPolicy::NoTools denies EVERYTHING (including execute, read, SAME MCP, fs/read)
+        for (kind, title) in [
+            ("execute", "git status"),
+            ("read", "README.md"),
+            ("other", "Run mcp_same_memory_list"),
+        ] {
+            let resp = handle_agent_request(
+                json!(7),
+                "session/request_permission",
+                make_params(kind, title),
+                &cwd,
+                &ExecTarget::Host,
+                true,
+                ClientToolPolicy::NoTools,
+                terminals.clone(),
+                event_tx.clone(),
+            )
+            .await;
+            assert!(resp.error.is_none());
+            assert_eq!(resp.result.unwrap()["outcome"]["outcome"], "cancelled");
+            assert!(event_rx.try_recv().is_err());
+        }
+        for method in ["fs/read_text_file", "fs/write_text_file", "terminal/create"] {
+            let resp = handle_agent_request(
+                json!(8),
+                method,
+                json!({}),
+                &cwd,
+                &ExecTarget::Host,
+                false,
+                ClientToolPolicy::NoTools,
+                terminals.clone(),
+                event_tx.clone(),
+            )
+            .await;
+            assert_eq!(resp.error.as_ref().map(|e| e.code), Some(-32601));
+        }
     }
 }

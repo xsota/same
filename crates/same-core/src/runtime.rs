@@ -1171,7 +1171,7 @@ impl TaskContextBuilder {
         out.push_str("[SAME Party Member Execution Rules]\n");
         if is_read_only {
             out.push_str(
-                "- You are operating in Read Only mode for workspace files and external tools. Inspect the project and any prerequisite worktree/artifact paths listed above read-only.\n",
+                "- You are operating in Read Only mode for workspace files and external tools. Inspect the project and any prerequisite worktree/artifact paths listed above read-only (file edits are blocked; any command execution requires explicit user confirmation).\n",
             );
         } else {
             out.push_str(
@@ -1316,7 +1316,7 @@ impl LeaderEventPromptBuilder {
 
         out.push_str(
             "[Party Leader Constraint — Read Only / Delegation Only]\n\
-             You operate strictly in Read Only (delegation-only) mode: NEVER directly edit files, write implementation code, or run modifying shell commands yourself. Always delegate implementation, fixes, and verification work to approved Party Members via `task_create` / `party_send_message` (or propose a new member / permission expansion via `party_propose_member`).\n\n",
+             You operate in Read Only (delegation-only) mode: NEVER directly edit files, write implementation code, or run modifying shell commands yourself (non-modifying investigation/analysis commands require explicit user confirmation). Always delegate implementation, fixes, and verification work to approved Party Members via `task_create` / `party_send_message` (or propose a new member / permission expansion via `party_propose_member`).\n\n",
         );
 
         let all_done = events
