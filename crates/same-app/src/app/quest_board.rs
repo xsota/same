@@ -171,6 +171,14 @@ pub(super) struct QuestBoardUiState {
     pub pending_leader_events: Vec<LeaderEvent>,
     pub run_instructions: Vec<MemberInstruction>,
     pub pending_memory_proposals_count: usize,
+    /// Cached recent messages of the selected Quest's Party Leader session for the collapsible
+    /// right-hand Party Leader live chat pane (so render never hits SQLite per frame).
+    pub leader_messages: Vec<same_core::Message>,
+
+    // 3-pane & view toggles
+    pub leader_pane_open: bool,
+    pub leader_chat_input: Entity<InputState>,
+    pub party_compact_mode: bool,
 
     // Live intervention & lifecycle UI state
     pub answering_question_id: Option<String>,
@@ -212,6 +220,10 @@ impl QuestBoardUiState {
             InputState::new(window, cx)
                 .placeholder("今回の目的・初期依頼 (任意) / New goal or initial request (optional)")
         });
+        let leader_chat_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Party Leader へメッセージ... / Message Party Leader...")
+        });
         Self {
             viewing_project_id: None,
             selected_quest_id: None,
@@ -231,6 +243,10 @@ impl QuestBoardUiState {
             pending_leader_events: Vec::new(),
             run_instructions: Vec::new(),
             pending_memory_proposals_count: 0,
+            leader_messages: Vec::new(),
+            leader_pane_open: true,
+            leader_chat_input,
+            party_compact_mode: false,
             answering_question_id: None,
             question_answer_input,
             instruction_target: None,
@@ -256,6 +272,7 @@ impl QuestBoardUiState {
         self.leader_events.clear();
         self.pending_leader_events.clear();
         self.run_instructions.clear();
+        self.leader_messages.clear();
         self.selected_task_id = None;
         self.answering_question_id = None;
         self.instruction_target = None;
@@ -315,55 +332,47 @@ struct BoardTaskItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum KanbanColumn {
     Pending,
-    Ready,
-    Running,
+    Working,
     Blocked,
-    Completed,
-    Failed,
+    Done,
 }
 
 impl KanbanColumn {
-    const ALL: [KanbanColumn; 6] = [
+    const ALL: [KanbanColumn; 4] = [
         KanbanColumn::Pending,
-        KanbanColumn::Ready,
-        KanbanColumn::Running,
+        KanbanColumn::Working,
         KanbanColumn::Blocked,
-        KanbanColumn::Completed,
-        KanbanColumn::Failed,
+        KanbanColumn::Done,
     ];
 
     fn from_status(status: Option<QuestTaskStatus>) -> Self {
         match status {
-            None | Some(QuestTaskStatus::Pending) => Self::Pending,
-            Some(QuestTaskStatus::Ready) => Self::Ready,
+            None | Some(QuestTaskStatus::Pending) | Some(QuestTaskStatus::Ready) => Self::Pending,
             Some(QuestTaskStatus::Running) | Some(QuestTaskStatus::CompletionReported) => {
-                Self::Running
+                Self::Working
             }
-            Some(QuestTaskStatus::Blocked) | Some(QuestTaskStatus::Interrupted) => Self::Blocked,
-            Some(QuestTaskStatus::Completed) => Self::Completed,
-            Some(QuestTaskStatus::Failed) | Some(QuestTaskStatus::Cancelled) => Self::Failed,
+            Some(QuestTaskStatus::Blocked)
+            | Some(QuestTaskStatus::Interrupted)
+            | Some(QuestTaskStatus::Failed) => Self::Blocked,
+            Some(QuestTaskStatus::Completed) | Some(QuestTaskStatus::Cancelled) => Self::Done,
         }
     }
 
     fn title(self, lang: Language) -> &'static str {
         match self {
-            Self::Pending => t(lang, "待機中", "Pending"),
-            Self::Ready => t(lang, "実行可能", "Ready"),
-            Self::Running => t(lang, "実行中", "Running"),
-            Self::Blocked => t(lang, "ブロック / 中断", "Blocked"),
-            Self::Completed => t(lang, "完了", "Completed"),
-            Self::Failed => t(lang, "失敗 / 中止", "Failed"),
+            Self::Pending => t(lang, "Pending（待機）", "Pending"),
+            Self::Working => t(lang, "Working（作業中）", "Working"),
+            Self::Blocked => t(lang, "Blocked（要確認）", "Blocked"),
+            Self::Done => t(lang, "Done（完了）", "Done"),
         }
     }
 
     fn color(self, theme: &Theme) -> Hsla {
         match self {
             Self::Pending => theme.muted_foreground,
-            Self::Ready => accent_text().opacity(0.85).into(),
-            Self::Running => accent_text().into(),
+            Self::Working => accent_text().into(),
             Self::Blocked => status_amber().into(),
-            Self::Completed => status_green().into(),
-            Self::Failed => status_red().into(),
+            Self::Done => status_green().into(),
         }
     }
 }
@@ -1552,6 +1561,21 @@ impl SameAppView {
             .cloned()
             .collect();
 
+        let leader_messages = self
+            .quest_board_ui
+            .quests
+            .iter()
+            .find(|q| q.id == qid)
+            .and_then(|q| q.leader_session_id.as_deref())
+            .and_then(|lsid| self.storage.list_messages(lsid).ok())
+            .map(|mut msgs| {
+                if msgs.len() > 30 {
+                    msgs.drain(0..msgs.len() - 30);
+                }
+                msgs
+            })
+            .unwrap_or_default();
+
         self.quest_board_ui.latest_plan = latest_plan;
         self.quest_board_ui.questions = questions;
         self.quest_board_ui.latest_run = latest_run;
@@ -1561,6 +1585,7 @@ impl SameAppView {
         self.quest_board_ui.leader_events = leader_events;
         self.quest_board_ui.pending_leader_events = pending_leader_events;
         self.quest_board_ui.run_instructions = run_instructions;
+        self.quest_board_ui.leader_messages = leader_messages;
     }
 
     pub(super) fn quest_board_selected_quest(&self) -> Option<&Quest> {
@@ -1731,8 +1756,8 @@ impl SameAppView {
                         self.render_quest_board_main(quest, &theme, lang, cx)
                             .into_any_element()
                     }
-                } else if let Some(quest) = selected_quest {
-                    self.render_quest_board_main(&quest, &theme, lang, cx)
+                } else if let Some(ref quest) = selected_quest {
+                    self.render_quest_board_main(quest, &theme, lang, cx)
                         .into_any_element()
                 } else {
                     self.render_quest_board_empty(&theme, lang, cx)
@@ -1743,8 +1768,8 @@ impl SameAppView {
                 if let Some(draft) = self.quest_board_ui.inherit_draft.as_ref() {
                     self.render_quest_inherit_overlay(draft, &theme, lang, cx)
                         .into_any_element()
-                } else if let Some(quest) = selected_quest {
-                    self.render_quest_board_main(&quest, &theme, lang, cx)
+                } else if let Some(ref quest) = selected_quest {
+                    self.render_quest_board_main(quest, &theme, lang, cx)
                         .into_any_element()
                 } else {
                     self.render_quest_board_empty(&theme, lang, cx)
@@ -1752,8 +1777,8 @@ impl SameAppView {
                 }
             }
             QuestBoardOverlay::None => {
-                if let Some(quest) = selected_quest {
-                    self.render_quest_board_main(&quest, &theme, lang, cx)
+                if let Some(ref quest) = selected_quest {
+                    self.render_quest_board_main(quest, &theme, lang, cx)
                         .into_any_element()
                 } else {
                     self.render_quest_board_empty(&theme, lang, cx)
@@ -1761,6 +1786,18 @@ impl SameAppView {
                 }
             }
         };
+
+        let right_leader_pane: Option<AnyElement> =
+            if self.quest_board_ui.overlay == QuestBoardOverlay::None
+                && self.quest_board_ui.leader_pane_open
+            {
+                selected_quest.as_ref().map(|q| {
+                    self.render_quest_leader_side_pane(q, &theme, lang, cx)
+                        .into_any_element()
+                })
+            } else {
+                None
+            };
 
         div()
             .h_flex()
@@ -1770,6 +1807,302 @@ impl SameAppView {
             .bg(theme.background)
             .child(left_rail)
             .child(main_area)
+            .when_some(right_leader_pane, |el, pane| el.child(pane))
+    }
+
+    /// Collapsible right-hand Party Leader live chat pane (Reference Layout #1).
+    /// Allows users to read Party Leader updates and converse with the Leader without leaving
+    /// the Quest Board, or collapse it to maximize horizontal space.
+    fn render_quest_leader_side_pane(
+        &self,
+        quest: &Quest,
+        theme: &Theme,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let leader_sid = quest.leader_session_id.clone();
+        let leader_running = leader_sid
+            .as_deref()
+            .is_some_and(|sid| self.is_session_running(sid));
+        let leader_session_meta = leader_sid
+            .as_deref()
+            .and_then(|sid| self.sessions.iter().find(|s| s.id == sid));
+        let provider_label = leader_session_meta
+            .map(|s| {
+                let p = self
+                    .config
+                    .find_provider(&s.provider_id)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or(s.provider_id.as_str());
+                match s.model.as_deref() {
+                    Some(m) if !m.is_empty() => format!("{p} · {m}"),
+                    _ => p.to_string(),
+                }
+            })
+            .unwrap_or_else(|| "Party Leader".to_string());
+        let status_label = if leader_running {
+            t(lang, "応答中", "Working")
+        } else if quest.status == QuestStatus::Running {
+            t(lang, "監視中", "Monitoring")
+        } else {
+            t(lang, "待機中", "Ready")
+        };
+
+        let live_text = leader_sid
+            .as_deref()
+            .and_then(|sid| self.live_drafts.get(sid))
+            .map(|d| d.content.clone())
+            .filter(|s| !s.trim().is_empty());
+
+        let q_pid_full = quest.project_id.clone();
+        let q_id_full = quest.id.clone();
+        let q_sid_full = leader_sid.clone();
+        let q_id_send = quest.id.clone();
+        let q_pid_send = quest.project_id.clone();
+        let q_sid_send = leader_sid.clone();
+
+        div()
+            .v_flex()
+            .w(px(330.0))
+            .min_w(px(280.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme.sidebar)
+            .border_l_1()
+            .border_color(theme.border)
+            // Pane Header
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .bg(accent().opacity(0.18))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .child("🦈"),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Party Leader"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if leader_running {
+                                                Hsla::from(accent_text())
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .truncate()
+                                            .child(format!("{provider_label} · {status_label}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("qb-leader-pane-full-chat")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("↗")
+                                    .tooltip(t(lang, "フルチャットを開く", "Open full chat"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_quest_session_from_board(
+                                            &q_pid_full,
+                                            &q_id_full,
+                                            q_sid_full.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("qb-leader-pane-collapse")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("⟩")
+                                    .tooltip(t(
+                                        lang,
+                                        "Party Leader パネルを折りたたむ",
+                                        "Collapse Party Leader pane",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.quest_board_ui.leader_pane_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            // Scrollable Leader Conversation Feed
+            .child(
+                div()
+                    .id("qb-leader-pane-messages")
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .gap_2()
+                    .when(
+                        self.quest_board_ui.leader_messages.is_empty() && live_text.is_none(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(8.0))
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t(
+                                        lang,
+                                        "Party Leader との対話履歴がここに表示されます。下の入力欄から直接メッセージや方針を送れます。",
+                                        "Party Leader conversation appears here. Send guidance or questions below.",
+                                    )),
+                            )
+                        },
+                    )
+                    .children(self.quest_board_ui.leader_messages.iter().map(|m| {
+                        let is_user = m.role == same_core::MessageRole::User;
+                        let snippet: String = if m.content.chars().count() > 500 {
+                            format!("{}…", m.content.chars().take(500).collect::<String>())
+                        } else {
+                            m.content.clone()
+                        };
+                        div()
+                            .v_flex()
+                            .w_full()
+                            .when(is_user, |d| d.items_end())
+                            .when(!is_user, |d| d.items_start())
+                            .child(
+                                div()
+                                    .max_w(px(280.0))
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded(px(8.0))
+                                    .bg(if is_user {
+                                        Hsla::from(accent()).opacity(0.20)
+                                    } else {
+                                        theme.background
+                                    })
+                                    .border_1()
+                                    .border_color(if is_user {
+                                        Hsla::from(accent()).opacity(0.45)
+                                    } else {
+                                        theme.border
+                                    })
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(snippet),
+                            )
+                    }))
+                    .when_some(live_text, |el, streaming| {
+                        let snippet: String = if streaming.chars().count() > 500 {
+                            format!("{}…", streaming.chars().take(500).collect::<String>())
+                        } else {
+                            streaming
+                        };
+                        el.child(
+                            div()
+                                .max_w(px(280.0))
+                                .px_2p5()
+                                .py_2()
+                                .rounded(px(8.0))
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(accent().opacity(0.6))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(snippet),
+                        )
+                    }),
+            )
+            // Bottom Message Composer
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .p_2p5()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.quest_board_ui.leader_chat_input).small()),
+                    )
+                    .child(
+                        Button::new("qb-leader-pane-send")
+                            .small()
+                            .primary()
+                            .label("↑")
+                            .tooltip(t(lang, "Party Leader に送信", "Send to Party Leader"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let text = this
+                                    .quest_board_ui
+                                    .leader_chat_input
+                                    .read(cx)
+                                    .value()
+                                    .to_string();
+                                let trimmed = text.trim().to_string();
+                                if trimmed.is_empty() {
+                                    return;
+                                }
+                                let sent = this.send_additional_instruction_to_leader(
+                                    &q_id_send,
+                                    &trimmed,
+                                    cx,
+                                );
+                                if sent {
+                                    this.quest_board_ui.leader_chat_input.update(cx, |inp, cx| {
+                                        inp.set_value("", window, cx);
+                                    });
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                } else {
+                                    // Fallback: jump to Leader chat with the session selected.
+                                    this.open_quest_session_from_board(
+                                        &q_pid_send,
+                                        &q_id_send,
+                                        q_sid_send.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            )
     }
 
     fn render_quest_board_rail(
@@ -2056,26 +2389,6 @@ impl SameAppView {
         let completed_tasks = board_tasks
             .iter()
             .filter(|t| t.status == Some(QuestTaskStatus::Completed))
-            .count();
-        let running_tasks = board_tasks
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    Some(QuestTaskStatus::Running) | Some(QuestTaskStatus::CompletionReported)
-                )
-            })
-            .count();
-        let attention_tasks = board_tasks
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    Some(QuestTaskStatus::Blocked)
-                        | Some(QuestTaskStatus::Interrupted)
-                        | Some(QuestTaskStatus::Failed)
-                )
-            })
             .count();
         let progress_ratio = if total_tasks > 0 {
             (completed_tasks as f32 / total_tasks as f32).clamp(0.0, 1.0)
@@ -2432,10 +2745,31 @@ impl SameAppView {
                                     })),
                             )
                             .child(
+                                Button::new("qb-toggle-leader-pane")
+                                    .xsmall()
+                                    .when(self.quest_board_ui.leader_pane_open, |b| b.primary())
+                                    .when(!self.quest_board_ui.leader_pane_open, |b| b.outline())
+                                    .label(if self.quest_board_ui.leader_pane_open {
+                                        t(lang, "🦈 Leader ▸", "🦈 Leader ▸")
+                                    } else {
+                                        t(lang, "🦈 Leader ◂", "🦈 Leader ◂")
+                                    })
+                                    .tooltip(t(
+                                        lang,
+                                        "右側の Party Leader 対話パネルを表示/折りたたみします",
+                                        "Show or collapse the right-hand Party Leader chat pane",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.quest_board_ui.leader_pane_open =
+                                            !this.quest_board_ui.leader_pane_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new("qb-open-leader-chat")
                                     .xsmall()
                                     .outline()
-                                    .label(t(lang, "Leader チャット", "Leader Chat"))
+                                    .label(t(lang, "フルチャット", "Full Chat"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_quest_session_from_board(
                                             &q_pid_chat,
@@ -2462,24 +2796,264 @@ impl SameAppView {
                             ),
                     ),
             )
-            // Progress & KPI bar
-            .child(
+            // 4-step Quest Stage Stepper (Reference Layout #2: 目的整理 -> 編成 -> 実行 -> 報告)
+            .child({
+                let active_stage: usize = match quest.status {
+                    QuestStatus::Clarifying => 0,
+                    QuestStatus::Planning | QuestStatus::AwaitingApproval | QuestStatus::Approved => 1,
+                    QuestStatus::Running | QuestStatus::Paused | QuestStatus::Active => 2,
+                    QuestStatus::AwaitingCompletion
+                    | QuestStatus::Completed
+                    | QuestStatus::Archived => 3,
+                };
+                let stages = [
+                    t(lang, "1. 目的整理", "1. Clarify"),
+                    t(lang, "2. 編成", "2. Plan"),
+                    t(lang, "3. 実行", "3. Run"),
+                    t(lang, "4. 報告", "4. Report"),
+                ];
                 div()
                     .h_flex()
                     .items_center()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(
+                    .gap_2()
+                    .children(stages.into_iter().enumerate().map(|(idx, label)| {
+                        let is_current = idx == active_stage;
+                        let is_done = idx < active_stage;
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_2()
-                            .w(px(180.0))
-                            .flex_shrink_0()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(if is_current {
+                                Hsla::from(accent()).opacity(0.18)
+                            } else {
+                                theme.background
+                            })
+                            .border_1()
+                            .border_color(if is_current {
+                                Hsla::from(accent()).opacity(0.55)
+                            } else {
+                                theme.border
+                            })
+                            .text_xs()
+                            .font_weight(if is_current {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_current {
+                                Hsla::from(accent_text())
+                            } else if is_done {
+                                Hsla::from(status_green())
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if is_done {
+                                format!("✓ {label}")
+                            } else {
+                                label.to_string()
+                            })
+                    }))
+            })
+            // 3-Question At-a-Glance Summary Strip:
+            // (1) What are the sharks doing now? (2) What do I need to decide? (3) What remains to finish?
+            .child({
+                let quest_session_ids: HashSet<&str> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.quest_id.as_deref() == Some(quest.id.as_str()))
+                    .map(|s| s.id.as_str())
+                    .collect();
+                let escalated_perm_count = self
+                    .pending_permissions
+                    .iter()
+                    .filter(|p| quest_session_ids.contains(p.session_id.as_str()))
+                    .count();
+                let decision_count = escalated_perm_count
+                    + priority.open_question_count
+                    + usize::from(priority.has_pending_plan_approval)
+                    + usize::from(priority.needs_completion_confirmation);
+
+                let active_sharks: Vec<String> = board_tasks
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            Some(QuestTaskStatus::Running)
+                                | Some(QuestTaskStatus::CompletionReported)
+                        )
+                    })
+                    .take(3)
+                    .map(|t| format!("🦈 {}: {}", t.assignee_label, t.title))
+                    .collect();
+                let q1_text = if !active_sharks.is_empty() {
+                    active_sharks.join(" · ")
+                } else if any_quest_session_running {
+                    t(lang, "🦈 Party Leader が対応中", "🦈 Party Leader is active").to_string()
+                } else if quest.status == QuestStatus::Completed {
+                    t(lang, "✓ クエスト完了", "✓ Quest completed").to_string()
+                } else {
+                    t(lang, "待機中（稼働タスクなし）", "Idle (no active tasks)").to_string()
+                };
+
+                let q2_text = if decision_count > 0 {
+                    match lang {
+                        Language::Ja => format!("⚠ {decision_count} 件の判断が必要です"),
+                        Language::En => format!("⚠ {decision_count} decision(s) needed"),
+                    }
+                } else {
+                    t(lang, "✓ 現在の判断待ちなし", "✓ No decisions needed").to_string()
+                };
+
+                let remaining_tasks = total_tasks.saturating_sub(completed_tasks);
+                let q3_text = if total_tasks == 0 {
+                    if quest.status == QuestStatus::Clarifying {
+                        t(lang, "目的・成功条件の整理中", "Clarifying objective & criteria")
+                            .to_string()
+                    } else {
+                        t(lang, "実行計画の策定待ち", "Waiting for execution plan").to_string()
+                    }
+                } else if remaining_tasks == 0 {
+                    if quest.status == QuestStatus::Completed {
+                        t(lang, "すべてのタスク完了済み", "All tasks completed").to_string()
+                    } else {
+                        t(
+                            lang,
+                            "全タスク完了 · Quest Clear 確認待ち",
+                            "All tasks done · awaiting Quest Clear",
+                        )
+                        .to_string()
+                    }
+                } else {
+                    match lang {
+                        Language::Ja => {
+                            format!("残り {remaining_tasks} タスク ({completed_tasks}/{total_tasks} 完了)")
+                        }
+                        Language::En => {
+                            format!("{remaining_tasks} task(s) left ({completed_tasks}/{total_tasks} done)")
+                        }
+                    }
+                };
+
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    // Q1: Now
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(if !active_sharks.is_empty() {
+                                Hsla::from(accent()).opacity(0.45)
+                            } else {
+                                theme.border
+                            })
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .h(px(6.0))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t(lang, "今、サメたちは何をしているか", "What sharks are doing")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if !active_sharks.is_empty() {
+                                        Hsla::from(accent_text())
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .truncate()
+                                    .child(q1_text),
+                            ),
+                    )
+                    // Q2: Decisions
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(if decision_count > 0 {
+                                Hsla::from(status_amber()).opacity(0.12)
+                            } else {
+                                theme.background
+                            })
+                            .border_1()
+                            .border_color(if decision_count > 0 {
+                                Hsla::from(status_amber()).opacity(0.55)
+                            } else {
+                                theme.border
+                            })
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t(lang, "自分が判断すること", "Decisions for you")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if decision_count > 0 {
+                                        Hsla::from(status_amber())
+                                    } else {
+                                        Hsla::from(status_green())
+                                    })
+                                    .truncate()
+                                    .child(q2_text),
+                            ),
+                    )
+                    // Q3: Remaining + Progress bar
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .gap_1()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(t(lang, "達成まであと何が必要か", "Remaining to goal")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(q3_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(5.0))
                                     .rounded_full()
                                     .bg(theme.border)
                                     .overflow_hidden()
@@ -2494,58 +3068,9 @@ impl SameAppView {
                                                 accent()
                                             }),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(format!("{completed_tasks}/{total_tasks}")),
                             ),
                     )
-                    .child(kpi_chip(
-                        t(lang, "実行中", "Active"),
-                        running_tasks.to_string(),
-                        if running_tasks > 0 {
-                            accent_text().into()
-                        } else {
-                            theme.muted_foreground
-                        },
-                        theme,
-                    ))
-                    .child(kpi_chip(
-                        t(lang, "要対応", "Attention"),
-                        attention_tasks.to_string(),
-                        if attention_tasks > 0 {
-                            status_amber().into()
-                        } else {
-                            theme.muted_foreground
-                        },
-                        theme,
-                    ))
-                    .child(kpi_chip(
-                        t(lang, "未回答質問", "Open Qs"),
-                        priority.open_question_count.to_string(),
-                        if priority.open_question_count > 0 {
-                            status_amber().into()
-                        } else {
-                            theme.muted_foreground
-                        },
-                        theme,
-                    ))
-                    .child(kpi_chip(
-                        t(lang, "成果物", "Artifacts"),
-                        artifacts.len().to_string(),
-                        theme.foreground,
-                        theme,
-                    ))
-                    .child(kpi_chip(
-                        t(lang, "メンバー", "Members"),
-                        member_count.to_string(),
-                        theme.foreground,
-                        theme,
-                    )),
-            );
+            });
 
         // Operational Banners (Startup Recovery / QuotaExceeded / Completed Memory / Priority Approvals & Questions)
         let recovery_banners = self.render_board_operational_banners(
@@ -2648,6 +3173,180 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let mut items: Vec<AnyElement> = Vec::new();
+
+        // 0. Escalated Permission Requests ("ユーザーの判断が必要です") & Leader Triage Status
+        let quest_session_ids: HashSet<&str> = self
+            .sessions
+            .iter()
+            .filter(|s| s.quest_id.as_deref() == Some(quest.id.as_str()))
+            .map(|s| s.id.as_str())
+            .collect();
+        let triaging_count = self
+            .quest_ui
+            .triaging_permissions
+            .values()
+            .filter(|p| quest_session_ids.contains(p.session_id.as_str()))
+            .count();
+        if triaging_count > 0 {
+            items.push(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_1p5()
+                    .bg(accent().opacity(0.08))
+                    .border_b_1()
+                    .border_color(accent().opacity(0.3))
+                    .text_xs()
+                    .text_color(accent_text())
+                    .child(match lang {
+                        Language::Ja => format!(
+                            "🦈 Party Leader がメンバーの権限要求（{triaging_count} 件）を一次確認中です…"
+                        ),
+                        Language::En => format!(
+                            "🦈 Party Leader is triaging {triaging_count} member permission request(s)…"
+                        ),
+                    })
+                    .into_any_element(),
+            );
+        }
+        for perm in self
+            .pending_permissions
+            .iter()
+            .filter(|p| quest_session_ids.contains(p.session_id.as_str()))
+        {
+            let rid_allow = perm.request_id.clone();
+            let rid_deny = perm.request_id.clone();
+            let allow_opt = super::runtime::pick_permission_option_id(&perm.options, true);
+            let deny_opt = super::runtime::pick_permission_option_id(&perm.options, false);
+            let sid_open = perm.session_id.clone();
+            let pid_open = quest.project_id.clone();
+            let qid_open = quest.id.clone();
+            let session_title = self.session_title_by_id(&perm.session_id);
+            let desc_preview = if perm.description.chars().count() > 200 {
+                format!(
+                    "{}…",
+                    perm.description.chars().take(200).collect::<String>()
+                )
+            } else {
+                perm.description.clone()
+            };
+            items.push(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .bg(status_amber().opacity(0.14))
+                    .border_b_1()
+                    .border_color(status_amber().opacity(0.5))
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(status_amber())
+                                            .child(t(
+                                                lang,
+                                                "⚠ ユーザーの判断が必要です",
+                                                "⚠ User decision required",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("[{session_title}] {}", perm.title)),
+                                    ),
+                            )
+                            .when(!desc_preview.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(desc_preview),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when_some(allow_opt, |el, opt_id| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "qb-perm-allow-{}",
+                                        perm.request_id
+                                    )))
+                                    .xsmall()
+                                    .primary()
+                                    .label(t(lang, "許可", "Allow"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.answer_permission(
+                                            &rid_allow,
+                                            Some(opt_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "qb-perm-deny-{}",
+                                    perm.request_id
+                                )))
+                                .xsmall()
+                                .outline()
+                                .label(t(lang, "拒否", "Deny"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.answer_permission(
+                                        &rid_deny,
+                                        deny_opt.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "qb-perm-jump-{}",
+                                    perm.request_id
+                                )))
+                                .xsmall()
+                                .ghost()
+                                .label("↗")
+                                .tooltip(t(lang, "セッションを開く", "Open session"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_quest_session_from_board(
+                                        &pid_open,
+                                        &qid_open,
+                                        Some(sid_open.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         // 1. Startup recovery banner
         if let (Some(r), Some(ref rec_report)) = (run, &self.quest_ui.startup_recovery_report) {
@@ -3175,6 +3874,22 @@ impl SameAppView {
                                         this.refresh_quest_board_state();
                                         cx.notify();
                                     }))
+                            })
+                            .when(!members_to_show.is_empty(), |el| {
+                                let pid_all_fa = plan.id.clone();
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "qb-plan-all-fa-{}",
+                                        plan.id
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(t(lang, "⚡ 全員 Full Access", "⚡ All Full Access"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_all_draft_members_full_access(&pid_all_fa);
+                                        cx.notify();
+                                    })),
+                                )
                             }),
                     ),
             )
@@ -3901,17 +4616,336 @@ impl SameAppView {
                 )
             })
             .when(tasks.is_empty(), |el| {
-                el.child(board_empty_card(
-                    t(lang, "タスクがまだ定義されていません", "No tasks defined yet"),
-                    t(
-                        lang,
-                        "Party Leader が実行計画（quest_propose_plan）を提案すると、ここにタスクがカンバン形式で表示されます。",
-                        "Tasks will appear here once the Party Leader proposes an execution plan.",
-                    ),
-                    theme,
-                ))
+                // Reference Layout #2: during Clarifying, show a live Quest Definition card
+                // alongside the right-hand Party Leader chat instead of a bare empty box.
+                let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
+                el.child(
+                    div()
+                        .v_flex()
+                        .gap_3()
+                        .p_4()
+                        .rounded(px(10.0))
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .pb_2()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.foreground)
+                                        .child(t(lang, "Quest Definition（目的整理）", "Quest Definition")),
+                                )
+                                .when(mem_enabled, |el| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(status_green().opacity(0.14))
+                                            .text_xs()
+                                            .text_color(status_green())
+                                            .child("✓ Project Memory"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.muted_foreground)
+                                                .child(t(lang, "目的", "Objective")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme.foreground)
+                                                .child(if quest.goal.trim().is_empty() {
+                                                    t(lang, "Party Leader と対話して整理中…", "Clarifying with Party Leader…")
+                                                        .to_string()
+                                                } else {
+                                                    quest.goal.clone()
+                                                }),
+                                        ),
+                                )
+                                .when(!quest.background.trim().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(t(lang, "背景", "Background")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child(quest.background.clone()),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.muted_foreground)
+                                                .child(t(lang, "成功条件", "Success Criteria")),
+                                        )
+                                        .when(quest.success_criteria.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(t(lang, "未確定", "Not finalized yet")),
+                                            )
+                                        })
+                                        .children(quest.success_criteria.iter().map(|c| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(format!("• {c}"))
+                                        })),
+                                )
+                                .when(!quest.constraints.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(t(lang, "制約", "Constraints")),
+                                            )
+                                            .children(quest.constraints.iter().map(|c| {
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child(format!("• {c}"))
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(t(
+                                    lang,
+                                    "右側の Party Leader と対話して目的が固まると、実行計画とタスクが自動的にここに展開されます。",
+                                    "Chat with Party Leader on the right; once aligned, the execution plan and tasks will appear here.",
+                                )),
+                        ),
+                )
             })
             .when(!tasks.is_empty(), |el| el.child(columns_row))
+            // Reference Layout #1: Bottom live PARTY shark avatar strip
+            .when(
+                !self.quest_board_ui.run_members.is_empty()
+                    || self
+                        .quest_board_ui
+                        .latest_plan
+                        .as_ref()
+                        .is_some_and(|p| !p.party_members.is_empty()),
+                |el| {
+                    let q_pid_strip = quest.project_id.clone();
+                    let q_id_strip = quest.id.clone();
+                    let leader_sid_strip = quest.leader_session_id.clone();
+                    let leader_active = leader_sid_strip
+                        .as_deref()
+                        .is_some_and(|sid| self.is_session_running(sid));
+                    let total_party = 1
+                        + if !self.quest_board_ui.run_members.is_empty() {
+                            self.quest_board_ui.run_members.len()
+                        } else {
+                            self.quest_board_ui
+                                .latest_plan
+                                .as_ref()
+                                .map(|p| p.party_members.len())
+                                .unwrap_or(0)
+                        };
+                    let mut strip = div()
+                        .h_flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(format!("PARTY · {total_party}")),
+                        )
+                        // Party Leader avatar pill
+                        .child({
+                            let pid_l = q_pid_strip.clone();
+                            let qid_l = q_id_strip.clone();
+                            div()
+                                .id("qb-party-strip-leader")
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(if leader_active {
+                                    Hsla::from(accent()).opacity(0.6)
+                                } else {
+                                    theme.border
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_quest_session_from_board(
+                                        &pid_l,
+                                        &qid_l,
+                                        leader_sid_strip.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(div().text_xs().child("🦈"))
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(if leader_active {
+                                            Hsla::from(accent_text())
+                                        } else {
+                                            Hsla::from(status_green())
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child("Leader"),
+                                )
+                        });
+
+                    if !self.quest_board_ui.run_members.is_empty() {
+                        for (idx, m) in self.quest_board_ui.run_members.iter().enumerate() {
+                            let dot_color: Hsla = match m.status {
+                                PartyMemberStatus::Working => accent_text().into(),
+                                PartyMemberStatus::Completed => status_green().into(),
+                                PartyMemberStatus::Blocked
+                                | PartyMemberStatus::Paused
+                                | PartyMemberStatus::WaitingApproval => status_amber().into(),
+                                PartyMemberStatus::Failed => status_red().into(),
+                                PartyMemberStatus::Idle => theme.muted_foreground,
+                            };
+                            let pid_m = q_pid_strip.clone();
+                            let qid_m = q_id_strip.clone();
+                            let sid_m = m.session_id.clone();
+                            strip = strip.child(
+                                div()
+                                    .id(SharedString::from(format!("qb-party-strip-m-{idx}")))
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(if m.status == PartyMemberStatus::Working {
+                                        Hsla::from(accent()).opacity(0.6)
+                                    } else {
+                                        theme.border
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if sid_m.is_some() {
+                                            this.open_quest_session_from_board(
+                                                &pid_m,
+                                                &qid_m,
+                                                sid_m.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.quest_board_ui.active_tab =
+                                                QuestBoardTab::PartyQuota;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(div().text_xs().child("🦈"))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(m.role.clone()),
+                                    ),
+                            );
+                        }
+                    } else if let Some(ref plan) = self.quest_board_ui.latest_plan {
+                        for (idx, m) in plan.party_members.iter().enumerate() {
+                            strip = strip.child(
+                                div()
+                                    .id(SharedString::from(format!("qb-party-strip-p-{idx}")))
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(div().text_xs().child("🦈"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(m.role.clone()),
+                                    ),
+                            );
+                        }
+                    }
+                    el.child(strip)
+                },
+            )
             .when_some(selected_task, |el, task| {
                 el.child(self.render_selected_task_inspector(quest, task, theme, lang, cx))
             })
@@ -4238,14 +5272,16 @@ impl SameAppView {
             .map(|n| n.task.depends_on.len())
             .sum();
 
+        // Reference Layout #5: Top-down layered DAG flow (centered stages with vertical connectors)
         let graph = div()
             .id("qb-dag-scroll")
-            .h_flex()
+            .v_flex()
             .flex_1()
             .min_h_0()
-            .items_start()
-            .gap_3()
-            .overflow_scroll()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .overflow_y_scroll()
             .children(layers.iter().enumerate().flat_map(|(stage_idx, nodes)| {
                 let mut elems: Vec<AnyElement> = Vec::new();
                 if stage_idx > 0 {
@@ -4254,31 +5290,39 @@ impl SameAppView {
                             .v_flex()
                             .items_center()
                             .justify_center()
-                            .pt_8()
-                            .px_1()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("→")
+                            .py_0p5()
+                            .child(div().w(px(2.0)).h(px(14.0)).bg(theme.border))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("↓"),
+                            )
                             .into_any_element(),
                     );
                 }
 
                 let stage_col = div()
-                    .v_flex()
-                    .w(px(264.0))
-                    .flex_shrink_0()
-                    .gap_2()
-                    .p_2p5()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_stretch()
+                    .justify_center()
+                    .gap_3()
+                    .w_full()
+                    .px_3()
+                    .py_2()
                     .rounded(px(8.0))
-                    .bg(theme.sidebar)
+                    .bg(theme.sidebar.opacity(0.45))
                     .border_1()
                     .border_color(theme.border)
                     .child(
                         div()
+                            .w_full()
                             .h_flex()
                             .items_center()
                             .justify_between()
+                            .pb_1()
                             .child(
                                 div()
                                     .text_xs()
@@ -5199,19 +6243,39 @@ impl SameAppView {
             .filter(|p| p.enabled)
             .collect();
 
+        let compact = self.quest_board_ui.party_compact_mode;
         let mut roster_section = div()
             .v_flex()
             .gap_2()
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(t(
-                        lang,
-                        "パーティメンバー稼働状況・ライブ介入",
-                        "PARTY ROSTER, LIVE WORKLOAD & INTERVENTIONS",
-                    )),
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(t(
+                                lang,
+                                "パーティメンバー稼働状況・ライブ介入",
+                                "PARTY ROSTER, LIVE WORKLOAD & INTERVENTIONS",
+                            )),
+                    )
+                    .child(
+                        Button::new("qb-party-compact-toggle")
+                            .xsmall()
+                            .when(compact, |b| b.primary())
+                            .when(!compact, |b| b.ghost())
+                            .label(t(lang, "コンパクト表示", "Compact"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quest_board_ui.party_compact_mode =
+                                    !this.quest_board_ui.party_compact_mode;
+                                cx.notify();
+                            })),
+                    ),
             )
             // Party Leader card
             .child(
@@ -5227,44 +6291,64 @@ impl SameAppView {
                     .border_color(accent().opacity(0.4))
                     .child(
                         div()
-                            .v_flex()
-                            .gap_0p5()
+                            .h_flex()
+                            .items_center()
+                            .gap_2p5()
                             .min_w_0()
                             .child(
                                 div()
-                                    .h_flex()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(accent().opacity(0.18))
+                                    .flex()
                                     .items_center()
-                                    .flex_wrap()
-                                    .gap_2()
+                                    .justify_center()
+                                    .text_base()
+                                    .child("🦈"),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_0p5()
+                                    .min_w_0()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(accent_text())
-                                            .child("Party Leader"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(if leader_running {
-                                                Hsla::from(accent()).opacity(0.18)
-                                            } else {
-                                                theme.background
-                                            })
-                                            .text_xs()
-                                            .text_color(if leader_running {
-                                                Hsla::from(accent_text())
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .child(if leader_running {
-                                                t(lang, "応答中", "Working")
-                                            } else {
-                                                t(lang, "待機中", "Idle")
-                                            }),
-                                    )
+                                            .h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(accent_text())
+                                                    .child("PARTY LEADER"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(if leader_running {
+                                                        Hsla::from(accent()).opacity(0.18)
+                                                    } else {
+                                                        theme.background
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if leader_running {
+                                                        Hsla::from(accent_text())
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    })
+                                                    .child(if leader_running {
+                                                        t(lang, "応答中", "Working")
+                                                    } else if quest.status == QuestStatus::Running {
+                                                        t(lang, "メンバーからの報告を監視中", "Monitoring reports")
+                                                    } else {
+                                                        t(lang, "待機中", "Idle")
+                                                    }),
+                                            )
                                     .when(pending_events > 0, |el| {
                                         el.child(
                                             div()
@@ -5305,6 +6389,7 @@ impl SameAppView {
                                         "要件の明確化・計画策定・結果評価と再計画の調整を担当",
                                         "Coordinates alignment, planning, task evaluation, and replanning",
                                     )),
+                            ),
                             ),
                     )
                     .child(
@@ -5408,8 +6493,9 @@ impl SameAppView {
                     .provider_id
                     .as_deref()
                     .unwrap_or(self.config.default_provider_id.as_str());
-                let quota_badge = self.provider_quota_summary(prov_id).map(|q| {
+                let quota_info = self.provider_quota_summary(prov_id).map(|q| {
                     let rem = fmt_pct(q.remaining_percent);
+                    let ratio = (q.remaining_percent as f32 / 100.0).clamp(0.0, 1.0);
                     let col = if q.exhausted || q.remaining_percent <= 5.0 {
                         status_red()
                     } else if q.remaining_percent <= 20.0 {
@@ -5423,8 +6509,11 @@ impl SameAppView {
                             Language::En => format!("{rem}% left"),
                         },
                         col,
+                        ratio,
                     )
                 });
+                let quota_badge = quota_info.as_ref().map(|(label, col, _)| (label.clone(), *col));
+                let quota_bar = quota_info.map(|(label, col, ratio)| (label, col, ratio));
                 let pid_m = quest.project_id.clone();
                 let qid_m = quest.id.clone();
                 let m_sid = member.session_id.clone();
@@ -5448,7 +6537,8 @@ impl SameAppView {
                 let mut member_card = div()
                     .v_flex()
                     .gap_1p5()
-                    .p_3()
+                    .when(compact, |el| el.px_2p5().py_1p5())
+                    .when(!compact, |el| el.p_3())
                     .rounded(px(8.0))
                     .bg(theme.sidebar)
                     .border_1()
@@ -5470,6 +6560,7 @@ impl SameAppView {
                                     .gap_2()
                                     .flex_wrap()
                                     .min_w_0()
+                                    .child(div().text_xs().child("🦈"))
                                     .child(
                                         div()
                                             .text_xs()
@@ -5773,6 +6864,44 @@ impl SameAppView {
                                     })),
                             ),
                     );
+                }
+
+                if !compact {
+                    if let Some((q_label, q_col, q_ratio)) = quota_bar {
+                        member_card = member_card.child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .pt_1()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(theme.muted_foreground)
+                                                .child(t(lang, "利用枠残量", "Quota Remaining")),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(q_col)
+                                                .child(q_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme.border)
+                                        .overflow_hidden()
+                                        .child(div().h_full().w(relative(q_ratio)).bg(q_col)),
+                                ),
+                        );
+                    }
                 }
 
                 roster_section = roster_section.child(member_card);
@@ -7312,32 +8441,6 @@ fn clear_report_bullet_block(
         }))
 }
 
-fn kpi_chip(label: &str, value: String, value_color: Hsla, theme: &Theme) -> Div {
-    div()
-        .h_flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
-        .bg(theme.background)
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(value_color)
-                .child(value),
-        )
-}
-
 fn board_empty_card(title: &str, subtitle: &str, theme: &Theme) -> Div {
     div()
         .v_flex()
@@ -7397,7 +8500,7 @@ mod tests {
 
     #[test]
     fn kanban_columns_cover_all_six_distinct_columns_and_statuses() {
-        assert_eq!(KanbanColumn::ALL.len(), 6);
+        assert_eq!(KanbanColumn::ALL.len(), 4);
         assert_eq!(KanbanColumn::from_status(None), KanbanColumn::Pending);
         assert_eq!(
             KanbanColumn::from_status(Some(QuestTaskStatus::Pending)),
@@ -7405,15 +8508,15 @@ mod tests {
         );
         assert_eq!(
             KanbanColumn::from_status(Some(QuestTaskStatus::Ready)),
-            KanbanColumn::Ready
+            KanbanColumn::Pending
         );
         assert_eq!(
             KanbanColumn::from_status(Some(QuestTaskStatus::Running)),
-            KanbanColumn::Running
+            KanbanColumn::Working
         );
         assert_eq!(
             KanbanColumn::from_status(Some(QuestTaskStatus::CompletionReported)),
-            KanbanColumn::Running
+            KanbanColumn::Working
         );
         assert_eq!(
             KanbanColumn::from_status(Some(QuestTaskStatus::Blocked)),
@@ -7424,16 +8527,16 @@ mod tests {
             KanbanColumn::Blocked
         );
         assert_eq!(
-            KanbanColumn::from_status(Some(QuestTaskStatus::Completed)),
-            KanbanColumn::Completed
+            KanbanColumn::from_status(Some(QuestTaskStatus::Failed)),
+            KanbanColumn::Blocked
         );
         assert_eq!(
-            KanbanColumn::from_status(Some(QuestTaskStatus::Failed)),
-            KanbanColumn::Failed
+            KanbanColumn::from_status(Some(QuestTaskStatus::Completed)),
+            KanbanColumn::Done
         );
         assert_eq!(
             KanbanColumn::from_status(Some(QuestTaskStatus::Cancelled)),
-            KanbanColumn::Failed
+            KanbanColumn::Done
         );
     }
 
