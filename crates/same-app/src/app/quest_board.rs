@@ -2852,219 +2852,58 @@ impl SameAppView {
                             })
                     }))
             })
-            // 3-Question At-a-Glance Summary Strip:
-            // (1) What are the sharks doing now? (2) What do I need to decide? (3) What remains to finish?
-            .child({
-                let quest_session_ids: HashSet<&str> = self
-                    .sessions
-                    .iter()
-                    .filter(|s| s.quest_id.as_deref() == Some(quest.id.as_str()))
-                    .map(|s| s.id.as_str())
-                    .collect();
-                let escalated_perm_count = self
-                    .pending_permissions
-                    .iter()
-                    .filter(|p| quest_session_ids.contains(p.session_id.as_str()))
-                    .count();
-                let decision_count = escalated_perm_count
-                    + priority.open_question_count
-                    + usize::from(priority.has_pending_plan_approval)
-                    + usize::from(priority.needs_completion_confirmation);
-
-                let active_sharks: Vec<String> = board_tasks
-                    .iter()
-                    .filter(|t| {
-                        matches!(
-                            t.status,
-                            Some(QuestTaskStatus::Running)
-                                | Some(QuestTaskStatus::CompletionReported)
+            // Compact task progress bar (Reference Layout #1: "TASKS  2 / 6 completed")
+            .when(total_tasks > 0, |el| {
+                el.child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.muted_foreground)
+                                        .child("TASKS"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(match lang {
+                                            Language::Ja => {
+                                                format!("{completed_tasks} / {total_tasks} 完了")
+                                            }
+                                            Language::En => {
+                                                format!("{completed_tasks} / {total_tasks} completed")
+                                            }
+                                        }),
+                                ),
                         )
-                    })
-                    .take(3)
-                    .map(|t| format!("🦈 {}: {}", t.assignee_label, t.title))
-                    .collect();
-                let q1_text = if !active_sharks.is_empty() {
-                    active_sharks.join(" · ")
-                } else if any_quest_session_running {
-                    t(lang, "🦈 Party Leader が対応中", "🦈 Party Leader is active").to_string()
-                } else if quest.status == QuestStatus::Completed {
-                    t(lang, "✓ クエスト完了", "✓ Quest completed").to_string()
-                } else {
-                    t(lang, "待機中（稼働タスクなし）", "Idle (no active tasks)").to_string()
-                };
-
-                let q2_text = if decision_count > 0 {
-                    match lang {
-                        Language::Ja => format!("⚠ {decision_count} 件の判断が必要です"),
-                        Language::En => format!("⚠ {decision_count} decision(s) needed"),
-                    }
-                } else {
-                    t(lang, "✓ 現在の判断待ちなし", "✓ No decisions needed").to_string()
-                };
-
-                let remaining_tasks = total_tasks.saturating_sub(completed_tasks);
-                let q3_text = if total_tasks == 0 {
-                    if quest.status == QuestStatus::Clarifying {
-                        t(lang, "目的・成功条件の整理中", "Clarifying objective & criteria")
-                            .to_string()
-                    } else {
-                        t(lang, "実行計画の策定待ち", "Waiting for execution plan").to_string()
-                    }
-                } else if remaining_tasks == 0 {
-                    if quest.status == QuestStatus::Completed {
-                        t(lang, "すべてのタスク完了済み", "All tasks completed").to_string()
-                    } else {
-                        t(
-                            lang,
-                            "全タスク完了 · Quest Clear 確認待ち",
-                            "All tasks done · awaiting Quest Clear",
-                        )
-                        .to_string()
-                    }
-                } else {
-                    match lang {
-                        Language::Ja => {
-                            format!("残り {remaining_tasks} タスク ({completed_tasks}/{total_tasks} 完了)")
-                        }
-                        Language::En => {
-                            format!("{remaining_tasks} task(s) left ({completed_tasks}/{total_tasks} done)")
-                        }
-                    }
-                };
-
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    // Q1: Now
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(if !active_sharks.is_empty() {
-                                Hsla::from(accent()).opacity(0.45)
-                            } else {
-                                theme.border
-                            })
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t(lang, "今、サメたちは何をしているか", "What sharks are doing")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if !active_sharks.is_empty() {
-                                        Hsla::from(accent_text())
-                                    } else {
-                                        theme.foreground
-                                    })
-                                    .truncate()
-                                    .child(q1_text),
-                            ),
-                    )
-                    // Q2: Decisions
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(if decision_count > 0 {
-                                Hsla::from(status_amber()).opacity(0.12)
-                            } else {
-                                theme.background
-                            })
-                            .border_1()
-                            .border_color(if decision_count > 0 {
-                                Hsla::from(status_amber()).opacity(0.55)
-                            } else {
-                                theme.border
-                            })
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t(lang, "自分が判断すること", "Decisions for you")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if decision_count > 0 {
-                                        Hsla::from(status_amber())
-                                    } else {
-                                        Hsla::from(status_green())
-                                    })
-                                    .truncate()
-                                    .child(q2_text),
-                            ),
-                    )
-                    // Q3: Remaining + Progress bar
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .gap_1()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(t(lang, "達成まであと何が必要か", "Remaining to goal")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(q3_text),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(5.0))
-                                    .rounded_full()
-                                    .bg(theme.border)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(progress_ratio))
-                                            .bg(if completed_tasks == total_tasks && total_tasks > 0
-                                            {
-                                                status_green()
-                                            } else {
-                                                accent()
-                                            }),
-                                    ),
-                            ),
-                    )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(theme.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(progress_ratio))
+                                        .bg(if completed_tasks == total_tasks {
+                                            status_green()
+                                        } else {
+                                            accent()
+                                        }),
+                                ),
+                        ),
+                )
             });
 
         // Operational Banners (Startup Recovery / QuotaExceeded / Completed Memory / Priority Approvals & Questions)
