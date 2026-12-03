@@ -1395,7 +1395,7 @@ fn execute_native_tool_blocking(
                         proposed.insert("constraints".into(), json!(new_cs));
                     }
                     let question_text = format!(
-                        "[Approval Required] Proposed Quest objective/constraint change while running: {}. To apply this change, pause the Quest run and confirm below; otherwise keep the current approved definition.",
+                        "[Approval Required] Proposed Quest objective/constraint change while running: {}. Answering here notifies the Party Leader of your preference; to actually apply the change, pause the Quest run so the Party Leader can update the definition.",
                         parts.join(" | ")
                     );
                     return match storage.add_quest_question(
@@ -1404,7 +1404,8 @@ fn execute_native_tool_blocking(
                         Some(session_id),
                         question_text,
                         vec![
-                            "Approve (I will pause the run so the change can be applied)".to_string(),
+                            "Approve direction (notify Leader — pause run separately to apply)"
+                                .to_string(),
                             "Keep current approved objective & constraints".to_string(),
                         ],
                     ) {

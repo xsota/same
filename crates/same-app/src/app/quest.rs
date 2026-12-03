@@ -33,9 +33,11 @@ pub(super) struct QuestUiState {
     /// Leader event IDs currently in flight per leader session; only marked delivered in SQLite
     /// after the corresponding Leader turn finishes with `Succeeded`.
     pub in_flight_leader_events: HashMap<String, Vec<String>>,
-    /// Queued MemberInstruction IDs currently in flight per member session (`session_id -> (run_id, ids)`);
-    /// only marked delivered in SQLite once the member turn finishes with `Succeeded`.
-    pub in_flight_member_instructions: HashMap<String, (String, Vec<String>)>,
+    /// Queued MemberInstruction IDs currently in flight per member session
+    /// (`session_id -> (run_id, ids, is_standalone)`):
+    /// `is_standalone == true` for standalone follow-up instruction turns and `false` when
+    /// piggybacked on a task attempt. Only marked delivered in SQLite on `Succeeded`.
+    pub in_flight_member_instructions: HashMap<String, (String, Vec<String>, bool)>,
     /// `(run_id, member_id)` pairs whose standalone instruction delivery failed (non-quota) or was
     /// stopped by the user; kept paused from automatic re-delivery until explicit retry, new
     /// instruction, task dispatch, or run resume.

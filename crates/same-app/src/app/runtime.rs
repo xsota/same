@@ -1827,9 +1827,10 @@ impl SameAppView {
                         .paused_instruction_members
                         .remove(&(run.id.clone(), member.id.clone()));
                     if !pending_inst_ids.is_empty() {
-                        self.quest_ui
-                            .in_flight_member_instructions
-                            .insert(session_id.clone(), (run.id.clone(), pending_inst_ids));
+                        self.quest_ui.in_flight_member_instructions.insert(
+                            session_id.clone(),
+                            (run.id.clone(), pending_inst_ids, false),
+                        );
                     }
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.messages.push(user_msg);
@@ -2151,9 +2152,10 @@ impl SameAppView {
                     let _ = self.storage.append_message(&user_msg);
                     let _ = self.storage.insert_agent_run(&agent_run);
                     let ids: Vec<String> = instructions.into_iter().map(|i| i.id).collect();
-                    self.quest_ui
-                        .in_flight_member_instructions
-                        .insert(session_id.clone(), (run.id.clone(), ids));
+                    self.quest_ui.in_flight_member_instructions.insert(
+                        session_id.clone(),
+                        (run.id.clone(), ids, true),
+                    );
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.messages.push(user_msg);
                         cx.notify();
@@ -2201,7 +2203,7 @@ impl SameAppView {
             .quest_ui
             .in_flight_member_instructions
             .remove(session_id);
-        if let Some((_, ref inst_ids)) = in_flight_inst {
+        if let Some((_, ref inst_ids, _)) = in_flight_inst {
             if succeeded {
                 let _ = self.storage.mark_member_instructions_delivered(inst_ids);
             }
@@ -2270,7 +2272,7 @@ impl SameAppView {
         }
 
         // 1b. Standalone follow-up instruction turn for a Party Member
-        if let Some((run_id, _)) = in_flight_inst {
+        if let Some((run_id, _, true)) = in_flight_inst {
             if let TurnFinishOutcome::Failed {
                 kind: TaskFailureKind::QuotaExhausted,
                 ref error,
@@ -2491,7 +2493,7 @@ impl SameAppView {
         let (run_id, quest_id, active_task_title) =
             if let Ok(Some((task, _attempt))) = self.storage.get_active_attempt_for_session(sid) {
                 (task.run_id, task.quest_id, Some(task.title))
-            } else if let Some((inst_run_id, _)) =
+            } else if let Some((inst_run_id, _, true)) =
                 self.quest_ui.in_flight_member_instructions.get(sid)
             {
                 let Ok(Some(run)) = self.storage.get_quest_run(inst_run_id) else {
@@ -2514,34 +2516,10 @@ impl SameAppView {
             return false;
         };
 
-        let base_mode = member
-            .approval_mode
-            .unwrap_or(self.config.default_approval_mode);
-        let wd_read_only = self
-            .storage
-            .get_session_workdir(sid)
-            .ok()
-            .flatten()
-            .is_some_and(|w| w.mode == WorkdirMode::ReadOnly);
-        let is_read_only = base_mode == ApprovalMode::Plan || wd_read_only;
-
-        // Fast path 1: FullAccess member (non-ReadOnly) -> auto-approve without bothering user.
-        if !is_read_only && base_mode == ApprovalMode::FullAccess {
-            if let Some(opt_id) = pick_permission_option_id(&request.options, true) {
-                let mgr = self.agent_manager.clone();
-                let rid = request.request_id.clone();
-                self.rt.spawn(async move {
-                    mgr.respond_permission(&rid, Some(opt_id)).await;
-                });
-                self.logs.push(format!(
-                    "[quest-runtime] Auto-approved FullAccess permission for {} ({}): {}",
-                    member.name, member.role, request.title
-                ));
-                return true;
-            }
-        }
-
-        // Fast path 2: Route to Party Leader for first-line triage before escalating to user.
+        // Route any surfaced Party Member permission request (including safety prompts that a
+        // provider intentionally surfaced even in FullAccess mode) to the Party Leader for
+        // first-line triage before escalating to the human user. Routine FullAccess tool calls
+        // are already auto-allowed inside same-agent's provider adapters before reaching here.
         let leader_provider_and_model = quest
             .leader_session_id
             .as_deref()
@@ -2711,8 +2689,9 @@ impl SameAppView {
     /// still stopping after task cancellation).
     fn active_standalone_member_sessions_for_run(&self, run_id: &str) -> Vec<String> {
         let mut sessions = Vec::new();
-        for (sid, (inst_run_id, _)) in &self.quest_ui.in_flight_member_instructions {
-            if inst_run_id == run_id
+        for (sid, (inst_run_id, _, is_standalone)) in &self.quest_ui.in_flight_member_instructions {
+            if *is_standalone
+                && inst_run_id == run_id
                 && self.is_session_running(sid)
                 && !sessions.contains(sid)
             {
@@ -2733,7 +2712,8 @@ impl SameAppView {
 
     /// Cancels any bound member sessions in `run_id` that are still running in the provider
     /// despite having neither an active DB task attempt nor a tracked standalone instruction turn
-    /// (for example, right after Party Leader cancels an in-flight task via MCP `task_cancel`).
+    /// (for example, right after Party Leader cancels an in-flight task via MCP `task_cancel`,
+    /// including task turns that carried piggybacked member instructions).
     fn cancel_orphaned_member_sessions_for_run(
         &mut self,
         run_id: &str,
@@ -2751,9 +2731,13 @@ impl SameAppView {
                     && !self
                         .quest_ui
                         .in_flight_member_instructions
-                        .contains_key(sid)
+                        .get(sid)
+                        .is_some_and(|(_, _, is_standalone)| *is_standalone)
             })
             .collect();
+        for sid in &orphaned {
+            self.quest_ui.in_flight_member_instructions.remove(sid);
+        }
         if !orphaned.is_empty() {
             self.cancel_sessions_with_retry(orphaned.clone(), cx);
         }

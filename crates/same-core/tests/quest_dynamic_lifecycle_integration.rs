@@ -1301,4 +1301,50 @@ fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_paus
         .unwrap();
     assert_eq!(t5_after.assigned_party_member_id, orig_assignee);
     assert_eq!(t5_after.status, QuestTaskStatus::Failed);
+
+    // 5. Reassigning a pending/ready task transfers its undelivered task-scoped instructions
+    //    to the newly assigned approved member in the same transaction.
+    let (_r_inst, t6) = storage
+        .add_runtime_task(
+            &run.id,
+            &pid,
+            Some(&leader_sid),
+            DynamicTaskAdd {
+                planned_task_id: "t6".into(),
+                title: "Task with queued instruction".into(),
+                description: "Will be reassigned before dispatch".into(),
+                assigned_member_id: "dev-1".into(),
+                depends_on: vec![prereq_task.planned_task_id.clone()],
+                can_run_parallel: true,
+                acceptance_criteria: vec![],
+                max_retries: None,
+            },
+        )
+        .unwrap();
+    let old_m_id = t6.assigned_party_member_id.clone();
+    storage
+        .enqueue_member_instruction(
+            &run.id,
+            "dev-1",
+            &pid,
+            Some(&leader_sid),
+            Some(&t6.id),
+            "Remember to validate edge cases",
+        )
+        .unwrap();
+    let (_r_re, t6_reassigned) = storage
+        .reassign_runtime_task(&t6.id, &pid, Some(&leader_sid), "dev-2")
+        .unwrap();
+    assert_ne!(t6_reassigned.assigned_party_member_id, old_m_id);
+    let old_pending = storage
+        .list_pending_member_instructions(&run.id, &old_m_id)
+        .unwrap();
+    assert!(old_pending.iter().all(|i| i.task_id.as_deref() != Some(t6.id.as_str())));
+    let new_pending = storage
+        .list_pending_member_instructions(&run.id, &t6_reassigned.assigned_party_member_id)
+        .unwrap();
+    assert!(new_pending
+        .iter()
+        .any(|i| i.task_id.as_deref() == Some(t6.id.as_str())
+            && i.content.contains("validate edge cases")));
 }

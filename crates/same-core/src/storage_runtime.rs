@@ -3249,6 +3249,14 @@ fn update_runtime_task_tx(
              WHERE id = ?1 AND status IN ('failed', 'blocked') AND current_task_id IS NULL",
             params![old_member_id, now_str],
         )?;
+        // Transfer any undelivered task-scoped instructions to the newly assigned member so
+        // they are injected when the new assignee runs this task instead of stranding on the old one.
+        tx.execute(
+            "UPDATE quest_member_instructions
+             SET party_member_id = ?2
+             WHERE run_id = ?1 AND task_id = ?3 AND party_member_id = ?4 AND delivered = 0",
+            params![run.id, task.assigned_party_member_id, task.id, old_member_id],
+        )?;
     }
 
     if deps_changed {
