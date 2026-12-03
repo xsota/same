@@ -512,6 +512,10 @@ enum UiAsyncMsg {
         project_id: String,
         result: Result<same_agent::ConsolidationOutcome, String>,
     },
+    LeaderPermissionTriaged {
+        request_id: String,
+        result: same_agent::LeaderPermissionTriageResult,
+    },
     WorkspaceFilesLoaded {
         generation: u64,
         root: PathBuf,
@@ -3401,6 +3405,9 @@ impl SameAppView {
                     result,
                 );
             }
+            UiAsyncMsg::LeaderPermissionTriaged { request_id, result } => {
+                self.on_leader_permission_triaged(request_id, result, cx);
+            }
             UiAsyncMsg::SkillsSynced { result, manual } => {
                 let lang = self.config.language;
                 self.skills_ui.syncing = false;
@@ -3992,6 +3999,9 @@ impl SameAppView {
                         .spawn(async move { mgr.respond_permission(&rid, None).await });
                     return (false, false);
                 }
+                if self.try_handle_quest_member_permission(&request, cx) {
+                    return (false, false);
+                }
                 if !self.is_selected_session(&request.session_id) {
                     let title = self.session_title_by_id(&request.session_id);
                     let detail = t(self.config.language, "承認待ち", "Approval needed").to_string();
@@ -4054,6 +4064,7 @@ impl SameAppView {
                 request_id,
                 remaining,
             } => {
+                self.quest_ui.triaging_permissions.remove(&request_id);
                 self.pending_permissions
                     .retain(|p| p.request_id != request_id);
                 if self.is_selected_session(&session_id) {

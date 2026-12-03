@@ -775,9 +775,194 @@ async fn run_acp_oneshot(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderPermissionTriageDecision {
+    /// Routine operation safely within the approved Quest goal, plan, and member constraints.
+    Approve,
+    /// Requires genuine human judgment (destructive/external side-effects, scope/goal change,
+    /// or ambiguous product decision).
+    Escalate,
+    /// Explicitly violates Quest or member constraints.
+    Deny,
+}
+
+#[derive(Debug, Clone)]
+pub struct LeaderPermissionTriageInput {
+    pub quest_title: String,
+    pub quest_goal: String,
+    pub quest_constraints: Vec<String>,
+    pub member_name: String,
+    pub member_role: String,
+    pub member_constraints: Vec<String>,
+    pub task_title: Option<String>,
+    pub request_title: String,
+    pub request_description: String,
+    pub language: Language,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderPermissionTriageResult {
+    pub decision: LeaderPermissionTriageDecision,
+    pub reason: String,
+}
+
+pub fn build_leader_permission_triage_prompt(input: &LeaderPermissionTriageInput) -> String {
+    let lang_hint = match input.language {
+        Language::Ja => "Write `reason` concisely in Japanese (1 short sentence).",
+        Language::En => "Write `reason` concisely in English (1 short sentence).",
+    };
+    let q_constraints = if input.quest_constraints.is_empty() {
+        "(none)".to_string()
+    } else {
+        input.quest_constraints.join("; ")
+    };
+    let m_constraints = if input.member_constraints.is_empty() {
+        "(none)".to_string()
+    } else {
+        input.member_constraints.join("; ")
+    };
+    let task_line = input
+        .task_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("Active Task: {}\n", ContextManager::sanitize_text(s)))
+        .unwrap_or_default();
+
+    format!(
+        "You are the Party Leader of a SAME Quest triaging a tool/command permission request from a Party Member BEFORE bothering the human user.\n\
+         Your job is to protect the user from unnecessary routine approval prompts while escalating anything that truly requires human judgment.\n\n\
+         Quest: {}\n\
+         Goal: {}\n\
+         Quest Constraints: {}\n\
+         Member: {} ({})\n\
+         Member Constraints: {}\n\
+         {}\n\
+         Permission Request Title: {}\n\
+         Permission Request Detail:\n{}\n\n\
+         Decision policy:\n\
+         - \"approve\": Routine local development, research, build, lint, test, git status/diff/commit on a worktree, or workspace file edits clearly within the approved Quest goal and constraints.\n\
+         - \"escalate\": Destructive or irreversible actions (deleting user data, resetting main branch), external side-effects (git push, deploying, publishing, writing to external APIs/production), scope/philosophy changes, or ambiguous product decisions that genuinely need the human user's decision.\n\
+         - \"deny\": Clearly violates an explicit Quest or Member constraint (e.g. pushing when constraints forbid push).\n\n\
+         Return ONLY a single JSON object with no markdown prose outside it:\n\
+         {{\"decision\": \"approve\" | \"escalate\" | \"deny\", \"reason\": \"...\"}}\n\
+         {}",
+        ContextManager::sanitize_text(&input.quest_title),
+        ContextManager::sanitize_text(&input.quest_goal),
+        ContextManager::sanitize_text(&q_constraints),
+        ContextManager::sanitize_text(&input.member_name),
+        ContextManager::sanitize_text(&input.member_role),
+        ContextManager::sanitize_text(&m_constraints),
+        task_line,
+        ContextManager::sanitize_text(&input.request_title),
+        ContextManager::sanitize_text(&input.request_description),
+        lang_hint,
+    )
+}
+
+pub fn parse_leader_triage_output(raw: &str) -> Result<LeaderPermissionTriageResult> {
+    let trimmed = raw.trim();
+    let json_slice = if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        &trimmed[start..=end]
+    } else {
+        bail!("Leader triage response did not contain a JSON object");
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(json_slice).context("Failed to parse Leader triage JSON")?;
+    let decision_str = val
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("Missing 'decision' field in Leader triage JSON"))?;
+    let decision = match decision_str.as_str() {
+        "approve" | "allow" => LeaderPermissionTriageDecision::Approve,
+        "escalate" | "ask_user" | "ask" => LeaderPermissionTriageDecision::Escalate,
+        "deny" | "reject" => LeaderPermissionTriageDecision::Deny,
+        other => bail!("Unknown Leader triage decision '{other}'"),
+    };
+    let reason = val
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(|s| ContextManager::sanitize_text(s.trim()))
+        .unwrap_or_default();
+    Ok(LeaderPermissionTriageResult { decision, reason })
+}
+
+/// Runs an isolated, read-only, tool-free oneshot triage using the Party Leader's provider/model
+/// to decide whether a Party Member's permission request can be approved within the Quest scope
+/// or must be escalated to the human user. Fails closed (`Escalate`) on timeout or parse error.
+pub async fn triage_member_permission(
+    provider: &ProviderConfig,
+    model_override: Option<&str>,
+    target: &ExecTarget,
+    input: &LeaderPermissionTriageInput,
+) -> LeaderPermissionTriageResult {
+    let model = resolve_model_override(provider, model_override);
+    let prompt = build_leader_permission_triage_prompt(input);
+    let raw_res = tokio::time::timeout(
+        Duration::from_secs(45),
+        run_isolated_oneshot(provider, model.as_deref(), target, &prompt),
+    )
+    .await;
+
+    match raw_res {
+        Ok(Ok(raw)) => match parse_leader_triage_output(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => LeaderPermissionTriageResult {
+                decision: LeaderPermissionTriageDecision::Escalate,
+                reason: match input.language {
+                    Language::Ja => {
+                        "Party Leader の一次判定結果を解析できなかったため確認をお願いします。"
+                            .to_string()
+                    }
+                    Language::En => {
+                        "Escalated because Party Leader triage output could not be parsed."
+                            .to_string()
+                    }
+                },
+            },
+        },
+        Ok(Err(_)) | Err(_) => LeaderPermissionTriageResult {
+            decision: LeaderPermissionTriageDecision::Escalate,
+            reason: match input.language {
+                Language::Ja => {
+                    "Party Leader の一次判定がタイムアウトまたは失敗したため確認をお願いします。"
+                        .to_string()
+                }
+                Language::En => {
+                    "Escalated because Party Leader triage timed out or failed.".to_string()
+                }
+            },
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_leader_triage_output_handles_fenced_json_and_all_decisions() {
+        let approve = parse_leader_triage_output(
+            "```json\n{\"decision\": \"approve\", \"reason\": \"Routine cargo test\"}\n```",
+        )
+        .unwrap();
+        assert_eq!(approve.decision, LeaderPermissionTriageDecision::Approve);
+        assert_eq!(approve.reason, "Routine cargo test");
+
+        let escalate = parse_leader_triage_output(
+            "{\"decision\": \"escalate\", \"reason\": \"Needs user decision before git push\"}",
+        )
+        .unwrap();
+        assert_eq!(escalate.decision, LeaderPermissionTriageDecision::Escalate);
+
+        let deny = parse_leader_triage_output(
+            "{\"decision\": \"deny\", \"reason\": \"Violates no-push constraint\"}",
+        )
+        .unwrap();
+        assert_eq!(deny.decision, LeaderPermissionTriageDecision::Deny);
+
+        assert!(parse_leader_triage_output("not json").is_err());
+    }
     use same_core::{
         ConsolidationKind, ConsolidationPlan, ConsolidationProposalDraft, MemoryApprovalStatus,
         MemoryCategory, MemorySourceKind, MemoryStatus,

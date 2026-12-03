@@ -14,7 +14,9 @@ pub mod skills;
 pub mod stats;
 
 pub use consolidation::{
-    consolidate_project_memories, consolidate_quest, consolidate_session, ConsolidationOutcome,
+    consolidate_project_memories, consolidate_quest, consolidate_session, triage_member_permission,
+    ConsolidationOutcome, LeaderPermissionTriageDecision, LeaderPermissionTriageInput,
+    LeaderPermissionTriageResult,
 };
 pub use manager::{
     classify_provider_error, is_claude_subscription_error, is_quota_exceeded_error, AgentManager,

@@ -2194,6 +2194,9 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) {
         let succeeded = matches!(outcome, TurnFinishOutcome::Succeeded);
+        self.quest_ui
+            .triaging_permissions
+            .retain(|_, req| req.session_id != session_id);
         let in_flight_inst = self
             .quest_ui
             .in_flight_member_instructions
@@ -2468,6 +2471,229 @@ impl SameAppView {
                 false
             }
         }
+    }
+
+    /// Handles a Party Member `PermissionRequest` before escalating it to the human user:
+    /// 1. If the member is approved for `FullAccess` (and not ReadOnly), auto-approves
+    ///    immediately so the member can work freely like a normal FullAccess session.
+    /// 2. Otherwise, routes the request to the Quest's Party Leader for lightweight first-line
+    ///    triage (`same_agent::triage_member_permission`), escalating to the user only when
+    ///    human judgment is genuinely needed.
+    ///
+    /// Returns `true` if handled/triaged here (caller should NOT immediately prompt the user).
+    pub(super) fn try_handle_quest_member_permission(
+        &mut self,
+        request: &same_core::PermissionRequest,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sid = &request.session_id;
+        // Identify whether this session belongs to a Party Member in a Quest run.
+        let (run_id, quest_id, active_task_title) =
+            if let Ok(Some((task, _attempt))) = self.storage.get_active_attempt_for_session(sid) {
+                (task.run_id, task.quest_id, Some(task.title))
+            } else if let Some((inst_run_id, _)) =
+                self.quest_ui.in_flight_member_instructions.get(sid)
+            {
+                let Ok(Some(run)) = self.storage.get_quest_run(inst_run_id) else {
+                    return false;
+                };
+                (run.id, run.quest_id, None)
+            } else {
+                return false;
+            };
+
+        let Ok(Some(quest)) = self.storage.get_quest(&quest_id) else {
+            return false;
+        };
+        let members = self.storage.list_party_members(&run_id).unwrap_or_default();
+        let Some(member) = members
+            .iter()
+            .find(|m| m.session_id.as_deref() == Some(sid.as_str()))
+            .cloned()
+        else {
+            return false;
+        };
+
+        let base_mode = member
+            .approval_mode
+            .unwrap_or(self.config.default_approval_mode);
+        let wd_read_only = self
+            .storage
+            .get_session_workdir(sid)
+            .ok()
+            .flatten()
+            .is_some_and(|w| w.mode == WorkdirMode::ReadOnly);
+        let is_read_only = base_mode == ApprovalMode::Plan || wd_read_only;
+
+        // Fast path 1: FullAccess member (non-ReadOnly) -> auto-approve without bothering user.
+        if !is_read_only && base_mode == ApprovalMode::FullAccess {
+            if let Some(opt_id) = pick_permission_option_id(&request.options, true) {
+                let mgr = self.agent_manager.clone();
+                let rid = request.request_id.clone();
+                self.rt.spawn(async move {
+                    mgr.respond_permission(&rid, Some(opt_id)).await;
+                });
+                self.logs.push(format!(
+                    "[quest-runtime] Auto-approved FullAccess permission for {} ({}): {}",
+                    member.name, member.role, request.title
+                ));
+                return true;
+            }
+        }
+
+        // Fast path 2: Route to Party Leader for first-line triage before escalating to user.
+        let leader_provider_and_model = quest
+            .leader_session_id
+            .as_deref()
+            .and_then(|lsid| self.storage.get_session(lsid).ok().flatten())
+            .and_then(|ls| {
+                self.config
+                    .find_provider(&ls.provider_id)
+                    .filter(|p| p.enabled)
+                    .cloned()
+                    .map(|p| (p, ls.model))
+            })
+            .or_else(|| self.resolve_consolidation_provider().ok());
+
+        let Some((leader_provider, leader_model)) = leader_provider_and_model else {
+            // No available Leader provider -> fall back to asking the user directly.
+            return false;
+        };
+
+        let detail = if request.description.trim().is_empty() {
+            request
+                .tool_call_id
+                .as_ref()
+                .and_then(|tid| {
+                    self.live_drafts
+                        .get(sid)
+                        .and_then(|d| d.tool_calls.iter().find(|tc| &tc.id == tid))
+                        .and_then(|tc| tc.input.clone())
+                })
+                .unwrap_or_default()
+        } else {
+            request.description.clone()
+        };
+
+        let triage_input = same_agent::LeaderPermissionTriageInput {
+            quest_title: quest.title.clone(),
+            quest_goal: quest.goal.clone(),
+            quest_constraints: quest.constraints.clone(),
+            member_name: member.name.clone(),
+            member_role: member.role.clone(),
+            member_constraints: member.constraints.clone(),
+            task_title: active_task_title,
+            request_title: request.title.clone(),
+            request_description: detail,
+            language: self.config.language,
+        };
+
+        let rid = request.request_id.clone();
+        self.quest_ui
+            .triaging_permissions
+            .insert(rid.clone(), request.clone());
+
+        let (exec, project_workdir) = self.exec_pref_for_project(&quest.project_id);
+        let tx = self.ui_tx.clone();
+        self.logs.push(format!(
+            "[quest-triage] Asking Party Leader ({}) to triage permission '{}' from {}",
+            leader_provider.name, request.title, member.name
+        ));
+        self.rt.spawn(async move {
+            let target = same_agent::exec::resolve_target(exec, &project_workdir).await;
+            let result = same_agent::triage_member_permission(
+                &leader_provider,
+                leader_model.as_deref(),
+                &target,
+                &triage_input,
+            )
+            .await;
+            let _ = tx.send(UiAsyncMsg::LeaderPermissionTriaged {
+                request_id: rid,
+                result,
+            });
+        });
+        cx.notify();
+        true
+    }
+
+    /// Applies the Party Leader's first-line triage decision for a Party Member `PermissionRequest`.
+    pub(super) fn on_leader_permission_triaged(
+        &mut self,
+        request_id: String,
+        result: same_agent::LeaderPermissionTriageResult,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut request) = self.quest_ui.triaging_permissions.remove(&request_id) else {
+            return;
+        };
+        if !self.live_drafts.contains_key(&request.session_id) {
+            let mgr = self.agent_manager.clone();
+            self.rt
+                .spawn(async move { mgr.respond_permission(&request_id, None).await });
+            return;
+        }
+        let lang = self.config.language;
+        match result.decision {
+            same_agent::LeaderPermissionTriageDecision::Approve => {
+                if let Some(opt_id) = pick_permission_option_id(&request.options, true) {
+                    let mgr = self.agent_manager.clone();
+                    let rid = request_id.clone();
+                    self.rt.spawn(async move {
+                        mgr.respond_permission(&rid, Some(opt_id)).await;
+                    });
+                    self.logs.push(format!(
+                        "[quest-triage] Party Leader approved '{}': {}",
+                        request.title, result.reason
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+            same_agent::LeaderPermissionTriageDecision::Deny => {
+                let opt_id = pick_permission_option_id(&request.options, false);
+                let mgr = self.agent_manager.clone();
+                let rid = request_id.clone();
+                self.rt.spawn(async move {
+                    mgr.respond_permission(&rid, opt_id).await;
+                });
+                self.logs.push(format!(
+                    "[quest-triage] Party Leader denied '{}': {}",
+                    request.title, result.reason
+                ));
+                cx.notify();
+                return;
+            }
+            same_agent::LeaderPermissionTriageDecision::Escalate => {}
+        }
+
+        // Escalate to the human user with the Leader's concise rationale.
+        if !result.reason.trim().is_empty() {
+            let prefix = match lang {
+                Language::Ja => format!("[Party Leader からの確認依頼] {}", result.reason),
+                Language::En => format!("[Party Leader Escalation] {}", result.reason),
+            };
+            if request.description.trim().is_empty() {
+                request.description = prefix;
+            } else {
+                request.description = format!("{prefix}\n\n{}", request.description);
+            }
+        }
+        if !self.is_selected_session(&request.session_id) {
+            let title = self.session_title_by_id(&request.session_id);
+            let detail = t(lang, "ユーザーの判断が必要です", "Decision needed").to_string();
+            self.note(NoteKind::Warning, format!("{detail}: {title}"));
+            self.push_background_alert(&request.session_id, NoteKind::Warning, detail);
+        } else {
+            self.focus_approval = true;
+            self.mark_feed_tail_dirty();
+        }
+        self.notify_waiting(
+            &request.session_id,
+            t(lang, "ユーザーの判断が必要です", "Decision needed"),
+        );
+        self.pending_permissions.push(request);
+        cx.notify();
     }
 
     fn cancel_sessions_async(&self, session_ids: &[String]) {
@@ -3274,6 +3500,25 @@ fn sanitize_git_branch_segment(raw: &str, fallback: &str) -> String {
     }
 }
 
+pub(super) fn pick_permission_option_id(
+    options: &[same_core::PermissionOption],
+    allow: bool,
+) -> Option<String> {
+    if allow {
+        options
+            .iter()
+            .find(|o| o.kind == "allow_once")
+            .or_else(|| options.iter().find(|o| o.kind.starts_with("allow")))
+            .map(|o| o.id.clone())
+    } else {
+        options
+            .iter()
+            .find(|o| o.kind == "reject_once")
+            .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")))
+            .map(|o| o.id.clone())
+    }
+}
+
 #[allow(dead_code)]
 fn _path_exists(p: &str) -> bool {
     Path::new(p).exists()
@@ -3282,6 +3527,29 @@ fn _path_exists(p: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_permission_option_id_prefers_once_variants() {
+        let opts = vec![
+            same_core::PermissionOption {
+                id: "always".into(),
+                name: "Always".into(),
+                kind: "allow_always".into(),
+            },
+            same_core::PermissionOption {
+                id: "once".into(),
+                name: "Once".into(),
+                kind: "allow_once".into(),
+            },
+            same_core::PermissionOption {
+                id: "deny".into(),
+                name: "Deny".into(),
+                kind: "reject_once".into(),
+            },
+        ];
+        assert_eq!(pick_permission_option_id(&opts, true).as_deref(), Some("once"));
+        assert_eq!(pick_permission_option_id(&opts, false).as_deref(), Some("deny"));
+    }
 
     #[test]
     fn live_refresh_and_dynamic_dispatch_tool_matchers_cover_leader_mcp_tools() {

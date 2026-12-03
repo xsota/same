@@ -40,6 +40,9 @@ pub(super) struct QuestUiState {
     /// stopped by the user; kept paused from automatic re-delivery until explicit retry, new
     /// instruction, task dispatch, or run resume.
     pub paused_instruction_members: HashSet<(String, String)>,
+    /// Party Member `PermissionRequest`s currently being triaged by the Party Leader before
+    /// deciding whether user approval is genuinely required (`request_id -> PermissionRequest`).
+    pub triaging_permissions: HashMap<String, same_core::PermissionRequest>,
     /// Additional user instructions queued while a Party Leader turn is busy (`leader_session_id -> Vec<String>`).
     pub pending_leader_instructions: HashMap<String, Vec<String>>,
     /// Quest run IDs that have tasks deferred due to temporary global concurrency limits,
@@ -96,6 +99,7 @@ impl QuestUiState {
             in_flight_leader_events: HashMap::new(),
             in_flight_member_instructions: HashMap::new(),
             paused_instruction_members: HashSet::new(),
+            triaging_permissions: HashMap::new(),
             pending_leader_instructions: HashMap::new(),
             deferred_dispatch_runs: Vec::new(),
             deferred_retry_scheduled: false,
@@ -794,6 +798,17 @@ impl SameAppView {
             return;
         };
         member.approval_mode = next_approval_mode(member.approval_mode);
+    }
+
+    /// Sets every editable draft member in `plan_id` to `ApprovalMode::FullAccess` in one click
+    /// so users can let the party work freely without per-command confirmation prompts.
+    pub(super) fn set_all_draft_members_full_access(&mut self, plan_id: &str) {
+        let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
+            return;
+        };
+        for member in members.iter_mut() {
+            member.approval_mode = Some(ApprovalMode::FullAccess);
+        }
     }
 
     /// Renders the collapsible Quest Overview, Structured Questions, and Plan Approval panel
@@ -2782,17 +2797,42 @@ impl SameAppView {
                 );
             }
 
-            // Party members
+            // Party members header + 1-click "All Full Access" button
+            let pid_all_fa = plan.id.clone();
             plan_box = plan_box.child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(format!(
-                        "{} ({})",
-                        t(lang, "パーティ編成案", "Party Roster"),
-                        members_to_show.len()
-                    )),
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(format!(
+                                "{} ({})",
+                                t(lang, "パーティ編成案", "Party Roster"),
+                                members_to_show.len()
+                            )),
+                    )
+                    .when(
+                        plan.status == QuestPlanStatus::Proposed && !members_to_show.is_empty(),
+                        |el| {
+                            el.child(
+                                Button::new(gpui::SharedString::from(format!(
+                                    "quest-plan-all-full-access-{}",
+                                    plan.id
+                                )))
+                            .xsmall()
+                            .ghost()
+                            .label(t(lang, "⚡ 全員 Full Access", "⚡ All Full Access"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_all_draft_members_full_access(&pid_all_fa);
+                                cx.notify();
+                            })),
+                        )
+                    }),
             );
 
             for (m_idx, m) in members_to_show.iter().enumerate() {
