@@ -2898,7 +2898,14 @@ impl SameAppView {
     }
 
     fn retry_deferred_quest_dispatches(&mut self, cx: &mut Context<Self>) {
-        if self.quest_ui.deferred_dispatch_runs.is_empty() {
+        let had_runs = !self.quest_ui.deferred_dispatch_runs.is_empty();
+        let leader_sids: Vec<String> = self
+            .quest_ui
+            .pending_leader_instructions
+            .keys()
+            .cloned()
+            .collect();
+        if !had_runs && leader_sids.is_empty() {
             return;
         }
         let pending_runs = std::mem::take(&mut self.quest_ui.deferred_dispatch_runs);
@@ -2906,6 +2913,13 @@ impl SameAppView {
             self.dispatch_ready_quest_tasks(&rid, cx);
             self.deliver_pending_member_instructions(&rid, cx);
             self.deliver_pending_leader_events(&rid, cx);
+        }
+        for lsid in leader_sids {
+            if !self.is_session_running(&lsid) {
+                if let Ok(Some((qid, _))) = self.storage.get_quest_by_leader_session(&lsid) {
+                    let _ = self.drain_next_pending_leader_instruction(&qid, &lsid, cx);
+                }
+            }
         }
         self.refresh_active_quest_state();
         cx.notify();

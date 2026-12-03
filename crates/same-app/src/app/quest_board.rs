@@ -1230,10 +1230,7 @@ impl SameAppView {
             .iter()
             .map(|crit| {
                 let lc = crit.trim().to_lowercase();
-                verified_lower.is_empty()
-                    || verified_lower
-                        .iter()
-                        .any(|v| v == &lc || v.contains(&lc) || lc.contains(v))
+                !lc.is_empty() && verified_lower.contains(&lc)
             })
             .collect();
 

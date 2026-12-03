@@ -2170,6 +2170,12 @@ impl Storage {
                  WHERE id = ?1 AND status IN ('failed', 'blocked')",
                 params![old_member_id, now_str],
             )?;
+            tx.execute(
+                "UPDATE quest_member_instructions
+                 SET party_member_id = ?2
+                 WHERE run_id = ?1 AND task_id = ?3 AND party_member_id = ?4 AND delivered = 0",
+                params![run.id, target_member.id, task.id, old_member_id],
+            )?;
         }
         tx.execute(
             "UPDATE party_members
