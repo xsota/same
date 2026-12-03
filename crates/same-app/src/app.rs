@@ -4800,6 +4800,35 @@ impl SameAppView {
             }
         }
 
+        // Load the Quest attached to this session (if any) directly from SQLite so handover,
+        // ReadOnly enforcement, and MCP updates are always authoritative. Fail closed if a
+        // quest_id is attached but cannot be loaded.
+        let (session_quest, quest_lookup_failed) = match session.quest_id.as_deref() {
+            Some(qid) => match self.storage.get_quest_scoped(qid, &project.id) {
+                Ok(Some(q)) => (Some(q), false),
+                Ok(None) | Err(_) => (None, true),
+            },
+            None => (None, false),
+        };
+        let active_leader_quest = session_quest
+            .as_ref()
+            .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
+        let is_party_leader = active_leader_quest.is_some();
+        let is_former_leader = session_quest
+            .as_ref()
+            .is_some_and(|q| q.leader_session_id.is_some() && !is_party_leader);
+        let exec_policy = quest::resolve_chat_session_execution_policy(
+            self.session_mode(&session),
+            read_only,
+            quest_lookup_failed,
+            session_quest.as_ref().map(|q| q.status),
+            session_quest
+                .as_ref()
+                .is_some_and(|q| q.leader_session_id.is_some()),
+            is_party_leader,
+            is_former_leader,
+        );
+
         // Build Project/Global Memory context prefix (strictly scoped to the active project,
         // secret-redacted, framed as untrusted reference data, plus mandatory memory usage guidance).
         let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
@@ -4838,31 +4867,13 @@ impl SameAppView {
                     budget_tokens: self.config.memory.inject_budget_tokens,
                     include_personal: global_mem_enabled,
                     native_mcp_enabled: proj_mem_enabled || global_mem_enabled,
-                    read_only,
+                    read_only: exec_policy.read_only,
                 },
             );
             payload.rendered_prompt
         } else {
             None
         };
-
-        // Load the Quest attached to this session (if any) directly from SQLite so handover
-        // and MCP updates are always authoritative. Fail closed if a quest_id is attached
-        // but cannot be loaded.
-        let (session_quest, quest_lookup_failed) = match session.quest_id.as_deref() {
-            Some(qid) => match self.storage.get_quest_scoped(qid, &project.id) {
-                Ok(Some(q)) => (Some(q), false),
-                Ok(None) | Err(_) => (None, true),
-            },
-            None => (None, false),
-        };
-        let active_leader_quest = session_quest
-            .as_ref()
-            .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
-        let is_party_leader = active_leader_quest.is_some();
-        let is_former_leader = session_quest
-            .as_ref()
-            .is_some_and(|q| q.leader_session_id.is_some() && !is_party_leader);
 
         let quest_state_snapshot: Option<String> = active_leader_quest.map(|q| {
             let latest_plan = self
@@ -4878,7 +4889,7 @@ impl SameAppView {
                 q,
                 latest_plan.as_ref(),
                 &questions,
-                read_only,
+                !exec_policy.allow_quest_planning_mutations,
             )
         });
         let quest_leader_prefix: Option<String> = quest_state_snapshot.as_ref().map(|state| {
@@ -5043,34 +5054,7 @@ impl SameAppView {
             }
         }
 
-        // Lock workspace writes and external MCP mutations whenever:
-        // - an attached Quest could not be resolved (fail closed), OR
-        // - the session is a former/non-leader session on a leader-managed Quest, OR
-        // - the Quest is in a planning/pre-execution status (Clarifying, Planning, AwaitingApproval,
-        //   Approved), OR a leader-managed Quest is in Active/Paused where proposing a plan
-        //   would move it back to AwaitingApproval mid-turn.
-        // Legacy quests without a leader (`leader_session_id == None` & `Active`) keep normal behavior.
-        let quest_write_gate = quest_lookup_failed
-            || session_quest.as_ref().is_some_and(|q| {
-                is_former_leader
-                    || matches!(
-                        q.status,
-                        same_core::QuestStatus::Clarifying
-                            | same_core::QuestStatus::Planning
-                            | same_core::QuestStatus::AwaitingApproval
-                            | same_core::QuestStatus::Approved
-                    )
-                    || (q.leader_session_id.is_some()
-                        && matches!(
-                            q.status,
-                            same_core::QuestStatus::Active | same_core::QuestStatus::Paused
-                        ))
-            });
-        let mode = if read_only || quest_write_gate {
-            ApprovalMode::Plan
-        } else {
-            self.session_mode(&session)
-        };
+        let mode = exec_policy.mode;
         let exec = self.exec_pref();
         let explicit_skill_pairs: Vec<(String, PathBuf)> = explicit_skills
             .into_iter()
@@ -5148,7 +5132,7 @@ impl SameAppView {
             attachments,
             exec,
             mode,
-            read_only: read_only || quest_write_gate,
+            read_only: exec_policy.read_only,
             fallback_handoff_prompt,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
@@ -5171,7 +5155,7 @@ impl SameAppView {
                 },
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                allow_quest_planning_mutations: !read_only && is_party_leader && quest_write_gate,
+                allow_quest_planning_mutations: exec_policy.allow_quest_planning_mutations,
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
@@ -10168,10 +10152,11 @@ impl SameAppView {
         let (body, plan) = split_plan(raw_body);
         let plan = plan.map(str::to_string);
         let error = error.map(str::to_string);
-        // Only the session's latest reply offers to implement its plan.
+        // Only the session's latest reply offers to implement its plan (never on ReadOnly Party Leaders).
         let plan_actionable = !is_live
             && self.messages.last().is_some_and(|m| m.id == msg.id)
-            && !self.is_session_running(&msg.session_id);
+            && !self.is_session_running(&msg.session_id)
+            && !self.is_party_leader_session_cached(&msg.session_id);
 
         div()
             .v_flex()

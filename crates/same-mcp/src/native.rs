@@ -3078,13 +3078,25 @@ mod tests {
         assert_ne!(ro_status_res.is_error, Some(true));
         assert_eq!(ro_status_code, "ok");
 
-        // Leader with allow_quest_mutations_in_read_only: all 6 tools listed while memory_propose stays blocked in RO
+        // Leader with allow_quest_mutations_in_read_only: all 11 leader tools listed while memory_propose stays blocked in RO
         let gate_pol = leader_policy(&fx.project_id, &fx.quest_id, &fx.leader_id, true);
         let gate_names: Vec<String> = list_native_tools(&gate_pol, true)
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        for name in dynamic_tools {
+        for name in [
+            "quest_get",
+            "quest_update_objective",
+            "quest_propose_plan",
+            "quest_request_input",
+            "quest_submit_evaluation",
+            "party_get_status",
+            "task_create",
+            "task_update",
+            "task_cancel",
+            "party_send_message",
+            "party_propose_member",
+        ] {
             assert!(gate_names.contains(&name.to_string()), "missing {name}");
         }
         assert!(!gate_names.contains(&"memory_propose".to_string()));

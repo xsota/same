@@ -760,7 +760,7 @@ fn is_allowed_in_read_only_acp(params: &Value) -> bool {
     if matches!(kind, "read" | "search" | "think") {
         return true;
     }
-    if kind == "other" {
+    if matches!(kind, "" | "other") {
         let title = tool_call
             .get("title")
             .and_then(Value::as_str)
@@ -1424,6 +1424,36 @@ mod file_uri_tests {
         assert!(is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_memory_list")));
         assert!(is_allowed_in_read_only_acp(&make_params("other", "Run mcp_same_quest_propose_plan")));
         assert!(is_allowed_in_read_only_acp(&make_params("other", "mcp_same_task_complete")));
+
+        // Every Party Leader SAME Native MCP tool is allowed in ReadOnly ACP
+        for leader_tool in [
+            "quest_get",
+            "quest_update_objective",
+            "quest_propose_plan",
+            "quest_request_input",
+            "quest_submit_evaluation",
+            "party_get_status",
+            "task_create",
+            "task_update",
+            "task_cancel",
+            "party_send_message",
+            "party_propose_member",
+        ] {
+            assert!(
+                is_allowed_in_read_only_acp(&make_params(
+                    "other",
+                    &format!("Run mcp_same_{leader_tool}")
+                )),
+                "ReadOnly ACP should allow mcp_same_{leader_tool}"
+            );
+            assert!(
+                is_allowed_in_read_only_acp(&make_params(
+                    "",
+                    &format!("mcp__same__{leader_tool}")
+                )),
+                "ReadOnly ACP should allow mcp__same__{leader_tool} when kind is omitted"
+            );
+        }
 
         let allowed_resp = handle_read_only_permission_request(&make_params(
             "other",

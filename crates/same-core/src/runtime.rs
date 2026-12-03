@@ -1314,6 +1314,11 @@ impl LeaderEventPromptBuilder {
         }
         out.push_str("</same_leader_events>\n\n");
 
+        out.push_str(
+            "[Party Leader Constraint — Read Only / Delegation Only]\n\
+             You operate strictly in Read Only (delegation-only) mode: NEVER directly edit files, write implementation code, or run modifying shell commands yourself. Always delegate implementation, fixes, and verification work to approved Party Members via `task_create` / `party_send_message` (or propose a new member / permission expansion via `party_propose_member`).\n\n",
+        );
+
         let all_done = events
             .iter()
             .any(|e| e.kind == LeaderEventKind::AllTasksCompleted);
@@ -1328,8 +1333,9 @@ impl LeaderEventPromptBuilder {
                 "[Party Leader Action Required — All Tasks Completed]\n\
                  All planned tasks have completed, which does NOT automatically mean the Quest objective is achieved.\n\
                  1. Verify the collected results and artifacts against the Quest's objective and success criteria.\n\
-                 2. Call `quest_submit_evaluation` with your structured evaluation summary (`ready_for_completion: true` if criteria are met, or `false` with unresolved gaps, outcomes, decisions, lessons_learned, and unresolved_items).\n\
-                 3. Do NOT claim the Quest is finally Completed — only the user can explicitly complete the Quest.\n",
+                 2. If additional fixes or verification are needed, delegate them to approved Party Members via `task_create` / `party_send_message` (or `party_propose_member` if a new member or permission expansion is required) — do NOT edit files yourself.\n\
+                 3. Call `quest_submit_evaluation` with your structured evaluation summary (`ready_for_completion: true` if criteria are met, or `false` with unresolved gaps, outcomes, decisions, lessons_learned, and unresolved_items).\n\
+                 4. Do NOT claim the Quest is finally Completed — only the user can explicitly complete the Quest.\n",
             );
         } else if has_quota {
             out.push_str(

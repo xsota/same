@@ -9,7 +9,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
 use same_core::{
-    ApprovalMode, ContextManager, LeaderEvent, MemberInstruction, PartyMemberRuntime,
+    ApprovalMode, ContextManager, Language, LeaderEvent, MemberInstruction, PartyMemberRuntime,
     PartyMemberStatus, PlannedPartyMember, Quest, QuestPlan, QuestPlanStatus, QuestQuestion,
     QuestQuestionStatus, QuestRun, QuestRunStatus, QuestStatus, QuestTaskRuntime, QuestTaskStatus,
     Session, StartupRecoveryReport, TaskAttempt, TaskFailureKind,
@@ -203,6 +203,91 @@ pub(super) fn quest_status_badge_label(
     }
 }
 
+/// Effective execution/MCP policy computed for a session turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SessionExecutionPolicy {
+    pub mode: ApprovalMode,
+    pub read_only: bool,
+    pub allow_quest_planning_mutations: bool,
+}
+
+/// Resolves the enforced execution policy for a chat turn.
+///
+/// Party Leader sessions are unconditionally locked to Read Only (`ApprovalMode::Plan`
+/// with `read_only = true`) across all Quest statuses so the Leader never edits files or
+/// runs mutating shell commands directly, while keeping `allow_quest_planning_mutations = true`
+/// so SAME Native MCP coordination tools remain usable under Read Only.
+pub(super) fn resolve_chat_session_execution_policy(
+    session_mode: ApprovalMode,
+    workdir_read_only: bool,
+    quest_lookup_failed: bool,
+    session_quest_status: Option<QuestStatus>,
+    session_quest_has_leader: bool,
+    is_party_leader: bool,
+    is_former_leader: bool,
+) -> SessionExecutionPolicy {
+    if is_party_leader {
+        return SessionExecutionPolicy {
+            mode: ApprovalMode::Plan,
+            read_only: true,
+            allow_quest_planning_mutations: true,
+        };
+    }
+
+    // Lock workspace writes and external MCP mutations whenever:
+    // - an attached Quest could not be resolved (fail closed), OR
+    // - the session is a former/non-leader session on a leader-managed Quest, OR
+    // - the Quest is in a planning/pre-execution status (Clarifying, Planning, AwaitingApproval,
+    //   Approved), OR a leader-managed Quest is in Active/Paused.
+    // Legacy quests without a leader (`leader_session_id == None` & `Active`) keep normal behavior.
+    let quest_write_gate = quest_lookup_failed
+        || is_former_leader
+        || session_quest_status.is_some_and(|status| {
+            matches!(
+                status,
+                QuestStatus::Clarifying
+                    | QuestStatus::Planning
+                    | QuestStatus::AwaitingApproval
+                    | QuestStatus::Approved
+            ) || (session_quest_has_leader
+                && matches!(status, QuestStatus::Active | QuestStatus::Paused))
+        });
+
+    let read_only = workdir_read_only || quest_write_gate;
+    let mode = if read_only {
+        ApprovalMode::Plan
+    } else {
+        session_mode
+    };
+    SessionExecutionPolicy {
+        mode,
+        read_only,
+        allow_quest_planning_mutations: false,
+    }
+}
+
+/// Enforced execution policy for background Party Leader turns (`deliver_pending_leader_events`
+/// and Board/Panel `dispatch_leader_user_instruction`).
+pub(super) fn leader_runtime_execution_policy() -> SessionExecutionPolicy {
+    SessionExecutionPolicy {
+        mode: ApprovalMode::Plan,
+        read_only: true,
+        allow_quest_planning_mutations: true,
+    }
+}
+
+pub(super) fn party_leader_read_only_badge_label(lang: Language) -> &'static str {
+    t(lang, "ReadOnly（委譲専用）", "Read Only (Delegation Only)")
+}
+
+pub(super) fn party_leader_read_only_tooltip(lang: Language) -> &'static str {
+    t(
+        lang,
+        "Party Leader セッションは ReadOnly（委譲専用）に固定されています。コード編集や実装は承認済み Party Member へ割り振られます。",
+        "Party Leader sessions are locked to Read Only (delegation-only) mode. Code edits and implementation are delegated to approved Party Members.",
+    )
+}
+
 pub(super) fn approval_mode_short(mode: Option<ApprovalMode>) -> &'static str {
     match mode {
         None => "Default",
@@ -224,6 +309,26 @@ fn next_approval_mode(mode: Option<ApprovalMode>) -> Option<ApprovalMode> {
 }
 
 impl SameAppView {
+    /// Fast UI check for whether `session_id` is currently bound as an active Party Leader
+    /// in the loaded project's Quest list (zero SQLite I/O per render frame).
+    pub(super) fn is_party_leader_session_cached(&self, session_id: &str) -> bool {
+        self.quests
+            .iter()
+            .any(|q| q.leader_session_id.as_deref() == Some(session_id))
+    }
+
+    /// Authoritative check for whether `session_id` is bound as a Party Leader (checks UI cache
+    /// first, then falls back to SQLite so cross-project/stale-cache mutations cannot bypass it).
+    pub(super) fn is_party_leader_session_authoritative(&self, session_id: &str) -> bool {
+        self.is_party_leader_session_cached(session_id)
+            || self
+                .storage
+                .get_quest_by_leader_session(session_id)
+                .ok()
+                .flatten()
+                .is_some()
+    }
+
     /// Refreshes project quests and the active quest's latest plan & structured questions from SQLite.
     /// Called on session switch, `SameEvent::Quest*`, and MCP `quest_*` tool completion.
     pub(super) fn refresh_active_quest_state(&mut self) {
@@ -321,9 +426,9 @@ impl SameAppView {
     }
 
     /// Creates a new session bound as the Party Leader for `quest` and selects it.
-    /// When `inherited_workdir` is provided (e.g. promoting an isolated worktree session),
-    /// the leader session points to the same workspace path in `Shared` mode (without taking
-    /// worktree deletion ownership) so it can inspect the promoted context directly.
+    /// The leader session is always locked to `ApprovalMode::Plan` and `WorkdirMode::ReadOnly`
+    /// (without taking worktree deletion ownership when `inherited_workdir` is provided)
+    /// so it can inspect context directly while delegating all edits to approved Party Members.
     pub(super) fn create_quest_leader_session(
         &mut self,
         pid: &str,
@@ -384,34 +489,44 @@ impl SameAppView {
             model.as_deref(),
         ) {
             Ok(mut sess) => {
-                let default_mode = self.config.default_approval_mode;
+                // Party Leader sessions are always locked to Read Only (ApprovalMode::Plan)
+                // and ReadOnly workdir mode so the Leader never edits files directly.
                 let _ = self
                     .storage
-                    .set_session_approval_mode(&sess.id, Some(default_mode));
-                sess.approval_mode = Some(default_mode);
+                    .set_session_approval_mode(&sess.id, Some(ApprovalMode::Plan));
+                sess.approval_mode = Some(ApprovalMode::Plan);
+                self.agent_manager
+                    .set_session_mode(&sess.id, ApprovalMode::Plan);
                 if effort.is_some() {
                     let _ = self.storage.set_session_effort(&sess.id, effort.as_deref());
                     sess.effort = effort;
                 }
-                if let Some(src_wd) = inherited_workdir {
-                    let inherited_mode = if src_wd.mode == same_core::WorkdirMode::ReadOnly {
-                        same_core::WorkdirMode::ReadOnly
-                    } else {
-                        same_core::WorkdirMode::Shared
-                    };
+                let leader_workdir_path = inherited_workdir
+                    .as_ref()
+                    .filter(|w| !w.path.is_empty())
+                    .map(|w| w.path.clone())
+                    .or_else(|| self.current_project().map(|p| p.workdir.clone()));
+                if let Some(wd_path) = leader_workdir_path {
+                    let branch = inherited_workdir
+                        .as_ref()
+                        .and_then(|w| w.branch_name.clone())
+                        .or_else(|| self.cached_branch_for_path(std::path::Path::new(&wd_path)))
+                        .or_else(|| same_core::current_branch(std::path::Path::new(&wd_path)));
+                    let base_branch = inherited_workdir
+                        .as_ref()
+                        .and_then(|w| w.base_branch.clone())
+                        .or_else(|| branch.clone());
                     let sw = same_core::SessionWorkdir {
                         session_id: sess.id.clone(),
-                        mode: inherited_mode,
-                        path: src_wd.path,
-                        base_branch: src_wd.base_branch,
-                        branch_name: src_wd.branch_name,
+                        mode: same_core::WorkdirMode::ReadOnly,
+                        path: wd_path,
+                        base_branch,
+                        branch_name: branch,
                         is_worktree: false,
                         created_at: chrono::Utc::now(),
                     };
                     let _ = self.storage.upsert_session_workdir(&sw);
                     self.session_workdirs.insert(sess.id.clone(), sw);
-                } else if let Some(workdir) = self.current_project().map(|p| p.workdir.clone()) {
-                    self.apply_default_workdir_mode(&sess.id, &workdir);
                 }
                 if let Err(err) = self
                     .storage
@@ -955,8 +1070,10 @@ impl SameAppView {
                                     .child(quest_status_badge_label(quest.status, lang)),
                             )
                             .when(is_leader, |el| {
+                                let tip = party_leader_read_only_tooltip(lang).to_string();
                                 el.child(
                                     div()
+                                        .id("quest-panel-leader-badge")
                                         .flex_shrink_0()
                                         .px_1p5()
                                         .py_0p5()
@@ -964,7 +1081,14 @@ impl SameAppView {
                                         .bg(theme.primary.opacity(0.14))
                                         .text_xs()
                                         .text_color(accent_text())
-                                        .child("Party Leader"),
+                                        .tooltip(move |window, cx| {
+                                            gpui_component::tooltip::Tooltip::new(tip.clone())
+                                                .build(window, cx)
+                                        })
+                                        .child(format!(
+                                            "Party Leader · {}",
+                                            party_leader_read_only_badge_label(lang)
+                                        )),
                                 )
                             })
                             .when(!is_leader && has_leader_assigned, |el| {
@@ -3154,5 +3278,153 @@ mod tests {
         let (out3, trunc3) = preview_context_summary(long_jp, 5, 3);
         assert_eq!(out3, "あいうえお…");
         assert!(trunc3);
+    }
+
+    #[test]
+    fn party_leader_chat_policy_always_enforces_read_only_and_keeps_mcp_mutations_across_all_statuses(
+    ) {
+        let all_statuses = [
+            QuestStatus::Clarifying,
+            QuestStatus::Planning,
+            QuestStatus::AwaitingApproval,
+            QuestStatus::Approved,
+            QuestStatus::Running,
+            QuestStatus::Paused,
+            QuestStatus::AwaitingCompletion,
+            QuestStatus::Completed,
+            QuestStatus::Archived,
+            QuestStatus::Active,
+        ];
+        for status in all_statuses {
+            for mode in ApprovalMode::ALL {
+                for wd_ro in [false, true] {
+                    let pol = resolve_chat_session_execution_policy(
+                        mode,
+                        wd_ro,
+                        false,
+                        Some(status),
+                        true,
+                        true,
+                        false,
+                    );
+                    assert_eq!(
+                        pol,
+                        SessionExecutionPolicy {
+                            mode: ApprovalMode::Plan,
+                            read_only: true,
+                            allow_quest_planning_mutations: true,
+                        },
+                        "Party Leader must always execute in ReadOnly/Plan with quest MCP mutations enabled (status={status:?}, mode={mode:?}, wd_ro={wd_ro})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn former_leader_and_lookup_failure_fail_closed_without_mutations() {
+        let former = resolve_chat_session_execution_policy(
+            ApprovalMode::FullAccess,
+            false,
+            false,
+            Some(QuestStatus::Running),
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            former,
+            SessionExecutionPolicy {
+                mode: ApprovalMode::Plan,
+                read_only: true,
+                allow_quest_planning_mutations: false,
+            }
+        );
+
+        let lookup_err = resolve_chat_session_execution_policy(
+            ApprovalMode::AcceptEdits,
+            false,
+            true,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            lookup_err,
+            SessionExecutionPolicy {
+                mode: ApprovalMode::Plan,
+                read_only: true,
+                allow_quest_planning_mutations: false,
+            }
+        );
+    }
+
+    #[test]
+    fn normal_and_legacy_sessions_preserve_existing_approval_modes() {
+        let normal = resolve_chat_session_execution_policy(
+            ApprovalMode::AcceptEdits,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            normal,
+            SessionExecutionPolicy {
+                mode: ApprovalMode::AcceptEdits,
+                read_only: false,
+                allow_quest_planning_mutations: false,
+            }
+        );
+
+        let normal_ro = resolve_chat_session_execution_policy(
+            ApprovalMode::FullAccess,
+            true,
+            false,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            normal_ro,
+            SessionExecutionPolicy {
+                mode: ApprovalMode::Plan,
+                read_only: true,
+                allow_quest_planning_mutations: false,
+            }
+        );
+
+        // Legacy Active quest without a leader retains normal session approval mode
+        let legacy = resolve_chat_session_execution_policy(
+            ApprovalMode::Ask,
+            false,
+            false,
+            Some(QuestStatus::Active),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            legacy,
+            SessionExecutionPolicy {
+                mode: ApprovalMode::Ask,
+                read_only: false,
+                allow_quest_planning_mutations: false,
+            }
+        );
+    }
+
+    #[test]
+    fn party_leader_read_only_i18n_labels_are_localized() {
+        let ja_badge = party_leader_read_only_badge_label(Language::Ja);
+        let en_badge = party_leader_read_only_badge_label(Language::En);
+        assert!(ja_badge.contains("ReadOnly") && ja_badge.contains("委譲専用"));
+        assert!(en_badge.contains("Read Only") && en_badge.contains("Delegation"));
+        assert!(!party_leader_read_only_tooltip(Language::Ja).is_empty());
+        assert!(!party_leader_read_only_tooltip(Language::En).is_empty());
     }
 }

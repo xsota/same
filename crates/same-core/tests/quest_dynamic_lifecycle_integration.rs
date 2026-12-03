@@ -1348,3 +1348,85 @@ fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_paus
         .any(|i| i.task_id.as_deref() == Some(t6.id.as_str())
             && i.content.contains("validate edge cases")));
 }
+
+#[test]
+fn party_leader_prompts_mandate_read_only_and_member_delegation() {
+    let storage = Storage::open_in_memory().unwrap();
+    let (pid, _other_pid, _leader_sid, qid, plan_id, rev) = setup_approved_quest(&storage, None);
+    let (run, members, tasks) = storage
+        .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 2)
+        .unwrap();
+    let quest = storage.get_quest_scoped(&qid, &pid).unwrap().unwrap();
+    let plan = storage.get_latest_quest_plan(&qid, &pid).unwrap();
+
+    // 1. System skill explicitly enforces Read Only & delegation-only
+    let skill = same_core::same_party_leader_system_skill_md();
+    for token in [
+        "Read Only",
+        "Delegation-Only",
+        "NEVER directly edit files",
+        "task_create",
+        "party_send_message",
+        "party_propose_member",
+    ] {
+        assert!(
+            skill.contains(token),
+            "same_party_leader_system_skill_md() must contain '{token}'"
+        );
+    }
+
+    // 2. Leader context explicitly enforces Read Only & delegation-only
+    let ctx = QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[], false);
+    for token in [
+        "Read Only",
+        "Delegation-Only",
+        "NEVER directly edit files",
+        "task_create",
+        "party_send_message",
+        "party_propose_member",
+    ] {
+        assert!(
+            ctx.contains(token),
+            "QuestContextBuilder::build_leader_context() must contain '{token}'"
+        );
+    }
+
+    // 3. Leader event prompt enforces Read Only & delegation-only across all event types
+    for kind in [
+        same_core::LeaderEventKind::AllTasksCompleted,
+        same_core::LeaderEventKind::QuotaExceeded,
+        same_core::LeaderEventKind::AdditionalInstruction,
+        same_core::LeaderEventKind::TaskCompleted,
+    ] {
+        let ev = same_core::LeaderEvent {
+            id: format!("ev-{kind:?}"),
+            run_id: run.id.clone(),
+            quest_id: quest.id.clone(),
+            task_id: Some(tasks[0].id.clone()),
+            kind,
+            summary: "test event".into(),
+            delivered: false,
+            created_at: chrono::Utc::now(),
+            delivered_at: None,
+        };
+        let prompt = same_core::LeaderEventPromptBuilder::build_leader_event_prompt(
+            &quest,
+            &run,
+            &[ev],
+            &tasks,
+            &members,
+        );
+        for token in [
+            "Read Only",
+            "NEVER directly edit files",
+            "task_create",
+            "party_send_message",
+            "party_propose_member",
+        ] {
+            assert!(
+                prompt.contains(token),
+                "LeaderEventPromptBuilder::build_leader_event_prompt({kind:?}) must contain '{token}'"
+            );
+        }
+    }
+}

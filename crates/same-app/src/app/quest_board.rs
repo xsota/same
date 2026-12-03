@@ -1888,10 +1888,39 @@ impl SameAppView {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.foreground)
-                                            .child("Party Leader"),
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child("Party Leader"),
+                                            )
+                                            .child({
+                                                let tip = super::quest::party_leader_read_only_tooltip(lang)
+                                                    .to_string();
+                                                div()
+                                                    .id("qb-leader-readonly-badge")
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(theme.info.opacity(0.14))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.info)
+                                                    .tooltip(move |window, cx| {
+                                                        gpui_component::tooltip::Tooltip::new(
+                                                            tip.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .child(format!(
+                                                        "🔒 {}",
+                                                        super::quest::party_leader_read_only_badge_label(lang)
+                                                    ))
+                                            }),
                                     )
                                     .child(
                                         div()

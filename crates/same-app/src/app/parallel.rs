@@ -327,6 +327,9 @@ impl SameAppView {
     }
 
     pub(super) fn session_workdir_mode(&self, sid: &str) -> WorkdirMode {
+        if self.is_party_leader_session_cached(sid) {
+            return WorkdirMode::ReadOnly;
+        }
         self.session_workdirs
             .get(sid)
             .map(|sw| sw.mode)
@@ -618,6 +621,13 @@ impl SameAppView {
             );
             return;
         }
+        if self.is_party_leader_session_authoritative(sid) && mode != WorkdirMode::ReadOnly {
+            self.note(
+                NoteKind::Info,
+                super::quest::party_leader_read_only_tooltip(lang),
+            );
+            return;
+        }
         let Some(project) = self.current_project().cloned() else {
             return;
         };
@@ -723,6 +733,13 @@ impl SameAppView {
                     "実行中は作業環境を変更できません",
                     "Cannot change worktree while running",
                 ),
+            );
+            return;
+        }
+        if self.is_party_leader_session_authoritative(sid) {
+            self.note(
+                NoteKind::Info,
+                super::quest::party_leader_read_only_tooltip(lang),
             );
             return;
         }
@@ -1374,6 +1391,32 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.config.language;
+        if self.is_party_leader_session_cached(&session.id) {
+            let theme = cx.theme().clone();
+            let tip = super::quest::party_leader_read_only_tooltip(lang).to_string();
+            return div()
+                .id("chat-header-leader-readonly")
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.info.opacity(0.45))
+                .bg(theme.info.opacity(0.14))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.info)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .child(format!(
+                    "🔒 {}",
+                    super::quest::party_leader_read_only_badge_label(lang)
+                ))
+                .into_any_element();
+        }
         let sid = session.id.clone();
         let sw = self.session_workdir_record(&sid);
         let mode = sw.as_ref().map(|w| w.mode).unwrap_or(WorkdirMode::Shared);

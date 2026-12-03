@@ -145,6 +145,9 @@ const MAX_DIFF_LINES: usize = 400;
 
 impl SameAppView {
     pub(super) fn session_mode(&self, session: &Session) -> ApprovalMode {
+        if self.is_party_leader_session_cached(&session.id) {
+            return ApprovalMode::Plan;
+        }
         session
             .approval_mode
             .unwrap_or(self.config.default_approval_mode)
@@ -153,6 +156,25 @@ impl SameAppView {
     /// Sets a session's approval mode; a running agent picks it up at once
     /// (Codex applies sandbox/policy changes on the next turn).
     pub(super) fn set_mode_for(&mut self, sid: &str, mode: ApprovalMode) {
+        if !self.sessions.iter().any(|s| s.id == sid) {
+            return;
+        }
+        if self.is_party_leader_session_authoritative(sid) && mode != ApprovalMode::Plan {
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                s.approval_mode = Some(ApprovalMode::Plan);
+            }
+            let _ = self
+                .storage
+                .set_session_approval_mode(sid, Some(ApprovalMode::Plan));
+            self.agent_manager
+                .set_session_mode(sid, ApprovalMode::Plan);
+            let lang = self.config.language;
+            self.note(
+                NoteKind::Info,
+                super::quest::party_leader_read_only_tooltip(lang),
+            );
+            return;
+        }
         let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) else {
             return;
         };
@@ -188,8 +210,34 @@ impl SameAppView {
         &self,
         session: &Session,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let lang = self.config.language;
+        if self.is_party_leader_session_cached(&session.id) {
+            let theme = cx.theme().clone();
+            let tip = super::quest::party_leader_read_only_tooltip(lang).to_string();
+            return div()
+                .id("composer-mode-locked-leader")
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.info.opacity(0.45))
+                .bg(theme.info.opacity(0.14))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.info)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .child(format!(
+                    "🔒 {}",
+                    super::quest::party_leader_read_only_badge_label(lang)
+                ))
+                .into_any_element();
+        }
         let current = self.session_mode(session);
         let view = cx.entity().downgrade();
         let sid = session.id.clone();
@@ -229,6 +277,7 @@ impl SameAppView {
                 }
                 menu
             })
+            .into_any_element()
     }
 
     /// Sends an OS notification while the window is in the background.
@@ -772,6 +821,14 @@ impl SameAppView {
             return;
         };
         if self.is_session_running(&sid) {
+            return;
+        }
+        if self.is_party_leader_session_authoritative(&sid) {
+            let lang = self.config.language;
+            self.note(
+                NoteKind::Info,
+                super::quest::party_leader_read_only_tooltip(lang),
+            );
             return;
         }
         let current_mode = self

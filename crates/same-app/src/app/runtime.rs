@@ -3020,18 +3020,16 @@ impl SameAppView {
             .get_session_workdir(&leader_sid)
             .ok()
             .flatten();
-        let leader_wd_read_only = persisted_leader_wd
-            .as_ref()
-            .is_some_and(|w| w.mode == WorkdirMode::ReadOnly);
+        let exec_policy = super::quest::leader_runtime_execution_policy();
         let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
             quest,
             latest_plan.as_ref(),
             &questions,
-            leader_wd_read_only,
+            !exec_policy.allow_quest_planning_mutations,
         );
-        let full_prompt = format!(
+        let instruction_body = format!(
             "{quest_ctx}\n\n[User Additional Instruction]\n{instruction}\n\n\
-             Respond to the user's instruction and coordinate party tasks within the approved plan (`party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`) or propose changes requiring explicit approval (`party_propose_member`, `quest_request_input`)."
+             Respond in Read Only (delegation-only) mode: NEVER edit files or implement changes yourself. Coordinate party tasks with approved Party Members (`party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`) or propose changes requiring explicit approval (`party_propose_member`, `quest_request_input`)."
         );
 
         let cwd = persisted_leader_wd
@@ -3047,7 +3045,15 @@ impl SameAppView {
             .ok()
             .flatten()
             .map(|ps| ps.external_session_id);
-        let fallback_handoff = external_session_id.as_ref().map(|_| full_prompt.clone());
+        let full_prompt_with_skill = format!(
+            "{}\n\n{instruction_body}",
+            same_core::same_party_leader_system_skill_md()
+        );
+        let (full_prompt, fallback_handoff) = if external_session_id.is_some() {
+            (instruction_body, Some(full_prompt_with_skill))
+        } else {
+            (full_prompt_with_skill, None)
+        };
 
         let user_msg = Message {
             id: Uuid::new_v4().to_string(),
@@ -3102,8 +3108,8 @@ impl SameAppView {
             prompt: full_prompt,
             attachments: Vec::new(),
             exec,
-            mode: ApprovalMode::Plan,
-            read_only: true,
+            mode: exec_policy.mode,
+            read_only: exec_policy.read_only,
             fallback_handoff_prompt: fallback_handoff,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
@@ -3127,7 +3133,7 @@ impl SameAppView {
                 native_role: same_mcp::NativeMcpRole::PartyLeader,
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                allow_quest_planning_mutations: !leader_wd_read_only,
+                allow_quest_planning_mutations: exec_policy.allow_quest_planning_mutations,
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
@@ -3249,22 +3255,24 @@ impl SameAppView {
             .list_quest_questions(&quest.id, &project.id)
             .unwrap_or_default();
         // Load Leader's persisted workdir directly from SQLite (never from UI cache) so
-        // project switches cannot drop ReadOnly restrictions or point to the wrong checkout.
+        // project switches cannot point to the wrong checkout. Party Leader always runs in
+        // Read Only (delegation-only) mode while retaining SAME Native MCP coordination tools.
         let persisted_leader_wd = self
             .storage
             .get_session_workdir(&leader_sid)
             .ok()
             .flatten();
-        let leader_wd_read_only = persisted_leader_wd
-            .as_ref()
-            .is_some_and(|w| w.mode == WorkdirMode::ReadOnly);
+        let exec_policy = super::quest::leader_runtime_execution_policy();
         let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
             &quest,
             latest_plan.as_ref(),
             &questions,
-            leader_wd_read_only,
+            !exec_policy.allow_quest_planning_mutations,
         );
-        let full_prompt = format!("{quest_ctx}\n\n{event_prompt}");
+        let full_prompt = format!(
+            "{}\n\n{quest_ctx}\n\n{event_prompt}",
+            same_core::same_party_leader_system_skill_md()
+        );
 
         let cwd = persisted_leader_wd
             .as_ref()
@@ -3327,8 +3335,8 @@ impl SameAppView {
             prompt: full_prompt,
             attachments: Vec::new(),
             exec,
-            mode: ApprovalMode::Plan,
-            read_only: true,
+            mode: exec_policy.mode,
+            read_only: exec_policy.read_only,
             fallback_handoff_prompt: None,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
@@ -3352,7 +3360,7 @@ impl SameAppView {
                 native_role: same_mcp::NativeMcpRole::PartyLeader,
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                allow_quest_planning_mutations: !leader_wd_read_only,
+                allow_quest_planning_mutations: exec_policy.allow_quest_planning_mutations,
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
@@ -3670,5 +3678,13 @@ mod tests {
 
         let _ = same_core::remove_worktree(&dir, &wt_info.path, true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_runtime_policy_enforces_read_only_plan_with_quest_mutations() {
+        let pol = super::super::quest::leader_runtime_execution_policy();
+        assert_eq!(pol.mode, ApprovalMode::Plan);
+        assert!(pol.read_only);
+        assert!(pol.allow_quest_planning_mutations);
     }
 }
