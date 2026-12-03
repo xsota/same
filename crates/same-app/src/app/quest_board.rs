@@ -593,9 +593,7 @@ fn build_completion_report_input_from_draft(
             .filter(|&(i, _)| criteria_checked.get(i).copied().unwrap_or(false))
             .map(|(_, crit)| crit.clone())
             .collect();
-        if !checked_items.is_empty() {
-            input.criteria_verified = checked_items;
-        }
+        input.criteria_verified = checked_items;
     }
 
     if input.artifacts.is_empty() && !fallback_artifacts.is_empty() {

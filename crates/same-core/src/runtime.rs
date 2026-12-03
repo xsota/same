@@ -729,12 +729,12 @@ pub fn evaluate_dag_schedule(tasks: &[QuestTaskRuntime]) -> DagEvaluation {
 
     let mut eval = DagEvaluation::default();
     let mut newly_blocked: HashSet<&str> = HashSet::new();
-    // Seed transitive failure set strictly with terminal failures (`Failed` / `Cancelled`).
-    // Temporary member blockers (`Blocked`) may still be resolved later and should not
-    // permanently block downstream `Pending` tasks.
+    // Seed transitive failure set with terminal failures (`Failed` / `Cancelled`) plus any
+    // already dependency-blocked tasks so newly added downstream tasks inherit the blocker,
+    // while keeping temporary member-reported blockers distinct.
     let mut failed_or_propagated: HashSet<&str> = tasks
         .iter()
-        .filter(|t| t.status.is_terminal_failure())
+        .filter(|t| t.status.is_terminal_failure() || is_dependency_blocked(t, tasks))
         .map(|t| t.planned_task_id.as_str())
         .collect();
 
