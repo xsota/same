@@ -1247,4 +1247,58 @@ fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_paus
     let refreshed_tasks = storage.list_quest_tasks(&run.id).unwrap();
     let refreshed_t4 = refreshed_tasks.iter().find(|t| t.id == t4.id).unwrap();
     assert_eq!(refreshed_t4.status, QuestTaskStatus::Pending);
+
+    // 4. Atomic update + retry rolls back reassignment when retry budget is exhausted.
+    let (_r_budget, t5) = storage
+        .add_runtime_task(
+            &run.id,
+            &pid,
+            Some(&leader_sid),
+            DynamicTaskAdd {
+                planned_task_id: "t5".into(),
+                title: "Zero-retry task".into(),
+                description: "Exhausts budget on first failure".into(),
+                assigned_member_id: "dev-1".into(),
+                depends_on: vec![],
+                can_run_parallel: true,
+                acceptance_criteria: vec![],
+                max_retries: Some(0),
+            },
+        )
+        .unwrap();
+    let orig_assignee = t5.assigned_party_member_id.clone();
+    let (_, t5_attempt, _) = storage
+        .claim_task_attempt(&run.id, &t5.id, &m1_sess.id, None, None, false)
+        .unwrap();
+    storage
+        .finalize_task_turn(
+            &t5.id,
+            &t5_attempt.id,
+            TurnFinishOutcome::Failed {
+                kind: TaskFailureKind::Normal,
+                error: "boom".into(),
+            },
+        )
+        .unwrap();
+    let err = storage
+        .update_and_optionally_retry_runtime_task(
+            &t5.id,
+            &pid,
+            Some(&leader_sid),
+            Some(DynamicTaskUpdate {
+                assigned_member_id: Some("dev-2".into()),
+                ..Default::default()
+            }),
+            true,
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("exhausted its retry budget"));
+    let t5_after = storage
+        .list_quest_tasks(&run.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == t5.id)
+        .unwrap();
+    assert_eq!(t5_after.assigned_party_member_id, orig_assignee);
+    assert_eq!(t5_after.status, QuestTaskStatus::Failed);
 }

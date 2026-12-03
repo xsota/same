@@ -1916,6 +1916,23 @@ impl SameAppView {
 
         let mut by_member: BTreeMap<String, Vec<MemberInstruction>> = BTreeMap::new();
         for inst in pending_all {
+            // Preserve task scope: if an instruction targets a task that has not started yet
+            // (Pending/Ready/Interrupted), keep it queued so `dispatch_ready_quest_tasks` injects
+            // it directly into that task's prompt rather than delivering & acknowledging it early.
+            if let Some(ref tid) = inst.task_id {
+                let target_waiting_for_dispatch = tasks.iter().any(|t| {
+                    t.id == *tid
+                        && matches!(
+                            t.status,
+                            QuestTaskStatus::Pending
+                                | QuestTaskStatus::Ready
+                                | QuestTaskStatus::Interrupted
+                        )
+                });
+                if target_waiting_for_dispatch {
+                    continue;
+                }
+            }
             by_member
                 .entry(inst.party_member_id.clone())
                 .or_default()
@@ -1992,9 +2009,26 @@ impl SameAppView {
                 base_mode
             };
 
+            let scoped_task_labels: Vec<String> = instructions
+                .iter()
+                .filter_map(|i| i.task_id.as_deref())
+                .filter_map(|tid| tasks.iter().find(|t| t.id == tid))
+                .map(|t| {
+                    format!(
+                        "[{}] {}",
+                        t.planned_task_id,
+                        same_core::ContextManager::sanitize_text(&t.title)
+                    )
+                })
+                .collect();
+            let scope_header = if scoped_task_labels.is_empty() {
+                String::new()
+            } else {
+                format!("\nTarget Task(s): {}", scoped_task_labels.join(", "))
+            };
             let inst_block = TaskContextBuilder::format_additional_instructions(&instructions);
             let mut prompt = format!(
-                "[Quest: {} | Run: {} | Member: {} ({})]\nWorkdir: {}\n\n{}\n\
+                "[Quest: {} | Run: {} | Member: {} ({})]\nWorkdir: {}{}\n\n{}\n\
                  Please process these additional instructions strictly within your approved scope and permissions. \
                  Do not push, merge, or perform destructive actions outside the approved plan.",
                 same_core::ContextManager::sanitize_text(&quest.title),
@@ -2002,6 +2036,7 @@ impl SameAppView {
                 same_core::ContextManager::sanitize_text(&member.name),
                 same_core::ContextManager::sanitize_text(&member.role),
                 workdir_path,
+                scope_header,
                 inst_block
             );
             if is_read_only {
@@ -2191,7 +2226,7 @@ impl SameAppView {
                     .map(|m| m.name)
                     .unwrap_or_else(|| "Member".to_string());
                 if let Some(pid) = project_id {
-                    self.handle_member_quota_exceeded(
+                    if self.handle_member_quota_exceeded(
                         &task.id,
                         &task.planned_task_id,
                         &member_name,
@@ -2199,9 +2234,13 @@ impl SameAppView {
                         session_id,
                         error,
                         cx,
-                    );
-                    self.retry_deferred_quest_dispatches(cx);
-                    return;
+                    ) {
+                        self.retry_deferred_quest_dispatches(cx);
+                        return;
+                    }
+                    // If `record_quota_exceeded` could not handle the task (e.g. member already
+                    // reported `Blocked` before the provider errored), fall through to
+                    // `finalize_task_turn` so the active attempt is never stranded.
                 }
             }
 
@@ -2376,7 +2415,7 @@ impl SameAppView {
         session_id: &str,
         error: &str,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let lang = self.config.language;
         let guidance =
             format_quota_recovery_guidance(lang, planned_task_id, member_name, error);
@@ -2419,12 +2458,14 @@ impl SameAppView {
                 self.refresh_quota_after_turn(session_id);
                 self.deliver_pending_leader_events(&run.id, cx);
                 self.refresh_active_quest_state();
+                true
             }
             Err(err) => {
                 self.logs.push(format!(
                     "[quest-runtime] record_quota_exceeded fallback error for task '{task_id}': {err:#}"
                 ));
                 self.note(NoteKind::Warning, guidance);
+                false
             }
         }
     }

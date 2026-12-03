@@ -1395,7 +1395,7 @@ fn execute_native_tool_blocking(
                         proposed.insert("constraints".into(), json!(new_cs));
                     }
                     let question_text = format!(
-                        "[Approval Required] Proposed Quest objective/constraint change while running: {}. Approve pausing and updating the Quest definition?",
+                        "[Approval Required] Proposed Quest objective/constraint change while running: {}. To apply this change, pause the Quest run and confirm below; otherwise keep the current approved definition.",
                         parts.join(" | ")
                     );
                     return match storage.add_quest_question(
@@ -1404,7 +1404,7 @@ fn execute_native_tool_blocking(
                         Some(session_id),
                         question_text,
                         vec![
-                            "Pause & approve objective/constraint change".to_string(),
+                            "Approve (I will pause the run so the change can be applied)".to_string(),
                             "Keep current approved objective & constraints".to_string(),
                         ],
                     ) {
@@ -2148,49 +2148,21 @@ fn execute_native_tool_blocking(
                 return (err_text(&msg), "error", Some(msg));
             }
 
-            let mut final_run = run;
-            let mut final_task = target_task;
-            let mut retried = false;
-
-            if has_patch {
-                match storage.update_runtime_task(
-                    &final_task.id,
+            let (final_run, final_task, retried) = match storage
+                .update_and_optionally_retry_runtime_task(
+                    &target_task.id,
                     project_id,
                     Some(session_id),
-                    update,
+                    if has_patch { Some(update) } else { None },
+                    retry,
                 ) {
-                    Ok((r, t)) => {
-                        final_run = r;
-                        final_task = t;
-                    }
-                    Err(err) => {
-                        let msg = format!("task_update failed: {err:#}");
-                        let status = classify_leader_error(&msg);
-                        return (err_text(&msg), status, Some(msg));
-                    }
+                Ok(res) => res,
+                Err(err) => {
+                    let msg = format!("task_update failed: {err:#}");
+                    let status = classify_leader_error(&msg);
+                    return (err_text(&msg), status, Some(msg));
                 }
-            }
-
-            if retry
-                && (!has_patch
-                    || matches!(
-                        final_task.status,
-                        QuestTaskStatus::Failed | QuestTaskStatus::Blocked
-                    ))
-            {
-                match storage.retry_runtime_task(&final_task.id, project_id, Some(session_id)) {
-                    Ok((r, t)) => {
-                        final_run = r;
-                        final_task = t;
-                        retried = true;
-                    }
-                    Err(err) => {
-                        let msg = format!("task_update retry failed: {err:#}");
-                        let status = classify_leader_error(&msg);
-                        return (err_text(&msg), status, Some(msg));
-                    }
-                }
-            }
+            };
 
             (
                 ok_json(json!({
