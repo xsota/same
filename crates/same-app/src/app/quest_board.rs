@@ -12,16 +12,16 @@
 mod dag;
 mod inbox;
 
-use super::quest::{
-    approval_mode_short, icon_label, primary_action_for,
-    quest_status_badge_label,
-};
+use super::quest::{approval_mode_short, icon_label, primary_action_for, quest_status_badge_label};
 use super::runtime::inspect_member_worktree_summary;
 use super::token_stats::{fmt_tokens, period_label, PERIODS as STATS_PERIODS};
 use super::usage::{fmt_duration, fmt_pct, local_time, QUOTA_REFRESH_SOON};
 use super::{MainView, NoteKind, SameAppView};
 use crate::i18n::t;
-use crate::theme::{accent, accent_indicator, accent_text, status_amber, status_border, status_green, status_red, status_surface, TextScale as _};
+use crate::theme::{
+    accent, accent_indicator, accent_text, status_amber, status_border, status_green, status_red,
+    status_surface, TextScale as _,
+};
 use crate::workspace_fs::reveal_in_file_manager;
 use chrono::{DateTime, Utc};
 use gpui::{
@@ -32,10 +32,10 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit_assets::IconName as LucideIcon;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
 };
+use gpui_kit_assets::IconName as LucideIcon;
 use same_core::{
     InstructionSender, Language, LeaderEvent, MemberInstruction, PartyMemberRuntime,
     PartyMemberStatus, PlannedPartyMember, Quest, QuestCompletionReport,
@@ -130,7 +130,10 @@ pub(super) struct ClearPrecheck {
 
 /// Quest Clear may be submitted when there are no blockers, or when the user acknowledged
 /// exactly the current blocker set (a changed set needs a fresh acknowledgement).
-pub(super) fn clear_confirm_allowed(pre: &ClearPrecheck, acknowledged: Option<&ClearPrecheck>) -> bool {
+pub(super) fn clear_confirm_allowed(
+    pre: &ClearPrecheck,
+    acknowledged: Option<&ClearPrecheck>,
+) -> bool {
     !pre.has_blockers() || acknowledged == Some(pre)
 }
 
@@ -164,10 +167,7 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
 /// Snapshot key for a dirty worktree blocker: fingerprints `git status --porcelain -z`,
 /// staged/unstaged diffs against `HEAD` (or index + working tree), and the contents of
 /// untracked files so subsequent edits to already-dirty files invalidate prior acknowledgement.
-fn worktree_dirty_key(
-    member_id: &str,
-    summary: &super::runtime::MemberWorktreeSummary,
-) -> String {
+fn worktree_dirty_key(member_id: &str, summary: &super::runtime::MemberWorktreeSummary) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let git_out = |args: &[&str]| -> Vec<u8> {
         std::process::Command::new("git")
@@ -439,7 +439,11 @@ impl QuestBoardUiState {
                     }
                 },
             ),
-            cx.subscribe_in(&leader_chat_input, window, SameAppView::on_board_leader_input_event),
+            cx.subscribe_in(
+                &leader_chat_input,
+                window,
+                SameAppView::on_board_leader_input_event,
+            ),
         ];
         Self {
             viewing_project_id: None,
@@ -808,7 +812,10 @@ fn kanban_card_warning(task: &BoardTaskItem, lang: Language) -> Option<(String, 
         return Some((err.clone(), true));
     }
     if task.failure_kind == Some(TaskFailureKind::QuotaExhausted) {
-        return Some((t(lang, "利用枠超過で停止しました", "Stopped: quota exhausted").to_string(), true));
+        return Some((
+            t(lang, "利用枠超過で停止しました", "Stopped: quota exhausted").to_string(),
+            true,
+        ));
     }
     task.blocker_reason
         .as_ref()
@@ -888,7 +895,13 @@ fn build_inheritance_request_from_draft(
             .artifacts
             .iter()
             .enumerate()
-            .filter(|&(i, _)| draft.selected_artifact_flags.get(i).copied().unwrap_or(true))
+            .filter(|&(i, _)| {
+                draft
+                    .selected_artifact_flags
+                    .get(i)
+                    .copied()
+                    .unwrap_or(true)
+            })
             .map(|(_, art)| art.clone())
             .collect();
         Some(items)
@@ -902,7 +915,13 @@ fn build_inheritance_request_from_draft(
             .decisions
             .iter()
             .enumerate()
-            .filter(|&(i, _)| draft.selected_decision_flags.get(i).copied().unwrap_or(true))
+            .filter(|&(i, _)| {
+                draft
+                    .selected_decision_flags
+                    .get(i)
+                    .copied()
+                    .unwrap_or(true)
+            })
             .map(|(_, d)| d.clone())
             .collect();
         Some(items)
@@ -937,7 +956,10 @@ fn build_inheritance_request_from_draft(
     if selected_decisions.as_ref().is_some_and(Vec::is_empty) {
         selection.include_decisions = false;
     }
-    if selected_unresolved_items.as_ref().is_some_and(Vec::is_empty) {
+    if selected_unresolved_items
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+    {
         selection.include_unresolved_items = false;
     }
 
@@ -1265,7 +1287,8 @@ fn compute_attempt_spans(
             let start_offset = (att.started_at - min_start).num_seconds().max(0) as f64;
             let start_ratio = (start_offset / total_secs).clamp(0.0, 0.96) as f32;
             let width_ratio = ((dur.max(1) as f64) / total_secs)
-                .clamp(0.03, (1.0 - start_ratio as f64).max(0.03)) as f32;
+                .clamp(0.03, (1.0 - start_ratio as f64).max(0.03))
+                as f32;
             let task_label = task_by_id
                 .get(att.task_id.as_str())
                 .map(|t| format!("[{}] {}", t.planned_task_id, t.title))
@@ -1306,7 +1329,9 @@ fn collect_board_artifacts(
     let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
 
     for task in tasks {
-        let member = member_by_id.get(task.assigned_party_member_id.as_str()).copied();
+        let member = member_by_id
+            .get(task.assigned_party_member_id.as_str())
+            .copied();
         let member_label = member
             .map(|m| format!("{} [{}]", m.name, m.role))
             .unwrap_or_else(|| task.assigned_party_member_id.clone());
@@ -1529,11 +1554,9 @@ impl SameAppView {
             cached_unmerged_worktrees,
             cached_dirty_worktrees,
         });
-        self.quest_board_ui
-            .clear_summary_input
-            .update(cx, |s, cx| {
-                s.set_value(initial_summary, window, cx);
-            });
+        self.quest_board_ui.clear_summary_input.update(cx, |s, cx| {
+            s.set_value(initial_summary, window, cx);
+        });
         self.quest_board_ui.overlay = QuestBoardOverlay::ClearConfirmation;
         cx.notify();
     }
@@ -1673,12 +1696,10 @@ impl SameAppView {
                 };
                 let draft = QuestInheritDraft::from_snapshot(snapshot);
                 self.quest_board_ui.inherit_draft = Some(draft);
-                self.quest_board_ui
-                    .inherit_title_input
-                    .update(cx, |s, cx| {
-                        s.set_value(suggested_title, window, cx);
-                        s.focus(window, cx);
-                    });
+                self.quest_board_ui.inherit_title_input.update(cx, |s, cx| {
+                    s.set_value(suggested_title, window, cx);
+                    s.focus(window, cx);
+                });
                 self.quest_board_ui
                     .inherit_request_input
                     .update(cx, |s, cx| {
@@ -1696,11 +1717,7 @@ impl SameAppView {
 
     /// Creates a new `Clarifying` child Quest from the selective inheritance draft, binds a
     /// fresh Party Leader session, prefills a kickoff prompt, and switches to it.
-    pub(super) fn submit_inherited_quest(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn submit_inherited_quest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.config.language;
         let Some(pid) = self.quest_board_viewing_project_id() else {
             return;
@@ -1848,11 +1865,8 @@ impl SameAppView {
             .as_deref()
             .is_some_and(|qid| self.quest_board_ui.quests.iter().any(|q| q.id == qid));
         if !valid_sel {
-            self.quest_board_ui.selected_quest_id = self
-                .quest_board_ui
-                .quests
-                .first()
-                .map(|q| q.id.clone());
+            self.quest_board_ui.selected_quest_id =
+                self.quest_board_ui.quests.first().map(|q| q.id.clone());
             self.quest_board_ui.selected_task_id = None;
         }
 
@@ -1868,7 +1882,10 @@ impl SameAppView {
             .flatten();
         let (previous_plan, approved_plan) = match latest_plan.as_ref() {
             Some(plan) if plan.revision > 1 => {
-                let history = self.storage.list_quest_plans(&qid, &pid).unwrap_or_default();
+                let history = self
+                    .storage
+                    .list_quest_plans(&qid, &pid)
+                    .unwrap_or_default();
                 super::plan_review::pick_plan_baselines(&history, plan.revision)
             }
             _ => (None, None),
@@ -1889,11 +1906,7 @@ impl SameAppView {
             .storage
             .list_quest_questions(&qid, &pid)
             .unwrap_or_default();
-        let latest_run = self
-            .storage
-            .get_latest_quest_run(&qid, &pid)
-            .ok()
-            .flatten();
+        let latest_run = self.storage.get_latest_quest_run(&qid, &pid).ok().flatten();
         let (run_members, run_tasks, run_attempts, leader_events, run_instructions) =
             if let Some(ref run) = latest_run {
                 (
@@ -1972,14 +1985,14 @@ impl SameAppView {
         self.focus_board_root = false;
         self.quest_board_ui.overlay = QuestBoardOverlay::None;
 
-        let target_sid = session_id.filter(|sid| self.sessions.iter().any(|s| &s.id == sid)).or_else(
-            || {
+        let target_sid = session_id
+            .filter(|sid| self.sessions.iter().any(|s| &s.id == sid))
+            .or_else(|| {
                 self.sessions
                     .iter()
                     .find(|s| s.quest_id.as_deref() == Some(quest_id))
                     .map(|s| s.id.clone())
-            },
-        );
+            });
         if let Some(sid) = target_sid {
             self.select_session(sid, window, cx);
         } else {
@@ -1995,10 +2008,8 @@ impl SameAppView {
                 .iter()
                 .map(|m| (m.id.as_str(), m))
                 .collect();
-            let run_can_retry = matches!(
-                run.status,
-                QuestRunStatus::Running | QuestRunStatus::Paused
-            );
+            let run_can_retry =
+                matches!(run.status, QuestRunStatus::Running | QuestRunStatus::Paused);
             let run_can_cancel_task = matches!(
                 run.status,
                 QuestRunStatus::Running | QuestRunStatus::Pausing | QuestRunStatus::Paused
@@ -2009,7 +2020,9 @@ impl SameAppView {
             tasks
                 .iter()
                 .map(|t| {
-                    let member = member_by_id.get(t.assigned_party_member_id.as_str()).copied();
+                    let member = member_by_id
+                        .get(t.assigned_party_member_id.as_str())
+                        .copied();
                     let assignee_label = member
                         .map(|m| format!("{} [{}]", m.name, m.role))
                         .unwrap_or_else(|| t.assigned_party_member_id.clone());
@@ -2110,14 +2123,17 @@ impl SameAppView {
             Vec::new()
         };
 
-        let left_rail = self.render_quest_board_rail(viewing_project_id.as_deref(), &theme, lang, cx);
+        let left_rail =
+            self.render_quest_board_rail(viewing_project_id.as_deref(), &theme, lang, cx);
 
         let main_or_empty = |this: &Self, cx: &mut Context<Self>| -> AnyElement {
             match selected_quest.as_ref() {
                 Some(quest) => this
                     .render_quest_board_main(quest, &board_tasks, &theme, lang, cx)
                     .into_any_element(),
-                None => this.render_quest_board_empty(&theme, lang, cx).into_any_element(),
+                None => this
+                    .render_quest_board_empty(&theme, lang, cx)
+                    .into_any_element(),
             }
         };
 
@@ -2230,7 +2246,11 @@ impl SameAppView {
     }
 
     /// Opens the Leader tab and focuses its composer (Leader instructions).
-    pub(super) fn focus_board_leader_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_board_leader_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.quest_board_ui.right_pane_open = true;
         self.quest_board_ui.right_tab = BoardRightTab::Leader;
         self.quest_board_ui
@@ -2292,7 +2312,8 @@ impl SameAppView {
                         .xsmall()
                         .ghost()
                         .when(active, |b| {
-                            b.text_color(accent_text()).font_weight(FontWeight::SEMIBOLD)
+                            b.text_color(accent_text())
+                                .font_weight(FontWeight::SEMIBOLD)
                         })
                         .when(!active, |b| b.text_color(theme.muted_foreground))
                         .label(label)
@@ -2402,8 +2423,10 @@ impl SameAppView {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                    this.quest_board_ui.right_pane_drag =
-                        Some((f32::from(ev.position.x), this.quest_board_ui.right_pane_width));
+                    this.quest_board_ui.right_pane_drag = Some((
+                        f32::from(ev.position.x),
+                        this.quest_board_ui.right_pane_width,
+                    ));
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -2420,7 +2443,12 @@ impl SameAppView {
             .border_color(theme.border)
             // Too narrow to dock beside the body: float over it as a drawer.
             .when(overlay, |el| {
-                el.absolute().top_0().bottom_0().right_0().occlude().shadow_lg()
+                el.absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .occlude()
+                    .shadow_lg()
             })
             .child(header)
             .child(body)
@@ -2555,17 +2583,15 @@ impl SameAppView {
             .when_some(questions, |el, q| el.child(q));
 
         let Some(session) = leader_session else {
-            return pane.child(
-                div().p_3().child(board_empty_card(
-                    t(lang, "Party Leader 未割り当て", "No Party Leader"),
-                    t(
-                        lang,
-                        "このクエストには Party Leader セッションがまだありません。",
-                        "This Quest has no Party Leader session yet.",
-                    ),
-                    theme,
-                )),
-            );
+            return pane.child(div().p_3().child(board_empty_card(
+                t(lang, "Party Leader 未割り当て", "No Party Leader"),
+                t(
+                    lang,
+                    "このクエストには Party Leader セッションがまだありません。",
+                    "This Quest has no Party Leader session yet.",
+                ),
+                theme,
+            )));
         };
 
         // Feed: stored messages + one trailing item (live reply, cards).
@@ -2891,7 +2917,11 @@ impl SameAppView {
             .flex_1()
             .min_w_0()
             .accessibility_label(t(lang, "チャットへ", "To chat"))
-            .tooltip(t(lang, "ワークスペースに戻る (Esc)", "Back to workspace (Esc)"))
+            .tooltip(t(
+                lang,
+                "ワークスペースに戻る (Esc)",
+                "Back to workspace (Esc)",
+            ))
             .child(
                 div()
                     .h_flex()
@@ -3104,7 +3134,14 @@ impl SameAppView {
         };
         let any_quest_session_running = self.quest_has_running_session(&quest.id);
 
-        let header = self.render_board_header(quest, board_tasks, any_quest_session_running, theme, lang, cx);
+        let header = self.render_board_header(
+            quest,
+            board_tasks,
+            any_quest_session_running,
+            theme,
+            lang,
+            cx,
+        );
         let inbox_strip = self.render_board_inbox_strip(quest, run, any_quest_session_running, cx);
 
         // View tab bar
@@ -3145,7 +3182,8 @@ impl SameAppView {
                             .small()
                             .ghost()
                             .when(active, |b| {
-                                b.text_color(accent_text()).font_weight(FontWeight::SEMIBOLD)
+                                b.text_color(accent_text())
+                                    .font_weight(FontWeight::SEMIBOLD)
                             })
                             .when(!active, |b| b.text_color(theme.muted_foreground))
                             .label(label)
@@ -3233,7 +3271,11 @@ impl SameAppView {
         // Plan / run / lineage details live in the status chip tooltip.
         let mut status_tip = vec![quest_status_badge_label(quest.status, lang).to_string()];
         if let Some(plan) = self.quest_board_ui.latest_plan.as_ref() {
-            status_tip.push(format!("Plan v{} [{}]", plan.revision, plan.status.as_str()));
+            status_tip.push(format!(
+                "Plan v{} [{}]",
+                plan.revision,
+                plan.status.as_str()
+            ));
         }
         if let Some(r) = run {
             let base = r
@@ -3360,22 +3402,22 @@ impl SameAppView {
             .when_some(
                 parent_quest_info.clone().filter(|_| show_parent_inline),
                 |el, (parent_id, parent_title)| {
-                el.child(
-                    div().min_w_0().max_w(px(220.0)).child(
-                        Button::new("qb-parent-lineage-btn")
-                            .xsmall()
-                            .ghost()
-                            .label(format!("↳ {parent_title}"))
-                            .tooltip(t(lang, "継承元クエストを開く", "Open the parent Quest"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.quest_board_ui.selected_quest_id = Some(parent_id.clone());
-                                this.quest_board_ui.selected_task_id = None;
-                                this.refresh_quest_board_state();
-                                cx.notify();
-                            })),
-                    ),
-                )
-            },
+                    el.child(
+                        div().min_w_0().max_w(px(220.0)).child(
+                            Button::new("qb-parent-lineage-btn")
+                                .xsmall()
+                                .ghost()
+                                .label(format!("↳ {parent_title}"))
+                                .tooltip(t(lang, "継承元クエストを開く", "Open the parent Quest"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.quest_board_ui.selected_quest_id = Some(parent_id.clone());
+                                    this.quest_board_ui.selected_task_id = None;
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                },
             )
             .child(div().flex_1())
             .when(!bp.is_compact(), |el| el.child(stepper))
@@ -3424,19 +3466,21 @@ impl SameAppView {
                         }),
                 )
             })
-            .when(show_refresh_inline, |el| el.child(
-                Button::new("qb-refresh-btn")
-                    .xsmall()
-                    .ghost()
-                    .icon(Icon::new(IconName::RefreshCw).small())
-                    .tooltip(t(lang, "最新状態に更新", "Refresh"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_quest_board_state();
-                        this.refresh_quotas(Duration::ZERO, None);
-                        this.refresh_stats(Duration::ZERO);
-                        cx.notify();
-                    })),
-            ))
+            .when(show_refresh_inline, |el| {
+                el.child(
+                    Button::new("qb-refresh-btn")
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::new(IconName::RefreshCw).small())
+                        .tooltip(t(lang, "最新状態に更新", "Refresh"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_quest_board_state();
+                            this.refresh_quotas(Duration::ZERO, None);
+                            this.refresh_stats(Duration::ZERO);
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new("qb-toggle-right-pane")
                     .xsmall()
@@ -3616,18 +3660,13 @@ impl SameAppView {
                             .child(quest.title.clone()),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_plan_review(
-                        quest,
-                        plan,
-                        run.as_ref(),
-                        any_quest_session_running,
-                        cx,
-                    )),
-            )
+            .child(div().flex_1().min_h_0().child(self.render_plan_review(
+                quest,
+                plan,
+                run.as_ref(),
+                any_quest_session_running,
+                cx,
+            )))
             .into_any_element()
     }
 
@@ -3715,16 +3754,11 @@ impl SameAppView {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(t(
-                                    lang,
-                                    "承認済み権限の範囲で、実行中/次のターンに届けます",
-                                    "Delivered within approved permissions on the current / next turn",
-                                )),
-                        )
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                            lang,
+                            "承認済み権限の範囲で、実行中/次のターンに届けます",
+                            "Delivered within approved permissions on the current / next turn",
+                        )))
                         .child(
                             Button::new("qb-send-instruction-btn")
                                 .xsmall()
@@ -3862,8 +3896,16 @@ impl SameAppView {
             )
             .children(
                 [
-                    (CardDensity::Standard, t(lang, "標準", "Standard"), "qb-density-standard"),
-                    (CardDensity::Compact, t(lang, "コンパクト", "Compact"), "qb-density-compact"),
+                    (
+                        CardDensity::Standard,
+                        t(lang, "標準", "Standard"),
+                        "qb-density-standard",
+                    ),
+                    (
+                        CardDensity::Compact,
+                        t(lang, "コンパクト", "Compact"),
+                        "qb-density-compact",
+                    ),
                 ]
                 .into_iter()
                 .map(|(d, label, id)| {
@@ -4250,7 +4292,8 @@ impl SameAppView {
         lang: Language,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_sel = self.quest_board_ui.selected_task_id.as_deref() == Some(task.planned_id.as_str());
+        let is_sel =
+            self.quest_board_ui.selected_task_id.as_deref() == Some(task.planned_id.as_str());
         let tid_click = task.planned_id.clone();
         let s_color = task_status_color(task.status, theme);
         let status_label: SharedString = task
@@ -4262,7 +4305,10 @@ impl SameAppView {
         let warn_icon = warning.map(|(text, danger)| {
             let tip = SharedString::from(text);
             div()
-                .id(SharedString::from(format!("qb-card-warn-{}", task.planned_id)))
+                .id(SharedString::from(format!(
+                    "qb-card-warn-{}",
+                    task.planned_id
+                )))
                 .flex_shrink_0()
                 .child(
                     Icon::new(if danger {
@@ -4271,14 +4317,21 @@ impl SameAppView {
                         IconName::TriangleAlert
                     })
                     .xsmall()
-                    .text_color(if danger { status_red() } else { status_amber() }),
+                    .text_color(if danger {
+                        status_red()
+                    } else {
+                        status_amber()
+                    }),
                 )
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                 })
         });
         let status_dot = div()
-            .id(SharedString::from(format!("qb-card-dot-{}", task.planned_id)))
+            .id(SharedString::from(format!(
+                "qb-card-dot-{}",
+                task.planned_id
+            )))
             .flex_shrink_0()
             .size(px(7.0))
             .rounded_full()
@@ -4288,7 +4341,10 @@ impl SameAppView {
             });
 
         let card = div()
-            .id(SharedString::from(format!("qb-kanban-card-{}", task.planned_id)))
+            .id(SharedString::from(format!(
+                "qb-kanban-card-{}",
+                task.planned_id
+            )))
             .v_flex()
             .rounded(px(6.0))
             .bg(theme.background)
@@ -4424,7 +4480,11 @@ impl SameAppView {
         let cancel_tid = task.runtime_id.clone();
         let inst_member_id = task.assigned_party_member_id.clone();
         let inst_task_id = task.runtime_id.clone();
-        let dispatch_rid = self.quest_board_ui.latest_run.as_ref().map(|r| r.id.clone());
+        let dispatch_rid = self
+            .quest_board_ui
+            .latest_run
+            .as_ref()
+            .map(|r| r.id.clone());
         let run_can_instruct = self.quest_board_ui.latest_run.as_ref().is_some_and(|r| {
             matches!(
                 r.status,
@@ -4523,12 +4583,11 @@ impl SameAppView {
                         )
                     })
                     .when(task.can_run_parallel, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(t(lang, "並列可", "Parallel")),
-                        )
+                        el.child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                            lang,
+                            "並列可",
+                            "Parallel",
+                        )))
                     }),
             )
             // Actions
@@ -4790,16 +4849,11 @@ impl SameAppView {
                                 spans.len()
                             )),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(t(
-                                lang,
-                                "帯をクリックすると下のイベントへ移動します",
-                                "Click a bar to jump to its event below",
-                            )),
-                    ),
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                        lang,
+                        "帯をクリックすると下のイベントへ移動します",
+                        "Click a bar to jump to its event below",
+                    ))),
             )
             .child(
                 div()
@@ -4812,16 +4866,11 @@ impl SameAppView {
                     .py_1p5()
                     .overflow_y_scroll()
                     .when(spans.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(t(
-                                    lang,
-                                    "まだタスクの試行はありません。",
-                                    "No task attempts yet.",
-                                )),
-                        )
+                        el.child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                            lang,
+                            "まだタスクの試行はありません。",
+                            "No task attempts yet.",
+                        )))
                     })
                     .children(spans.into_iter().enumerate().map(|(s_idx, span)| {
                         let bar_color = match span.status {
@@ -4832,7 +4881,9 @@ impl SameAppView {
                             TaskAttemptStatus::Blocked | TaskAttemptStatus::Interrupted => {
                                 status_amber()
                             }
-                            TaskAttemptStatus::Failed | TaskAttemptStatus::Cancelled => status_red(),
+                            TaskAttemptStatus::Failed | TaskAttemptStatus::Cancelled => {
+                                status_red()
+                            }
                         };
                         let is_focus = focus.as_deref() == Some(span.attempt_id.as_str());
                         let target = timeline_scroll_target(entries, active_cat, &span.attempt_id);
@@ -4863,7 +4914,11 @@ impl SameAppView {
                             }))
                             .child(
                                 div()
-                                    .w(px(if self.breakpoint().is_compact() { 120.0 } else { 200.0 }))
+                                    .w(px(if self.breakpoint().is_compact() {
+                                        120.0
+                                    } else {
+                                        200.0
+                                    }))
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(theme.foreground)
@@ -4923,8 +4978,11 @@ impl SameAppView {
             );
 
         // ── Bottom pane: category chips + event list ──
-        let chips = div().h_flex().flex_wrap().gap_1().children(
-            cats.into_iter().enumerate().map(|(c_idx, cat)| {
+        let chips = div()
+            .h_flex()
+            .flex_wrap()
+            .gap_1()
+            .children(cats.into_iter().enumerate().map(|(c_idx, cat)| {
                 let selected = active_cat == cat;
                 let count = entries
                     .iter()
@@ -4947,8 +5005,7 @@ impl SameAppView {
                         this.quest_board_ui.timeline_category_filter = cat;
                         cx.notify();
                     }))
-            }),
-        );
+            }));
 
         let rows = filtered_entries.iter().enumerate().map(|(e_idx, entry)| {
             let tone_color: Hsla = match entry.tone {
@@ -5074,7 +5131,11 @@ impl SameAppView {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::ExternalLink)
-                                    .tooltip(t(lang, "関連セッションを開く", "Open related session"))
+                                    .tooltip(t(
+                                        lang,
+                                        "関連セッションを開く",
+                                        "Open related session",
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_quest_session_from_board(
                                             &pid_ev,
@@ -5444,12 +5505,8 @@ impl SameAppView {
             }
         }
 
-        let enabled_providers: Vec<_> = self
-            .config
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .collect();
+        let enabled_providers: Vec<_> =
+            self.config.providers.iter().filter(|p| p.enabled).collect();
 
         // Party Leader row actions in one ⋯ menu.
         let leader_menu = {
@@ -5479,14 +5536,18 @@ impl SameAppView {
                     if let Some(rid) = deliver.clone() {
                         let v = view.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(t(lang, "待機中イベントを配信", "Deliver queued events"))
-                                .on_click(move |_, _, cx| {
-                                    let _ = v.update(cx, |this, cx| {
-                                        this.deliver_pending_leader_events(&rid, cx);
-                                        this.refresh_quest_board_state();
-                                        cx.notify();
-                                    });
-                                }),
+                            PopupMenuItem::new(t(
+                                lang,
+                                "待機中イベントを配信",
+                                "Deliver queued events",
+                            ))
+                            .on_click(move |_, _, cx| {
+                                let _ = v.update(cx, |this, cx| {
+                                    this.deliver_pending_leader_events(&rid, cx);
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                });
+                            }),
                         );
                     }
                     if let Some(sid) = leader_sid.clone() {
@@ -5709,7 +5770,9 @@ impl SameAppView {
                         ratio,
                     )
                 });
-                let quota_badge = quota_info.as_ref().map(|(label, col, _)| (label.clone(), *col));
+                let quota_badge = quota_info
+                    .as_ref()
+                    .map(|(label, col, _)| (label.clone(), *col));
                 let quota_bar = quota_info.map(|(label, col, ratio)| (label, col, ratio));
                 let pid_m = quest.project_id.clone();
                 let qid_m = quest.id.clone();
@@ -5718,10 +5781,7 @@ impl SameAppView {
                     .as_deref()
                     .is_some_and(|sid| self.is_session_running(sid));
                 let m_is_wt = member.is_worktree && member.workdir_path.is_some();
-                let is_editing_model = self
-                    .quest_board_ui
-                    .editing_member_model_id
-                    .as_deref()
+                let is_editing_model = self.quest_board_ui.editing_member_model_id.as_deref()
                     == Some(member.id.as_str());
 
                 let mid_model = member.id.clone();
@@ -5769,45 +5829,59 @@ impl SameAppView {
                                         "モデル変更（権限は維持）",
                                         "Change model (keeps permissions)",
                                     ))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = v.update(cx, |this, cx| {
-                                            this.quest_board_ui.editing_member_model_id =
-                                                Some(mid.clone());
-                                            let init = init.clone();
-                                            this.quest_board_ui.member_model_input.update(
-                                                cx,
-                                                |s, cx| {
-                                                    s.set_value(init, window, cx);
-                                                    s.focus(window, cx);
-                                                },
-                                            );
-                                            cx.notify();
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = v.update(cx, |this, cx| {
+                                                this.quest_board_ui.editing_member_model_id =
+                                                    Some(mid.clone());
+                                                let init = init.clone();
+                                                this.quest_board_ui.member_model_input.update(
+                                                    cx,
+                                                    |s, cx| {
+                                                        s.set_value(init, window, cx);
+                                                        s.focus(window, cx);
+                                                    },
+                                                );
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
                                 );
                             }
                             if m_is_wt {
                                 let v = view.clone();
                                 let m = member_for_open.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(t(lang, "Worktree フォルダを開く", "Open worktree folder"))
-                                        .on_click(move |_, _, cx| {
+                                    PopupMenuItem::new(t(
+                                        lang,
+                                        "Worktree フォルダを開く",
+                                        "Open worktree folder",
+                                    ))
+                                    .on_click(
+                                        move |_, _, cx| {
                                             let _ = v.update(cx, |this, cx| {
                                                 this.open_member_worktree_in_file_manager(&m);
                                                 cx.notify();
                                             });
-                                        }),
+                                        },
+                                    ),
                                 );
                                 let v = view.clone();
                                 let (rid, mid) = (rid_merge.clone(), mid_merge.clone());
                                 menu = menu.item(
-                                    PopupMenuItem::new(t(lang, "Worktree をマージ…", "Merge worktree…"))
-                                        .disabled(m_running)
-                                        .on_click(move |_, _, cx| {
+                                    PopupMenuItem::new(t(
+                                        lang,
+                                        "Worktree をマージ…",
+                                        "Merge worktree…",
+                                    ))
+                                    .disabled(m_running)
+                                    .on_click(
+                                        move |_, _, cx| {
                                             let _ = v.update(cx, |this, cx| {
                                                 this.request_merge_member_worktree(&rid, &mid, cx);
                                             });
-                                        }),
+                                        },
+                                    ),
                                 );
                             }
                             if let Some(sid) = has_session.clone() {
@@ -5878,10 +5952,8 @@ impl SameAppView {
                                             .child(member.status.as_str()),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!(
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            format!(
                                                 "{}{} · {}",
                                                 prov_id,
                                                 member
@@ -5890,7 +5962,8 @@ impl SameAppView {
                                                     .map(|m| format!("/{m}"))
                                                     .unwrap_or_default(),
                                                 approval_mode_short(member.approval_mode)
-                                            )),
+                                            ),
+                                        ),
                                     )
                                     .when_some(quota_badge, |el, (lbl, col)| {
                                         el.child(
@@ -5941,12 +6014,10 @@ impl SameAppView {
                             })
                             .when_some(active_task, |el, active| {
                                 el.child(
-                                    div()
-                                        .text_color(accent_text())
-                                        .child(format!(
-                                            "{}: {active}",
-                                            t(lang, "実行中", "Current")
-                                        )),
+                                    div().text_color(accent_text()).child(format!(
+                                        "{}: {active}",
+                                        t(lang, "実行中", "Current")
+                                    )),
                                 )
                             }),
                     );
@@ -6006,11 +6077,9 @@ impl SameAppView {
                                         })),
                                 )
                             })
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&self.quest_board_ui.member_model_input).xsmall(),
-                                ),
-                            )
+                            .child(div().flex_1().child(
+                                Input::new(&self.quest_board_ui.member_model_input).xsmall(),
+                            ))
                             .child(
                                 Button::new(("qb-member-apply-model", idx))
                                     .xsmall()
@@ -6024,7 +6093,8 @@ impl SameAppView {
                                             .value()
                                             .trim()
                                             .to_string();
-                                        let model_opt = if val.is_empty() { None } else { Some(val) };
+                                        let model_opt =
+                                            if val.is_empty() { None } else { Some(val) };
                                         this.override_quest_member_model(
                                             &rid_m,
                                             &mid_m,
@@ -6063,11 +6133,11 @@ impl SameAppView {
                                         .items_center()
                                         .justify_between()
                                         .text_xs()
-                                        .child(
-                                            div()
-                                                .text_color(theme.muted_foreground)
-                                                .child(t(lang, "利用枠残量", "Quota Remaining")),
-                                        )
+                                        .child(div().text_color(theme.muted_foreground).child(t(
+                                            lang,
+                                            "利用枠残量",
+                                            "Quota Remaining",
+                                        )))
                                         .child(
                                             div()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -6125,16 +6195,13 @@ impl SameAppView {
                                             member.name, member.role, member.id
                                         )),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "{prov_id} · {} · {assigned_count} {}",
-                                            approval_mode_short(member.approval_mode),
-                                            t(lang, "タスク", "task(s)")
-                                        )),
-                                ),
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    format!(
+                                        "{prov_id} · {} · {assigned_count} {}",
+                                        approval_mode_short(member.approval_mode),
+                                        t(lang, "タスク", "task(s)")
+                                    ),
+                                )),
                         )
                         .when(!member.description.is_empty(), |el| {
                             el.child(
@@ -6160,47 +6227,44 @@ impl SameAppView {
 
         // Provider Quota Summary Section (reusing existing `self.quotas` state)
         let context = self.exec_label();
-        let quota_section = div()
-            .v_flex()
-            .gap_2()
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.muted_foreground)
-                            .child(t(
-                                lang,
-                                "プロバイダ利用枠サマリー",
-                                "PROVIDER QUOTA SUMMARY",
-                            )),
-                    )
-                    .child(
-                        Button::new("qb-open-usage-dashboard")
-                            .xsmall()
-                            .ghost()
-                            .label(t(
-                                lang,
-                                "使用量ダッシュボードを開く →",
-                                "Open Usage Dashboard →",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_usage();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(enabled_providers.into_iter().map(|provider| {
+        let quota_section =
+            div()
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(t(
+                                    lang,
+                                    "プロバイダ利用枠サマリー",
+                                    "PROVIDER QUOTA SUMMARY",
+                                )),
+                        )
+                        .child(
+                            Button::new("qb-open-usage-dashboard")
+                                .xsmall()
+                                .ghost()
+                                .label(t(
+                                    lang,
+                                    "使用量ダッシュボードを開く →",
+                                    "Open Usage Dashboard →",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_usage();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().h_flex().flex_wrap().gap_2().children(
+                    enabled_providers.into_iter().map(|provider| {
                         let used_in_party = assigned_providers.contains(&provider.id);
                         let summary = self.provider_quota_summary(&provider.id);
                         let fetching = self.quotas_fetching.contains(&provider.id);
@@ -6323,16 +6387,11 @@ impl SameAppView {
                                         .rounded_full()
                                         .bg(theme.border)
                                         .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(ratio))
-                                                .bg(tone_color),
-                                        ),
+                                        .child(div().h_full().w(relative(ratio)).bg(tone_color)),
                                 )
                             })
-                    })),
-            );
+                    }),
+                ));
 
         // Token Usage Summary Section (reusing existing `self.stats` & `token_stats` helpers)
         let stats_providers = self.stats_providers();
@@ -6517,34 +6576,26 @@ impl SameAppView {
                     .v_flex()
                     .gap_3()
                     .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(
-                                Button::new("qb-quota-section-toggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(if quota_open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .label(t(
-                                        lang,
-                                        "利用枠・トークン使用量",
-                                        "Quota & Token Usage",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let ui = &mut this.quest_board_ui;
-                                        ui.quota_section_open = !ui.quota_section_open;
-                                        if ui.quota_section_open {
-                                            this.refresh_quotas(QUOTA_REFRESH_SOON, None);
-                                            this.refresh_stats(QUOTA_REFRESH_SOON);
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
+                        div().pt_2().border_t_1().border_color(theme.border).child(
+                            Button::new("qb-quota-section-toggle")
+                                .xsmall()
+                                .ghost()
+                                .icon(if quota_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .label(t(lang, "利用枠・トークン使用量", "Quota & Token Usage"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let ui = &mut this.quest_board_ui;
+                                    ui.quota_section_open = !ui.quota_section_open;
+                                    if ui.quota_section_open {
+                                        this.refresh_quotas(QUOTA_REFRESH_SOON, None);
+                                        this.refresh_stats(QUOTA_REFRESH_SOON);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .when(quota_open, |el| {
                         el.child(quota_section).child(token_usage_section)
@@ -6641,7 +6692,11 @@ impl SameAppView {
             ),
             (
                 pre.unmet_criteria.len(),
-                t(lang, "未達の受入条件（成功条件）", "Unmet acceptance (success) criteria"),
+                t(
+                    lang,
+                    "未達の受入条件（成功条件）",
+                    "Unmet acceptance (success) criteria",
+                ),
             ),
             (
                 pre.open_questions.len(),
@@ -7293,7 +7348,11 @@ impl SameAppView {
             let label = match field {
                 InheritField::Background => t(lang, "背景", "Background").to_string(),
                 InheritField::Context => {
-                    let base = t(lang, "引き継ぎコンテキスト・参照元", "Context Summary & Sources");
+                    let base = t(
+                        lang,
+                        "引き継ぎコンテキスト・参照元",
+                        "Context Summary & Sources",
+                    );
                     if has {
                         format!(
                             "{base} ({} {})",
@@ -7745,7 +7804,9 @@ fn inherit_selected_count(draft: &QuestInheritDraft) -> usize {
             if f.is_list() {
                 let n = f.items(&draft.snapshot, Language::En).len();
                 let flags = f.flags(draft);
-                (0..n).filter(|i| flags.get(*i).copied().unwrap_or(true)).count()
+                (0..n)
+                    .filter(|i| flags.get(*i).copied().unwrap_or(true))
+                    .count()
             } else {
                 1
             }
@@ -7911,7 +7972,11 @@ mod tests {
     use chrono::Duration as ChronoDuration;
     use same_core::{ApprovalMode, TaskArtifact, TaskArtifactKind};
 
-    pub(super) fn make_task(id: &str, deps: &[&str], status: Option<QuestTaskStatus>) -> BoardTaskItem {
+    pub(super) fn make_task(
+        id: &str,
+        deps: &[&str],
+        status: Option<QuestTaskStatus>,
+    ) -> BoardTaskItem {
         BoardTaskItem {
             planned_id: id.into(),
             runtime_id: Some(format!("rt-{id}")),
@@ -8014,10 +8079,7 @@ mod tests {
         assert_eq!(layers[2][0].task.planned_id, "t4");
 
         // Malformed cyclic input must terminate cleanly without panicking.
-        let cyclic = vec![
-            make_task("a", &["b"], None),
-            make_task("b", &["a"], None),
-        ];
+        let cyclic = vec![make_task("a", &["b"], None), make_task("b", &["a"], None)];
         let cyclic_layers = compute_dag_layers(&cyclic);
         let total: usize = cyclic_layers.iter().map(Vec::len).sum();
         assert_eq!(total, 2);
@@ -8287,13 +8349,8 @@ mod tests {
         assert!(entries[1].at >= entries[2].at);
         assert!(entries[2].at >= entries[3].at);
 
-        let spans = compute_attempt_spans(
-            &run,
-            &[],
-            &[],
-            &[att1],
-            base + ChronoDuration::minutes(10),
-        );
+        let spans =
+            compute_attempt_spans(&run, &[], &[], &[att1], base + ChronoDuration::minutes(10));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].session_id, "s1");
         assert!(spans[0].start_ratio >= 0.0 && spans[0].start_ratio <= 1.0);
@@ -8502,7 +8559,10 @@ mod tests {
             timeline_entry(TimelineCategory::LeaderEvent, None),
             timeline_entry(TimelineCategory::Attempt, Some("a2")),
         ];
-        assert_eq!(timeline_scroll_target(&entries, None, "a2"), Some((3, false)));
+        assert_eq!(
+            timeline_scroll_target(&entries, None, "a2"),
+            Some((3, false))
+        );
         assert_eq!(
             timeline_scroll_target(&entries, Some(TimelineCategory::Attempt), "a2"),
             Some((1, false))
@@ -8547,10 +8607,22 @@ mod tests {
         };
         assert!(!clear_confirm_allowed(&swapped_worktree, Some(&blockers)));
         for field in [
-            ClearPrecheck { unmerged_worktrees: vec!["m1".into()], ..Default::default() },
-            ClearPrecheck { dirty_worktrees: vec!["m1".into()], ..Default::default() },
-            ClearPrecheck { unmet_criteria: vec![0], ..Default::default() },
-            ClearPrecheck { open_questions: vec!["q1".into()], ..Default::default() },
+            ClearPrecheck {
+                unmerged_worktrees: vec!["m1".into()],
+                ..Default::default()
+            },
+            ClearPrecheck {
+                dirty_worktrees: vec!["m1".into()],
+                ..Default::default()
+            },
+            ClearPrecheck {
+                unmet_criteria: vec![0],
+                ..Default::default()
+            },
+            ClearPrecheck {
+                open_questions: vec!["q1".into()],
+                ..Default::default()
+            },
         ] {
             assert!(field.has_blockers());
         }
@@ -8590,7 +8662,10 @@ mod tests {
         git(&repo, &["commit", "-m", "initial"]);
         let base_sha = same_core::current_head_commit(&repo).unwrap();
 
-        git(&repo, &["worktree", "add", "-b", "member-1", wt.to_str().unwrap()]);
+        git(
+            &repo,
+            &["worktree", "add", "-b", "member-1", wt.to_str().unwrap()],
+        );
         std::fs::write(wt.join("feature.txt"), "done\n").unwrap();
         git(&wt, &["add", "."]);
         git(&wt, &["commit", "-m", "member work"]);
@@ -8633,7 +8708,10 @@ mod tests {
         assert_ne!(key_commit_1, key_commit_2);
 
         // Merge member branch into main while leaving the worktree directory in place.
-        git(&repo, &["merge", "--no-ff", "member-1", "-m", "merge member-1"]);
+        git(
+            &repo,
+            &["merge", "--no-ff", "member-1", "-m", "merge member-1"],
+        );
 
         let after_ref = resolve_merge_target_ref(repo.to_str(), Some(&base_sha));
         let after = inspect_member_worktree_summary(&member, after_ref.as_deref()).unwrap();
@@ -8716,7 +8794,10 @@ mod tests {
             ]
         );
         assert_eq!(inherit_create_label(4, Language::Ja), "4 件を継承して作成");
-        assert_eq!(inherit_create_label(4, Language::En), "Create with 4 inherited item(s)");
+        assert_eq!(
+            inherit_create_label(4, Language::En),
+            "Create with 4 inherited item(s)"
+        );
     }
 
     #[test]
@@ -8724,11 +8805,17 @@ mod tests {
         let mut task = make_task("t", &[], Some(QuestTaskStatus::Blocked));
         assert_eq!(kanban_card_warning(&task, Language::En), None);
         task.blocker_reason = Some("waiting".into());
-        assert_eq!(kanban_card_warning(&task, Language::En), Some(("waiting".into(), false)));
+        assert_eq!(
+            kanban_card_warning(&task, Language::En),
+            Some(("waiting".into(), false))
+        );
         task.failure_kind = Some(TaskFailureKind::QuotaExhausted);
         assert!(kanban_card_warning(&task, Language::En).unwrap().1);
         task.error = Some("boom".into());
-        assert_eq!(kanban_card_warning(&task, Language::En), Some(("boom".into(), true)));
+        assert_eq!(
+            kanban_card_warning(&task, Language::En),
+            Some(("boom".into(), true))
+        );
     }
 
     #[test]

@@ -260,7 +260,10 @@ fn quest_approval_invalidated_on_premise_change_but_preserved_on_context_note() 
     assert_eq!(q_inv.status, QuestStatus::Clarifying);
     assert!(q_inv.approved_plan_id.is_none());
 
-    let latest = storage.get_latest_quest_plan(&quest.id, &pid).unwrap().unwrap();
+    let latest = storage
+        .get_latest_quest_plan(&quest.id, &pid)
+        .unwrap()
+        .unwrap();
     assert_eq!(latest.status, QuestPlanStatus::Invalidated);
 
     // Pending proposed plan is ALSO invalidated on premise change even if quest moved to Paused
@@ -289,7 +292,10 @@ fn quest_approval_invalidated_on_premise_change_but_preserved_on_context_note() 
         )
         .unwrap();
     assert!(paused_invalidated);
-    let latest_after_pause = storage.get_latest_quest_plan(&quest.id, &pid).unwrap().unwrap();
+    let latest_after_pause = storage
+        .get_latest_quest_plan(&quest.id, &pid)
+        .unwrap()
+        .unwrap();
     assert_eq!(latest_after_pause.id, p2.id);
     assert_eq!(latest_after_pause.status, QuestPlanStatus::Invalidated);
 }
@@ -490,7 +496,10 @@ fn quest_leader_handover_blocks_old_session_and_builds_full_context() {
     let loaded_quest = storage.get_quest_scoped(&quest.id, &pid).unwrap().unwrap();
     let loaded_plan = storage.get_latest_quest_plan(&quest.id, &pid).unwrap();
     let loaded_questions = storage.list_quest_questions(&quest.id, &pid).unwrap();
-    assert_eq!(loaded_plan.as_ref().map(|p| p.id.as_str()), Some(plan.id.as_str()));
+    assert_eq!(
+        loaded_plan.as_ref().map(|p| p.id.as_str()),
+        Some(plan.id.as_str())
+    );
     assert_eq!(loaded_questions.len(), 2);
     assert_eq!(loaded_questions[0].status, QuestQuestionStatus::Answered);
     assert_eq!(loaded_questions[1].status, QuestQuestionStatus::Open);
@@ -572,11 +581,17 @@ fn legacy_active_quest_compatibility_and_restart_persistence() {
 
     // Reopen SQLite database (simulating app restart)
     let reopened = Storage::open(&db_path).unwrap();
-    let legacy = reopened.get_quest_scoped(&legacy_qid, &pid).unwrap().unwrap();
+    let legacy = reopened
+        .get_quest_scoped(&legacy_qid, &pid)
+        .unwrap()
+        .unwrap();
     assert_eq!(legacy.status, QuestStatus::Active);
     assert_eq!(legacy.goal, "Keep working seamlessly");
 
-    let q = reopened.get_quest_scoped(&phase3_qid, &pid).unwrap().unwrap();
+    let q = reopened
+        .get_quest_scoped(&phase3_qid, &pid)
+        .unwrap()
+        .unwrap();
     assert_eq!(q.status, QuestStatus::Approved);
     assert_eq!(q.approved_plan_id.as_deref(), Some(plan_id.as_str()));
     assert_eq!(q.goal, "Ship Quest Foundation");

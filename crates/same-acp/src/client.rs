@@ -461,8 +461,9 @@ impl AcpClient {
             meta: Value::Null,
         });
 
-        let auth_timeout = init_timeout
-            .map_or(AUTHENTICATE_TIMEOUT, |limit| limit.min(AUTHENTICATE_TIMEOUT));
+        let auth_timeout = init_timeout.map_or(AUTHENTICATE_TIMEOUT, |limit| {
+            limit.min(AUTHENTICATE_TIMEOUT)
+        });
         if let Some(method_id) = client
             .init_result
             .default_auth_method_id()
@@ -477,12 +478,7 @@ impl AcpClient {
                 ),
             )
             .await
-            .unwrap_or_else(|_| {
-                Err(anyhow!(
-                    "timed out after {}s",
-                    auth_timeout.as_secs()
-                ))
-            });
+            .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", auth_timeout.as_secs())));
             if let Err(err) = auth {
                 client.shutdown().await;
                 return Err(err).with_context(|| {
@@ -875,10 +871,7 @@ fn classify_read_only_permission(params: &Value) -> ReadOnlyPermissionDecision {
     let Some(tool_call) = params.get("toolCall") else {
         return ReadOnlyPermissionDecision::AutoDeny;
     };
-    let kind = tool_call
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
     if matches!(kind, "read" | "search" | "think") {
         return ReadOnlyPermissionDecision::AutoAllow;
     }
@@ -1604,10 +1597,7 @@ mod file_uri_tests {
             ReadOnlyPermissionDecision::AutoAllow
         );
         assert_eq!(
-            classify_read_only_permission(&make_params(
-                "other",
-                "Run mcp_same_quest_propose_plan"
-            )),
+            classify_read_only_permission(&make_params("other", "Run mcp_same_quest_propose_plan")),
             ReadOnlyPermissionDecision::AutoAllow
         );
         assert_eq!(

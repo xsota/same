@@ -9,7 +9,9 @@ pub enum UpstreamVersionSource {
         url: &'static str,
     },
     /// npm registry dist-tag endpoint (`https://registry.npmjs.org/<pkg>/latest`).
-    NpmRegistry { package: &'static str },
+    NpmRegistry {
+        package: &'static str,
+    },
     /// GitHub Releases API (`https://api.github.com/repos/<owner>/<repo>/releases/latest`).
     GitHubReleases {
         owner: &'static str,

@@ -1625,7 +1625,10 @@ mod tests {
         let mut rx = events.subscribe();
         let responders = permissions::Responders::default();
         let modes = permissions::ModeStore::default();
-        modes.lock().unwrap().insert("s-ro".into(), ApprovalMode::Plan);
+        modes
+            .lock()
+            .unwrap()
+            .insert("s-ro".into(), ApprovalMode::Plan);
         let gate = PermissionGate::new(
             events.clone(),
             responders.clone(),

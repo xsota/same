@@ -103,7 +103,12 @@ pub(super) fn inspect_member_worktree_summary(
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
             .unwrap_or(0);
         let diff_range = format!("{base}...HEAD");
         let stat = Command::new("git")
@@ -144,10 +149,7 @@ impl SameAppView {
 
     /// Applies the startup crash-recovery report returned by `recover_interrupted_runs_detailed()`,
     /// logging details and surfacing a clear localized recovery notice without auto-restarting tasks.
-    pub(super) fn apply_startup_recovery_report(
-        &mut self,
-        report: Option<StartupRecoveryReport>,
-    ) {
+    pub(super) fn apply_startup_recovery_report(&mut self, report: Option<StartupRecoveryReport>) {
         let Some(report) = report else {
             return;
         };
@@ -205,12 +207,7 @@ impl SameAppView {
         let Some(project) = self.projects.iter().find(|p| p.id == pid).cloned() else {
             return;
         };
-        let Some(quest) = self
-            .storage
-            .get_quest_scoped(quest_id, &pid)
-            .ok()
-            .flatten()
-        else {
+        let Some(quest) = self.storage.get_quest_scoped(quest_id, &pid).ok().flatten() else {
             return;
         };
         let Some(plan_id) = quest.approved_plan_id.clone() else {
@@ -263,7 +260,11 @@ impl SameAppView {
                     NoteKind::Success,
                     format!(
                         "{} (v{})",
-                        t(lang, "クエストの実行を開始しました", "Started Quest execution"),
+                        t(
+                            lang,
+                            "クエストの実行を開始しました",
+                            "Started Quest execution"
+                        ),
                         run.plan_revision
                     ),
                 );
@@ -332,7 +333,8 @@ impl SameAppView {
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
-        let mut extra_running_member_sessions = self.active_standalone_member_sessions_for_run(run_id);
+        let mut extra_running_member_sessions =
+            self.active_standalone_member_sessions_for_run(run_id);
         for sid in self
             .storage
             .list_party_members(run_id)
@@ -438,7 +440,11 @@ impl SameAppView {
                 }
                 self.note(
                     NoteKind::Success,
-                    t(lang, "クエストの実行を再開しました", "Resumed Quest execution"),
+                    t(
+                        lang,
+                        "クエストの実行を再開しました",
+                        "Resumed Quest execution",
+                    ),
                 );
                 self.dispatch_ready_quest_tasks(&run.id, cx);
                 self.deliver_pending_member_instructions(&run.id, cx);
@@ -554,8 +560,9 @@ impl SameAppView {
         let (provider, model) = match self.resolve_consolidation_provider() {
             Ok(pair) => pair,
             Err(msg) => {
-                self.logs
-                    .push(format!("[quest-memory] skipped consolidation for quest '{quest_id}': {msg}"));
+                self.logs.push(format!(
+                    "[quest-memory] skipped consolidation for quest '{quest_id}': {msg}"
+                ));
                 if !auto_triggered {
                     self.note(NoteKind::Warning, msg);
                 }
@@ -735,7 +742,10 @@ impl SameAppView {
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
-        match self.storage.cancel_runtime_task(task_id, &pid, None, reason) {
+        match self
+            .storage
+            .cancel_runtime_task(task_id, &pid, None, reason)
+        {
             Ok((run, task, session_to_cancel)) => {
                 let mut waiting_for_stop = false;
                 if let Some(sid) = session_to_cancel {
@@ -957,7 +967,10 @@ impl SameAppView {
         if let Some(Some(ref new_provider_id)) = provider_id {
             let trimmed = new_provider_id.trim();
             if !trimmed.is_empty()
-                && !self.config.find_provider(trimmed).is_some_and(|p| p.enabled)
+                && !self
+                    .config
+                    .find_provider(trimmed)
+                    .is_some_and(|p| p.enabled)
             {
                 self.note(
                     NoteKind::Warning,
@@ -1123,15 +1136,14 @@ impl SameAppView {
             );
             return false;
         }
-        let Some(quest) = self
-            .storage
-            .get_quest_scoped(quest_id, &pid)
-            .ok()
-            .flatten()
-        else {
+        let Some(quest) = self.storage.get_quest_scoped(quest_id, &pid).ok().flatten() else {
             self.note(
                 NoteKind::Warning,
-                t(lang, "対象のクエストが見つかりません。", "Target Quest not found."),
+                t(
+                    lang,
+                    "対象のクエストが見つかりません。",
+                    "Target Quest not found.",
+                ),
             );
             return false;
         };
@@ -1210,7 +1222,11 @@ impl SameAppView {
         else {
             self.note(
                 NoteKind::Warning,
-                t(lang, "対象メンバーが見つかりません。", "Target party member not found."),
+                t(
+                    lang,
+                    "対象メンバーが見つかりません。",
+                    "Target party member not found.",
+                ),
             );
             return;
         };
@@ -1509,11 +1525,7 @@ impl SameAppView {
             };
 
             // Honor both Plan approval mode and explicit/default Read Only workdir setting.
-            let persisted_member_wd = self
-                .storage
-                .get_session_workdir(&session_id)
-                .ok()
-                .flatten();
+            let persisted_member_wd = self.storage.get_session_workdir(&session_id).ok().flatten();
             let wd_read_only = persisted_member_wd
                 .as_ref()
                 .map(|w| w.mode == WorkdirMode::ReadOnly)
@@ -1562,10 +1574,7 @@ impl SameAppView {
                         safe_member_slug
                     );
                     let slug = unique_worktree_branch(repo, &base_slug);
-                    let start_point = run
-                        .base_commit
-                        .clone()
-                        .or_else(|| current_branch(repo));
+                    let start_point = run.base_commit.clone().or_else(|| current_branch(repo));
                     let wt_path = default_worktree_path(repo, &slug);
                     match create_worktree(repo, &wt_path, &slug, start_point.as_deref()) {
                         Ok(info) => {
@@ -1723,7 +1732,8 @@ impl SameAppView {
             let pending_inst_ids: Vec<String> =
                 pending_instructions.iter().map(|i| i.id.clone()).collect();
             if !pending_instructions.is_empty() {
-                let extra = TaskContextBuilder::format_additional_instructions(&pending_instructions);
+                let extra =
+                    TaskContextBuilder::format_additional_instructions(&pending_instructions);
                 prompt.push_str("\n\n");
                 prompt.push_str(&extra);
             }
@@ -1986,19 +1996,17 @@ impl SameAppView {
             let provider = match self.resolve_member_provider(member) {
                 Ok(p) => p,
                 Err(msg) => {
-                    self.logs
-                        .push(format!("[quest-runtime] cannot deliver instruction to '{}': {msg}", member.name));
+                    self.logs.push(format!(
+                        "[quest-runtime] cannot deliver instruction to '{}': {msg}",
+                        member.name
+                    ));
                     continue;
                 }
             };
             let base_mode = member
                 .approval_mode
                 .unwrap_or(self.config.default_approval_mode);
-            let persisted_member_wd = self
-                .storage
-                .get_session_workdir(&session_id)
-                .ok()
-                .flatten();
+            let persisted_member_wd = self.storage.get_session_workdir(&session_id).ok().flatten();
             let wd_read_only = persisted_member_wd
                 .as_ref()
                 .map(|w| w.mode == WorkdirMode::ReadOnly)
@@ -2152,10 +2160,9 @@ impl SameAppView {
                     let _ = self.storage.append_message(&user_msg);
                     let _ = self.storage.insert_agent_run(&agent_run);
                     let ids: Vec<String> = instructions.into_iter().map(|i| i.id).collect();
-                    self.quest_ui.in_flight_member_instructions.insert(
-                        session_id.clone(),
-                        (run.id.clone(), ids, true),
-                    );
+                    self.quest_ui
+                        .in_flight_member_instructions
+                        .insert(session_id.clone(), (run.id.clone(), ids, true));
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.messages.push(user_msg);
                         cx.notify();
@@ -2358,7 +2365,8 @@ impl SameAppView {
             }
             None => true,
         };
-        if let Ok(Some((quest_id, project_id))) = self.storage.get_quest_by_leader_session(session_id)
+        if let Ok(Some((quest_id, project_id))) =
+            self.storage.get_quest_by_leader_session(session_id)
         {
             if let TurnFinishOutcome::Failed {
                 kind: TaskFailureKind::QuotaExhausted,
@@ -2422,8 +2430,7 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> bool {
         let lang = self.config.language;
-        let guidance =
-            format_quota_recovery_guidance(lang, planned_task_id, member_name, error);
+        let guidance = format_quota_recovery_guidance(lang, planned_task_id, member_name, error);
         match self
             .storage
             .record_quota_exceeded(task_id, project_id, error, true)
@@ -2556,7 +2563,10 @@ impl SameAppView {
             .and_then(|ls| {
                 self.config
                     .find_provider(&ls.provider_id)
-                    .filter(|p| p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only)
+                    .filter(|p| {
+                        p.enabled
+                            && same_agent::AgentManager::provider_capabilities(p).supports_read_only
+                    })
                     .cloned()
                     .map(|p| (p, ls.model))
             })
@@ -2831,11 +2841,9 @@ impl SameAppView {
                         if !still_pausing {
                             return;
                         }
-                        let standalone =
-                            this.active_standalone_member_sessions_for_run(&rid_owned);
-                        if let Ok((still_run, still_active)) = this
-                            .storage
-                            .request_pause_quest_run_with_active_sessions(
+                        let standalone = this.active_standalone_member_sessions_for_run(&rid_owned);
+                        if let Ok((still_run, still_active)) =
+                            this.storage.request_pause_quest_run_with_active_sessions(
                                 &rid_owned,
                                 &pid_owned,
                                 &standalone,
@@ -2960,7 +2968,11 @@ impl SameAppView {
         leader_sid: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let next_inst = match self.quest_ui.pending_leader_instructions.get_mut(leader_sid) {
+        let next_inst = match self
+            .quest_ui
+            .pending_leader_instructions
+            .get_mut(leader_sid)
+        {
             Some(queue) if !queue.is_empty() => queue.remove(0),
             _ => return false,
         };
@@ -3044,11 +3056,7 @@ impl SameAppView {
             .storage
             .list_quest_questions(&quest.id, &project.id)
             .unwrap_or_default();
-        let persisted_leader_wd = self
-            .storage
-            .get_session_workdir(&leader_sid)
-            .ok()
-            .flatten();
+        let persisted_leader_wd = self.storage.get_session_workdir(&leader_sid).ok().flatten();
         let exec_policy = super::quest::leader_runtime_execution_policy();
         let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
             quest,
@@ -3188,8 +3196,7 @@ impl SameAppView {
                     quest.id
                 ));
                 if is_transient_admission_error(&err_str.to_lowercase()) {
-                    if let Ok(Some(run)) =
-                        self.storage.get_latest_quest_run(&quest.id, &project.id)
+                    if let Ok(Some(run)) = self.storage.get_latest_quest_run(&quest.id, &project.id)
                     {
                         self.enqueue_deferred_dispatch_run(&run.id, cx);
                     }
@@ -3203,11 +3210,7 @@ impl SameAppView {
 
     /// Delivers queued [`same_core::LeaderEvent`]s to the Quest's Party Leader session if it is
     /// currently idle. If the Leader is busy, events remain durably queued until its turn ends.
-    pub(super) fn deliver_pending_leader_events(
-        &mut self,
-        run_id: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn deliver_pending_leader_events(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let pending = self
             .storage
             .list_pending_leader_events(run_id)
@@ -3286,11 +3289,7 @@ impl SameAppView {
         // Load Leader's persisted workdir directly from SQLite (never from UI cache) so
         // project switches cannot point to the wrong checkout. Party Leader always runs in
         // Read Only (delegation-only) mode while retaining SAME Native MCP coordination tools.
-        let persisted_leader_wd = self
-            .storage
-            .get_session_workdir(&leader_sid)
-            .ok()
-            .flatten();
+        let persisted_leader_wd = self.storage.get_session_workdir(&leader_sid).ok().flatten();
         let exec_policy = super::quest::leader_runtime_execution_policy();
         let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
             &quest,
@@ -3494,12 +3493,7 @@ impl SameAppView {
             .filter(|p| p.enabled)
             .cloned()
             .or_else(|| self.config.providers.iter().find(|p| p.enabled).cloned())
-            .ok_or_else(|| {
-                format!(
-                    "No enabled provider available for member '{}'",
-                    member.name
-                )
-            })
+            .ok_or_else(|| format!("No enabled provider available for member '{}'", member.name))
     }
 }
 
@@ -3582,8 +3576,14 @@ mod tests {
                 kind: "reject_once".into(),
             },
         ];
-        assert_eq!(pick_permission_option_id(&opts, true).as_deref(), Some("once"));
-        assert_eq!(pick_permission_option_id(&opts, false).as_deref(), Some("deny"));
+        assert_eq!(
+            pick_permission_option_id(&opts, true).as_deref(),
+            Some("once")
+        );
+        assert_eq!(
+            pick_permission_option_id(&opts, false).as_deref(),
+            Some("deny")
+        );
     }
 
     #[test]
@@ -3594,14 +3594,19 @@ mod tests {
             "task_cancel",
             "party_send_message",
         ] {
-            assert!(is_quest_live_refresh_tool(tool), "refresh expected for {tool}");
+            assert!(
+                is_quest_live_refresh_tool(tool),
+                "refresh expected for {tool}"
+            );
             assert!(
                 is_dynamic_runtime_dispatch_tool(tool),
                 "dispatch expected for {tool}"
             );
         }
         assert!(is_quest_live_refresh_tool("same__party_propose_member"));
-        assert!(!is_dynamic_runtime_dispatch_tool("same__party_propose_member"));
+        assert!(!is_dynamic_runtime_dispatch_tool(
+            "same__party_propose_member"
+        ));
         assert!(is_quest_live_refresh_tool("quest_submit_evaluation"));
         assert!(!is_dynamic_runtime_dispatch_tool("quest_submit_evaluation"));
         assert!(!is_quest_live_refresh_tool("Read"));
@@ -3621,12 +3626,8 @@ mod tests {
         assert!(ja.contains("一時停止"));
         assert!(ja.contains("429 Too Many Requests"));
 
-        let en = format_quota_recovery_guidance(
-            Language::En,
-            "t2",
-            "Backend Dev",
-            "RESOURCE_EXHAUSTED",
-        );
+        let en =
+            format_quota_recovery_guidance(Language::En, "t2", "Backend Dev", "RESOURCE_EXHAUSTED");
         assert!(en.contains("t2"));
         assert!(en.contains("Backend Dev"));
         assert!(en.contains("safely paused"));
@@ -3635,7 +3636,10 @@ mod tests {
 
     #[test]
     fn sanitize_git_branch_segment_produces_safe_slugs() {
-        assert_eq!(sanitize_git_branch_segment("Backend Dev #1", "fb"), "backend-dev-1");
+        assert_eq!(
+            sanitize_git_branch_segment("Backend Dev #1", "fb"),
+            "backend-dev-1"
+        );
         assert_eq!(sanitize_git_branch_segment("!!!", "fallback"), "fallback");
     }
 
@@ -3664,7 +3668,10 @@ mod tests {
         run_git(&dir, &["commit", "-m", "initial"]);
         let base_sha = current_head_commit(&dir).unwrap();
 
-        let wt_dir = dir.parent().unwrap().join(format!("same-rt-wt-branch-{}", Uuid::new_v4()));
+        let wt_dir = dir
+            .parent()
+            .unwrap()
+            .join(format!("same-rt-wt-branch-{}", Uuid::new_v4()));
         let wt_info = create_worktree(&dir, &wt_dir, "quest-member-test", Some(&base_sha)).unwrap();
 
         std::fs::write(wt_info.path.join("feature.txt"), "hello world\n").unwrap();

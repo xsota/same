@@ -354,52 +354,55 @@ impl SameAppView {
             if let Some(e) = entry {
                 subtitle.push(e.target.clone());
             }
-            let (value, detail): (String, Option<String>) =
-                match entry.and_then(|e| e.report.as_ref()) {
-                    Some(StatsReport::Available(s)) => {
-                        let c = &s.total;
-                        let mut parts = match lang {
-                            Language::Ja => vec![
-                                format!("入力 {}", fmt_tokens(c.input)),
-                                format!("出力 {}", fmt_tokens(c.output)),
-                                format!("キャッシュ読込 {}", fmt_tokens(c.cache_read)),
-                                format!("キャッシュ書込 {}", fmt_tokens(c.cache_write)),
-                            ],
-                            Language::En => vec![
-                                format!("Input {}", fmt_tokens(c.input)),
-                                format!("Output {}", fmt_tokens(c.output)),
-                                format!("Cache read {}", fmt_tokens(c.cache_read)),
-                                format!("Cache write {}", fmt_tokens(c.cache_write)),
-                            ],
-                        };
-                        if s.partial {
-                            parts.push(t(lang, "一部の使用量を集計できませんでした", "Partial usage").into());
-                        }
-                        if let Some(cost) = s.cost_usd {
-                            parts.push(match lang {
-                                Language::Ja => format!("費用 ${cost:.2}（OpenCode の計算）"),
-                                Language::En => format!("Cost ${cost:.2} (as OpenCode counts it)"),
-                            });
-                        }
-                        subtitle.push(match lang {
-                            Language::Ja => format!("集計 {}", local_time(s.fetched_at)),
-                            Language::En => format!("Read {}", local_time(s.fetched_at)),
-                        });
-                        (fmt_tokens(self.stats_metric(c)), Some(parts.join(" · ")))
+            let (value, detail): (String, Option<String>) = match entry
+                .and_then(|e| e.report.as_ref())
+            {
+                Some(StatsReport::Available(s)) => {
+                    let c = &s.total;
+                    let mut parts = match lang {
+                        Language::Ja => vec![
+                            format!("入力 {}", fmt_tokens(c.input)),
+                            format!("出力 {}", fmt_tokens(c.output)),
+                            format!("キャッシュ読込 {}", fmt_tokens(c.cache_read)),
+                            format!("キャッシュ書込 {}", fmt_tokens(c.cache_write)),
+                        ],
+                        Language::En => vec![
+                            format!("Input {}", fmt_tokens(c.input)),
+                            format!("Output {}", fmt_tokens(c.output)),
+                            format!("Cache read {}", fmt_tokens(c.cache_read)),
+                            format!("Cache write {}", fmt_tokens(c.cache_write)),
+                        ],
+                    };
+                    if s.partial {
+                        parts.push(
+                            t(lang, "一部の使用量を集計できませんでした", "Partial usage").into(),
+                        );
                     }
-                    Some(StatsReport::Unavailable(why)) => (
-                        "–".to_string(),
-                        Some(match lang {
-                            Language::Ja => format!("取得できません: {why}"),
-                            Language::En => format!("Unavailable: {why}"),
-                        }),
-                    ),
-                    None if fetching => (
-                        "…".to_string(),
-                        Some(t(lang, "集計中…", "Reading…").to_string()),
-                    ),
-                    None => ("–".to_string(), None),
-                };
+                    if let Some(cost) = s.cost_usd {
+                        parts.push(match lang {
+                            Language::Ja => format!("費用 ${cost:.2}（OpenCode の計算）"),
+                            Language::En => format!("Cost ${cost:.2} (as OpenCode counts it)"),
+                        });
+                    }
+                    subtitle.push(match lang {
+                        Language::Ja => format!("集計 {}", local_time(s.fetched_at)),
+                        Language::En => format!("Read {}", local_time(s.fetched_at)),
+                    });
+                    (fmt_tokens(self.stats_metric(c)), Some(parts.join(" · ")))
+                }
+                Some(StatsReport::Unavailable(why)) => (
+                    "–".to_string(),
+                    Some(match lang {
+                        Language::Ja => format!("取得できません: {why}"),
+                        Language::En => format!("Unavailable: {why}"),
+                    }),
+                ),
+                None if fetching => (
+                    "…".to_string(),
+                    Some(t(lang, "集計中…", "Reading…").to_string()),
+                ),
+                None => ("–".to_string(), None),
+            };
             let error = entry.and_then(|e| e.error.clone());
 
             card = card.child(

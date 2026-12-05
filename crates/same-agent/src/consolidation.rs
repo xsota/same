@@ -68,12 +68,12 @@ pub async fn consolidate_session(
             //    messages are NEVER disclosed during consolidation.
             let post_fresh_slice: &[same_core::Message] =
                 match session.handoff_cutoff_message_id.as_deref() {
-                Some(cutoff_id) => match all_msgs.iter().position(|m| m.id == cutoff_id) {
-                    Some(pos) => &all_msgs[pos + 1..],
+                    Some(cutoff_id) => match all_msgs.iter().position(|m| m.id == cutoff_id) {
+                        Some(pos) => &all_msgs[pos + 1..],
+                        None => &all_msgs,
+                    },
                     None => &all_msgs,
-                },
-                None => &all_msgs,
-            };
+                };
             // 2. Apply incremental consolidation cursor only if it falls after the Fresh cutoff.
             let cursor = storage.get_last_session_consolidation_cursor(&pid, &sid)?;
             let slice = match cursor.as_deref() {
@@ -330,8 +330,7 @@ pub async fn consolidate_quest(
         .await??
     };
 
-    let Some(prompt) =
-        build_quest_consolidation_prompt(&quest_input, &existing_memories, language)
+    let Some(prompt) = build_quest_consolidation_prompt(&quest_input, &existing_memories, language)
     else {
         return Ok(ConsolidationOutcome {
             project_id: pid,
@@ -466,8 +465,7 @@ async fn apply_and_record(
     plan: same_core::ConsolidationPlan,
 ) -> Result<ConsolidationApplyReport> {
     tokio::task::spawn_blocking(move || {
-        let report =
-            apply_consolidation_plan(&storage, &project_id, session_id.as_deref(), &plan)?;
+        let report = apply_consolidation_plan(&storage, &project_id, session_id.as_deref(), &plan)?;
         let run = ConsolidationRunRecord {
             id: Uuid::new_v4().to_string(),
             project_id,
@@ -494,7 +492,10 @@ async fn record_run_blocking(storage: Arc<Storage>, run: ConsolidationRunRecord)
     .await;
 }
 
-fn resolve_model_override(provider: &ProviderConfig, model_override: Option<&str>) -> Option<String> {
+fn resolve_model_override(
+    provider: &ProviderConfig,
+    model_override: Option<&str>,
+) -> Option<String> {
     model_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -542,7 +543,10 @@ async fn run_isolated_oneshot(
     prompt: &str,
 ) -> Result<String> {
     if !crate::AgentManager::provider_capabilities(provider).supports_read_only {
-        bail!("Provider '{}' cannot enforce tool restrictions for memory consolidation", provider.name);
+        bail!(
+            "Provider '{}' cannot enforce tool restrictions for memory consolidation",
+            provider.name
+        );
     }
     let isolated_dir = IsolatedTempDir::create()?;
     match provider.kind {
@@ -975,12 +979,8 @@ mod tests {
     async fn consolidate_quest_empty_returns_nothing_to_process_and_enforces_project_scope() {
         let storage = test_storage();
         let ws = storage.ensure_default_workspace().unwrap();
-        let p1 = storage
-            .create_project(&ws.id, "P1", "/tmp/p1", "")
-            .unwrap();
-        let p2 = storage
-            .create_project(&ws.id, "P2", "/tmp/p2", "")
-            .unwrap();
+        let p1 = storage.create_project(&ws.id, "P1", "/tmp/p1", "").unwrap();
+        let p2 = storage.create_project(&ws.id, "P2", "/tmp/p2", "").unwrap();
         let quest = storage.create_quest(&p1.id, "Empty Quest", "").unwrap();
 
         let provider = same_core::config::default_providers()
@@ -1023,9 +1023,7 @@ mod tests {
     async fn apply_and_record_quest_creates_pending_quest_extracted_proposals_only() {
         let storage = test_storage();
         let ws = storage.ensure_default_workspace().unwrap();
-        let p1 = storage
-            .create_project(&ws.id, "P1", "/tmp/p1", "")
-            .unwrap();
+        let p1 = storage.create_project(&ws.id, "P1", "/tmp/p1", "").unwrap();
         let quest = storage
             .create_quest(&p1.id, "Runtime Quest", "Build dynamic runtime")
             .unwrap();

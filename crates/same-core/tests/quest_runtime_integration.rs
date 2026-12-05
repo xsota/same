@@ -141,7 +141,14 @@ fn session_finish_without_task_complete_is_blocked_and_failure_after_report_is_f
         .create_session(&pid, Some(&qid), "Dev1", "claude", None)
         .unwrap();
     let (t1, a1, _) = storage
-        .claim_task_attempt(&run.id, &tasks[0].id, &s1.id, Some("/tmp/wt1".into()), Some("quest-dev1".into()), true)
+        .claim_task_attempt(
+            &run.id,
+            &tasks[0].id,
+            &s1.id,
+            Some("/tmp/wt1".into()),
+            Some("quest-dev1".into()),
+            true,
+        )
         .unwrap();
 
     // Ending turn WITHOUT calling task_complete -> Blocked (NOT Completed)
@@ -155,7 +162,14 @@ fn session_finish_without_task_complete_is_blocked_and_failure_after_report_is_f
         .create_session(&pid, Some(&qid), "Dev2", "codex", None)
         .unwrap();
     let (t2, a2, _) = storage
-        .claim_task_attempt(&run.id, &tasks[1].id, &s2.id, Some("/tmp/wt2".into()), Some("quest-dev2".into()), true)
+        .claim_task_attempt(
+            &run.id,
+            &tasks[1].id,
+            &s2.id,
+            Some("/tmp/wt2".into()),
+            Some("quest-dev2".into()),
+            true,
+        )
         .unwrap();
     let reported = storage
         .report_task_completion(&t2.id, &pid, &s2.id, &a2.id, "Done UI", vec![], None)
@@ -173,11 +187,17 @@ fn session_finish_without_task_complete_is_blocked_and_failure_after_report_is_f
         )
         .unwrap();
     assert_eq!(after_fail.status, QuestTaskStatus::Failed);
-    assert_eq!(after_fail.failure_kind, Some(TaskFailureKind::QuotaExhausted));
+    assert_eq!(
+        after_fail.failure_kind,
+        Some(TaskFailureKind::QuotaExhausted)
+    );
 
     // Dependent task t3 is automatically Blocked because t2 failed
     let updated_tasks = storage.list_quest_tasks(&run.id).unwrap();
-    let t3 = updated_tasks.iter().find(|t| t.planned_task_id == "t3").unwrap();
+    let t3 = updated_tasks
+        .iter()
+        .find(|t| t.planned_task_id == "t3")
+        .unwrap();
     assert_eq!(t3.status, QuestTaskStatus::Blocked);
     assert!(t3.blocker_reason.as_deref().unwrap_or("").contains("t2"));
 }
@@ -226,7 +246,15 @@ fn duplicate_claim_and_stale_attempt_reports_are_rejected() {
     assert_eq!(a2.attempt_number, 2);
 
     assert!(storage
-        .report_task_completion(&t1.id, &pid, &s1.id, &a1.id, "Stale completion", vec![], None)
+        .report_task_completion(
+            &t1.id,
+            &pid,
+            &s1.id,
+            &a1.id,
+            "Stale completion",
+            vec![],
+            None
+        )
         .is_err());
     assert!(storage
         .report_task_blocked(&t1.id, &pid, &s1.id, &a1.id, "Stale blocker", vec![])
@@ -273,7 +301,8 @@ fn pause_race_with_completion_report_and_resume_flow() {
     // Resume -> Interrupted task is eligible for retry attempt #2
     let resumed = storage.resume_quest_run(&run.id, &pid).unwrap();
     assert_eq!(resumed.status, QuestRunStatus::Running);
-    let ready_ids = select_dispatchable_tasks(&resumed, &storage.list_quest_tasks(&run.id).unwrap());
+    let ready_ids =
+        select_dispatchable_tasks(&resumed, &storage.list_quest_tasks(&run.id).unwrap());
     assert!(ready_ids.contains(&t1.id));
 }
 
@@ -372,14 +401,24 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
 
         // Now t3 (Read Only Reviewer) is Ready and sees both worktrees & artifacts
         let all_tasks = storage.list_quest_tasks(&run.id).unwrap();
-        let t3 = all_tasks.iter().find(|t| t.planned_task_id == "t3").unwrap();
+        let t3 = all_tasks
+            .iter()
+            .find(|t| t.planned_task_id == "t3")
+            .unwrap();
         assert_eq!(t3.status, QuestTaskStatus::Ready);
 
         let s3 = storage
             .create_session(&pid, Some(&qid), "Reviewer", "claude", None)
             .unwrap();
         let (t3_claimed, a3, m3) = storage
-            .claim_task_attempt(&run.id, &t3.id, &s3.id, Some("/tmp/proj".into()), None, false)
+            .claim_task_attempt(
+                &run.id,
+                &t3.id,
+                &s3.id,
+                Some("/tmp/proj".into()),
+                None,
+                false,
+            )
             .unwrap();
         let prereqs: Vec<_> = all_tasks
             .iter()
@@ -419,7 +458,10 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
     let run_after = reopened.get_quest_run(&run_id).unwrap().unwrap();
     assert_eq!(run_after.status, QuestRunStatus::Paused);
     let tasks_after = reopened.list_quest_tasks(&run_id).unwrap();
-    let t3_after = tasks_after.iter().find(|t| t.planned_task_id == "t3").unwrap();
+    let t3_after = tasks_after
+        .iter()
+        .find(|t| t.planned_task_id == "t3")
+        .unwrap();
     assert_eq!(t3_after.status, QuestTaskStatus::Interrupted);
 
     // Resume, complete t3, verify AllTasksCompleted leader event & AwaitingCompletion transition
@@ -428,17 +470,34 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
         .create_session(&pid, Some(&qid), "Reviewer-2", "claude", None)
         .unwrap();
     let (t3_resumed, a3_new, _) = reopened
-        .claim_task_attempt(&run_id, &t3_after.id, &s3_new.id, Some("/tmp/proj".into()), None, false)
+        .claim_task_attempt(
+            &run_id,
+            &t3_after.id,
+            &s3_new.id,
+            Some("/tmp/proj".into()),
+            None,
+            false,
+        )
         .unwrap();
     reopened
-        .report_task_completion(&t3_resumed.id, &pid, &s3_new.id, &a3_new.id, "LGTM", vec![], None)
+        .report_task_completion(
+            &t3_resumed.id,
+            &pid,
+            &s3_new.id,
+            &a3_new.id,
+            "LGTM",
+            vec![],
+            None,
+        )
         .unwrap();
     reopened
         .finalize_task_turn(&t3_resumed.id, &a3_new.id, TurnFinishOutcome::Succeeded)
         .unwrap();
 
     let events = reopened.list_pending_leader_events(&run_id).unwrap();
-    assert!(events.iter().any(|e| e.kind == LeaderEventKind::AllTasksCompleted));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == LeaderEventKind::AllTasksCompleted));
 
     // Party Leader evaluates and moves Quest to AwaitingCompletion (NEVER Completed directly)
     let eval_run = reopened
@@ -494,11 +553,19 @@ fn retry_failed_task_respects_budget_and_unblocks_dependents() {
 
     let tasks_after_fail = storage.list_quest_tasks(&run.id).unwrap();
     assert_eq!(
-        tasks_after_fail.iter().find(|t| t.id == t1.id).unwrap().status,
+        tasks_after_fail
+            .iter()
+            .find(|t| t.id == t1.id)
+            .unwrap()
+            .status,
         QuestTaskStatus::Failed
     );
     assert_eq!(
-        tasks_after_fail.iter().find(|t| t.id == t3.id).unwrap().status,
+        tasks_after_fail
+            .iter()
+            .find(|t| t.id == t3.id)
+            .unwrap()
+            .status,
         QuestTaskStatus::Blocked
     );
 
@@ -510,7 +577,11 @@ fn retry_failed_task_respects_budget_and_unblocks_dependents() {
     assert_eq!(retried_t1.status, QuestTaskStatus::Ready);
     let tasks_after_retry = storage.list_quest_tasks(&run.id).unwrap();
     assert_eq!(
-        tasks_after_retry.iter().find(|t| t.id == t3.id).unwrap().status,
+        tasks_after_retry
+            .iter()
+            .find(|t| t.id == t3.id)
+            .unwrap()
+            .status,
         QuestTaskStatus::Pending
     );
 

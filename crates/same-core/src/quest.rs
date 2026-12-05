@@ -491,7 +491,9 @@ pub fn build_inherited_quest_fields(
     if sel.include_context {
         let ctx = ContextManager::sanitize_text(snapshot.context_summary.trim());
         if !ctx.is_empty() {
-            summary_sections.push(format!("[Inherited Context from \"{parent_title}\"]\n{ctx}"));
+            summary_sections.push(format!(
+                "[Inherited Context from \"{parent_title}\"]\n{ctx}"
+            ));
         }
     }
 
@@ -607,7 +609,10 @@ pub fn validate_quest_plan(
             bail!("Party member ID must be non-empty");
         }
         if mid != m.id {
-            bail!("Party member ID '{}' must not have leading or trailing whitespace", m.id);
+            bail!(
+                "Party member ID '{}' must not have leading or trailing whitespace",
+                m.id
+            );
         }
         if m.role.trim().is_empty() {
             bail!("Party member '{mid}' must have a non-empty role");
@@ -624,7 +629,10 @@ pub fn validate_quest_plan(
             bail!("Task ID must be non-empty");
         }
         if tid != t.id {
-            bail!("Task ID '{}' must not have leading or trailing whitespace", t.id);
+            bail!(
+                "Task ID '{}' must not have leading or trailing whitespace",
+                t.id
+            );
         }
         if t.title.trim().is_empty() {
             bail!("Task '{tid}' must have a non-empty title");
@@ -642,8 +650,7 @@ pub fn validate_quest_plan(
     }
 
     // Build adjacency list & in-degrees for cycle detection (Kahn's algorithm).
-    let mut in_degree: HashMap<&str, usize> =
-        tasks.iter().map(|t| (t.id.trim(), 0usize)).collect();
+    let mut in_degree: HashMap<&str, usize> = tasks.iter().map(|t| (t.id.trim(), 0usize)).collect();
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
 
     for t in tasks {
@@ -951,7 +958,9 @@ impl QuestContextBuilder {
             }
         }
         if !dismissed_qs.is_empty() {
-            out.push_str("\nDismissed / Skipped Questions (user chose to skip; do not ask again):\n");
+            out.push_str(
+                "\nDismissed / Skipped Questions (user chose to skip; do not ask again):\n",
+            );
             for q in dismissed_qs {
                 out.push_str(&format!(
                     "- [id={}] {}\n",

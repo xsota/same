@@ -9,8 +9,8 @@ use crate::i18n::t;
 use crate::theme::{accent, accent_text, status_amber, status_green, status_surface};
 use gpui::{
     canvas, div, point, prelude::FluentBuilder as _, px, Context, Div, FontWeight, Hsla,
-    InteractiveElement, ParentElement, PathBuilder, SharedString,
-    StatefulInteractiveElement, Styled,
+    InteractiveElement, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement,
+    Styled,
 };
 use gpui_component::{IconName, Sizable as _, StyledExt as _, Theme};
 use same_core::{Language, Quest};
@@ -82,9 +82,7 @@ pub(super) fn layout_dag(layers: &[Vec<DagNode>]) -> DagGeometry {
     let height = if layers.is_empty() {
         0.0
     } else {
-        DAG_PAD * 2.0
-            + layers.len() as f32 * DAG_NODE_H
-            + (layers.len() as f32 - 1.0) * DAG_V_GAP
+        DAG_PAD * 2.0 + layers.len() as f32 * DAG_NODE_H + (layers.len() as f32 - 1.0) * DAG_V_GAP
     };
     let pos: HashMap<&str, &DagNodeRect> =
         nodes.iter().map(|n| (n.planned_id.as_str(), n)).collect();
@@ -151,8 +149,8 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let selected_id = self.quest_board_ui.selected_task_id.as_deref();
-        let selected_node = selected_id
-            .and_then(|sid| layers.iter().flatten().find(|n| n.task.planned_id == sid));
+        let selected_node =
+            selected_id.and_then(|sid| layers.iter().flatten().find(|n| n.task.planned_id == sid));
         let upstream: HashSet<&str> = selected_node
             .map(|n| n.task.depends_on.iter().map(String::as_str).collect())
             .unwrap_or_default();
@@ -314,7 +312,13 @@ impl SameAppView {
                             .h_flex()
                             .items_center()
                             .gap_1()
-                            .child(div().flex_shrink_0().size(px(7.0)).rounded_full().bg(s_color))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(7.0))
+                                    .rounded_full()
+                                    .bg(s_color),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -450,7 +454,13 @@ mod tests {
         assert_eq!(geo.nodes.len(), 4);
         assert_eq!(geo.edges.len(), 4);
         assert_eq!(geo.stage_tops.len(), 3);
-        let pos = |id: &str| geo.nodes.iter().find(|n| n.planned_id == id).unwrap().clone();
+        let pos = |id: &str| {
+            geo.nodes
+                .iter()
+                .find(|n| n.planned_id == id)
+                .unwrap()
+                .clone()
+        };
         // Rows go downward; same-stage nodes share y and do not overlap.
         assert!(pos("a").y < pos("b").y && pos("b").y < pos("d").y);
         assert_eq!(pos("b").y, pos("c").y);
@@ -481,7 +491,11 @@ mod tests {
         ];
         let geo = layout_dag(&compute_dag_layers(&tasks));
         let role = |from: &str, to: &str, sel: Option<&str>| {
-            let e = geo.edges.iter().find(|e| e.from == from && e.to == to).unwrap();
+            let e = geo
+                .edges
+                .iter()
+                .find(|e| e.from == from && e.to == to)
+                .unwrap();
             edge_role(e, sel)
         };
         assert_eq!(role("a", "b", None), EdgeRole::Normal);

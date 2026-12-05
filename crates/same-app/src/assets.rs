@@ -6,7 +6,16 @@ use std::borrow::Cow;
 
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
-    [CircleQuestionMark, Clock, Loader, Lock, Paperclip, RotateCw, Target, Zap]
+    [
+        CircleQuestionMark,
+        Clock,
+        Loader,
+        Lock,
+        Paperclip,
+        RotateCw,
+        Target,
+        Zap
+    ]
 );
 
 pub struct AppAssets;

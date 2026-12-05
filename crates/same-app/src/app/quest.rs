@@ -1,6 +1,9 @@
 use super::{NoteKind, SameAppView};
 use crate::i18n::t;
-use crate::theme::{accent_text, status_amber, status_border, status_green, status_red, status_surface, TextScale as _};
+use crate::theme::{
+    accent_text, status_amber, status_border, status_green, status_red, status_surface,
+    TextScale as _,
+};
 use gpui::{
     div, prelude::FluentBuilder as _, px, AnyElement, AppContext as _, Context, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window,
@@ -14,9 +17,9 @@ use gpui_component::{
 use gpui_kit_assets::IconName as LucideIcon;
 use same_core::{
     ApprovalMode, ContextManager, Language, LeaderEvent, MemberInstruction, PartyMemberRuntime,
-    PlannedPartyMember, Quest, QuestPlan, QuestPlanStatus, QuestQuestion,
-    QuestQuestionStatus, QuestRun, QuestRunStatus, QuestStatus, QuestTaskRuntime, QuestTaskStatus,
-    Session, StartupRecoveryReport, TaskAttempt,
+    PlannedPartyMember, Quest, QuestPlan, QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
+    QuestRun, QuestRunStatus, QuestStatus, QuestTaskRuntime, QuestTaskStatus, Session,
+    StartupRecoveryReport, TaskAttempt,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -364,7 +367,10 @@ impl QuestPrimaryAction {
     }
 }
 
-pub(super) fn primary_action_for(quest: &Quest, run: Option<&QuestRun>) -> Option<QuestPrimaryAction> {
+pub(super) fn primary_action_for(
+    quest: &Quest,
+    run: Option<&QuestRun>,
+) -> Option<QuestPrimaryAction> {
     if quest.status == QuestStatus::AwaitingCompletion {
         return Some(QuestPrimaryAction::ReviewClear);
     }
@@ -620,11 +626,7 @@ impl SameAppView {
             .storage
             .list_quest_questions(&qid, &pid)
             .unwrap_or_default();
-        let latest_run = self
-            .storage
-            .get_latest_quest_run(&qid, &pid)
-            .ok()
-            .flatten();
+        let latest_run = self.storage.get_latest_quest_run(&qid, &pid).ok().flatten();
         let (run_members, run_tasks, run_attempts, pending_leader_events, run_instructions) =
             if let Some(ref run) = latest_run {
                 (
@@ -688,12 +690,9 @@ impl SameAppView {
         };
         if !is_planning_compatible(&provider_id) {
             let lang = self.config.language;
-            if let Some(fallback) = self
-                .config
-                .providers
-                .iter()
-                .find(|p| p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only)
-            {
+            if let Some(fallback) = self.config.providers.iter().find(|p| {
+                p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only
+            }) {
                 provider_id = fallback.id.clone();
                 model = None;
                 effort = None;
@@ -836,7 +835,10 @@ impl SameAppView {
             };
             let sc = ContextManager::extract_structured_context(&self.messages, env);
             let mut lines = Vec::new();
-            lines.push(format!("Promoted from session '{}' ({})", title, session.id));
+            lines.push(format!(
+                "Promoted from session '{}' ({})",
+                title, session.id
+            ));
             if !sc.objective.is_empty() {
                 lines.push(format!("Objective hint: {}", sc.objective));
             }
@@ -981,13 +983,10 @@ impl SameAppView {
             .get(plan_id)
             .filter(|m| !m.is_empty())
             .cloned();
-        match self.storage.approve_quest_plan(
-            quest_id,
-            &pid,
-            plan_id,
-            expected_revision,
-            members,
-        ) {
+        match self
+            .storage
+            .approve_quest_plan(quest_id, &pid, plan_id, expected_revision, members)
+        {
             Ok((_quest, approved_plan)) => {
                 self.quest_ui.draft_members_by_plan.remove(plan_id);
                 self.refresh_active_quest_state();
@@ -1301,11 +1300,17 @@ impl SameAppView {
         Button::new(id)
             .xsmall()
             .when(
-                matches!(action, QuestPrimaryAction::Pause | QuestPrimaryAction::Pausing),
+                matches!(
+                    action,
+                    QuestPrimaryAction::Pause | QuestPrimaryAction::Pausing
+                ),
                 |b| b.outline(),
             )
             .when(
-                !matches!(action, QuestPrimaryAction::Pause | QuestPrimaryAction::Pausing),
+                !matches!(
+                    action,
+                    QuestPrimaryAction::Pause | QuestPrimaryAction::Pausing
+                ),
                 |b| b.primary(),
             )
             .disabled(disabled)
@@ -1410,17 +1415,22 @@ impl SameAppView {
                 if let Some(run_id) = cancel_run_id.clone() {
                     let v = view.clone();
                     let quest_id_cancel = quest_id_cancel.clone();
-                    menu = menu.separator().item(
-                        PopupMenuItem::new(label_cancel_run(lang)).on_click(move |_, _, cx| {
-                            let run_id = run_id.clone();
-                            let quest_id = quest_id_cancel.clone();
-                            let _ = v.update(cx, |this, cx| {
-                                this.quest_ui.pending_confirm =
-                                    Some(PendingQuestConfirm::CancelRun { quest_id, run_id });
-                                cx.notify();
-                            });
-                        }),
-                    );
+                    menu =
+                        menu.separator()
+                            .item(PopupMenuItem::new(label_cancel_run(lang)).on_click(
+                                move |_, _, cx| {
+                                    let run_id = run_id.clone();
+                                    let quest_id = quest_id_cancel.clone();
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.quest_ui.pending_confirm =
+                                            Some(PendingQuestConfirm::CancelRun {
+                                                quest_id,
+                                                run_id,
+                                            });
+                                        cx.notify();
+                                    });
+                                },
+                            ));
                 }
                 menu
             })
@@ -1726,7 +1736,9 @@ impl SameAppView {
 
         let status_color: gpui::Hsla = match quest.status {
             QuestStatus::Approved | QuestStatus::Completed => status_green().into(),
-            QuestStatus::AwaitingApproval | QuestStatus::AwaitingCompletion => status_amber().into(),
+            QuestStatus::AwaitingApproval | QuestStatus::AwaitingCompletion => {
+                status_amber().into()
+            }
             QuestStatus::Archived | QuestStatus::Paused => theme.muted_foreground,
             _ => accent_text().into(),
         };
@@ -1973,7 +1985,11 @@ impl SameAppView {
                 } => {
                     let qid = quest.id.clone();
                     let what = if *member_proposal {
-                        t(lang, "メンバー / 権限変更の提案", "Member / permission proposal")
+                        t(
+                            lang,
+                            "メンバー / 権限変更の提案",
+                            "Member / permission proposal",
+                        )
                     } else {
                         t(lang, "計画の承認待ち", "Plan awaiting approval")
                     };
@@ -2103,10 +2119,24 @@ impl SameAppView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum QuestInboxItem {
     Completion,
-    PlanApproval { revision: i64, member_proposal: bool },
-    Permission { session_id: String, session_title: String, title: String },
-    UserInput { session_id: String, session_title: String, question: String },
-    Question { question_id: String, text: String },
+    PlanApproval {
+        revision: i64,
+        member_proposal: bool,
+    },
+    Permission {
+        session_id: String,
+        session_title: String,
+        title: String,
+    },
+    UserInput {
+        session_id: String,
+        session_title: String,
+        question: String,
+    },
+    Question {
+        question_id: String,
+        text: String,
+    },
 }
 
 /// `(completed, total, stuck)` over the run's tasks (cancelled ones excluded);
@@ -2227,7 +2257,8 @@ mod tests {
         assert!(summary2.any_priority_action());
 
         let q_running = sample_quest(QuestStatus::Running);
-        let summary3 = compute_quest_priority_summary(&q_running, &questions[1..], Some(&p_approved));
+        let summary3 =
+            compute_quest_priority_summary(&q_running, &questions[1..], Some(&p_approved));
         assert!(!summary3.any_priority_action());
     }
 
@@ -2476,7 +2507,10 @@ mod tests {
             (QuestRunStatus::Paused, QuestPrimaryAction::Resume),
         ] {
             let run = sample_run(status);
-            assert_eq!(primary_action_for(&running_quest, Some(&run)), Some(expected));
+            assert_eq!(
+                primary_action_for(&running_quest, Some(&run)),
+                Some(expected)
+            );
             // An approved quest with an active run never offers "Start" twice.
             assert_eq!(primary_action_for(&approved, Some(&run)), Some(expected));
         }
@@ -2495,7 +2529,11 @@ mod tests {
             QuestStatus::Completed,
             QuestStatus::Archived,
         ] {
-            assert_eq!(primary_action_for(&sample_quest(status), None), None, "{status:?}");
+            assert_eq!(
+                primary_action_for(&sample_quest(status), None),
+                None,
+                "{status:?}"
+            );
         }
     }
 
@@ -2530,15 +2568,21 @@ mod tests {
             (label_resume, "再開", "Resume"),
             (label_cancel_run, "実行を中止…", "Cancel Run…"),
             (label_handover_leader, "Leader 交代…", "Hand Over Leader…"),
-            (label_all_full_access, "全員を Full Access に…", "Set All to Full Access…"),
+            (
+                label_all_full_access,
+                "全員を Full Access に…",
+                "Set All to Full Access…",
+            ),
         ];
         for (f, ja, en) in pairs {
             assert_eq!(f(Language::Ja), ja);
             assert_eq!(f(Language::En), en);
             let en_label = f(Language::En);
             assert!(
-                !en_label.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)
-                    || ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                !en_label
+                    .chars()
+                    .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)
+                        || ('\u{4E00}'..='\u{9FFF}').contains(&c)),
                 "English label contains Japanese: {en_label}"
             );
             // No legacy symbol prefixes; icons are rendered separately.
@@ -2547,7 +2591,10 @@ mod tests {
             }
         }
         assert_eq!(label_extract_memory(Language::Ja, false), "メモリー抽出");
-        assert_eq!(label_extract_memory(Language::En, true), "Extracting Memory…");
+        assert_eq!(
+            label_extract_memory(Language::En, true),
+            "Extracting Memory…"
+        );
         // Old inconsistent English wording is gone.
         assert_ne!(label_skip(Language::En), "Dismiss");
         assert_ne!(label_send(Language::En), "Save");
@@ -2562,5 +2609,4 @@ mod tests {
             assert!(!action.label(Language::En).is_empty());
         }
     }
-
 }

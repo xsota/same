@@ -248,7 +248,10 @@ impl Storage {
         quest_id: &str,
         expected_project_id: &str,
     ) -> Result<Option<QuestRun>> {
-        if self.get_quest_scoped(quest_id, expected_project_id)?.is_none() {
+        if self
+            .get_quest_scoped(quest_id, expected_project_id)?
+            .is_none()
+        {
             return Ok(None);
         }
         let conn = self.conn.lock().unwrap();
@@ -260,7 +263,10 @@ impl Storage {
         quest_id: &str,
         expected_project_id: &str,
     ) -> Result<Vec<QuestRun>> {
-        if self.get_quest_scoped(quest_id, expected_project_id)?.is_none() {
+        if self
+            .get_quest_scoped(quest_id, expected_project_id)?
+            .is_none()
+        {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().unwrap();
@@ -483,7 +489,12 @@ impl Storage {
                  blocker_reason = NULL, error = NULL, failure_kind = NULL,
                  started_at = COALESCE(started_at, ?4), updated_at = ?4
              WHERE id = ?1",
-            params![task.id, task.active_attempt_id, task.attempt_count as i64, now.to_rfc3339()],
+            params![
+                task.id,
+                task.active_attempt_id,
+                task.attempt_count as i64,
+                now.to_rfc3339()
+            ],
         )?;
 
         member.session_id = Some(session_id.to_string());
@@ -538,7 +549,10 @@ impl Storage {
             return Ok(());
         }
         let now = Utc::now().to_rfc3339();
-        tx.execute("DELETE FROM task_attempts WHERE id = ?1", params![attempt_id])?;
+        tx.execute(
+            "DELETE FROM task_attempts WHERE id = ?1",
+            params![attempt_id],
+        )?;
         tx.execute(
             "UPDATE quest_tasks
              SET status = 'ready', active_attempt_id = NULL,
@@ -1123,7 +1137,8 @@ impl Storage {
     ) -> Result<(QuestRun, QuestTaskRuntime)> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let res = retry_runtime_task_tx(&tx, task_id, expected_project_id, acting_leader_session_id)?;
+        let res =
+            retry_runtime_task_tx(&tx, task_id, expected_project_id, acting_leader_session_id)?;
         tx.commit()?;
         Ok(res)
     }
@@ -1181,7 +1196,10 @@ impl Storage {
         if proj_id != expected_project_id {
             bail!("Quest run '{run_id}' does not belong to the active project");
         }
-        if !matches!(run.status, QuestRunStatus::Running | QuestRunStatus::Pausing) {
+        if !matches!(
+            run.status,
+            QuestRunStatus::Running | QuestRunStatus::Pausing
+        ) {
             bail!(
                 "Quest run '{run_id}' cannot be paused from status '{}'",
                 run.status.as_str()
@@ -2480,7 +2498,8 @@ impl Storage {
         let mut recovered_runs = Vec::with_capacity(interrupted_runs.len());
         for (rid, qid) in interrupted_runs {
             let pairs = tasks_by_run.remove(&rid).unwrap_or_default();
-            let interrupted_task_ids: Vec<String> = pairs.iter().map(|(id, _)| id.clone()).collect();
+            let interrupted_task_ids: Vec<String> =
+                pairs.iter().map(|(id, _)| id.clone()).collect();
             let interrupted_planned_task_ids: Vec<String> =
                 pairs.iter().map(|(_, pid)| pid.clone()).collect();
             let summary = if interrupted_planned_task_ids.is_empty() {
@@ -2828,9 +2847,7 @@ fn verify_active_member_attempt(
         .ok_or_else(|| anyhow::anyhow!("Attempt '{acting_attempt_id}' not found"))?;
 
     if attempt.task_id != task.id || attempt.session_id != acting_session_id {
-        bail!(
-            "Session '{acting_session_id}' is not authorized for attempt '{acting_attempt_id}'"
-        );
+        bail!("Session '{acting_session_id}' is not authorized for attempt '{acting_attempt_id}'");
     }
     Ok((task, attempt))
 }
@@ -2980,9 +2997,7 @@ fn verify_quest_scope_and_leader_tx(
     }
     if let Some(sid) = acting_leader_session_id {
         if leader_sid.as_deref() != Some(sid) {
-            bail!(
-                "Session '{sid}' is not the authorized Party Leader for quest '{quest_id}'"
-            );
+            bail!("Session '{sid}' is not the authorized Party Leader for quest '{quest_id}'");
         }
     }
     Ok(())
@@ -3043,8 +3058,10 @@ fn retry_runtime_task_tx(
         );
     }
     verify_approved_plan_active_tx(tx, &run)?;
-    if !matches!(task.status, QuestTaskStatus::Failed | QuestTaskStatus::Blocked)
-        || task.active_attempt_id.is_some()
+    if !matches!(
+        task.status,
+        QuestTaskStatus::Failed | QuestTaskStatus::Blocked
+    ) || task.active_attempt_id.is_some()
     {
         bail!(
             "task '{}' is in '{}' state and cannot be retried",
@@ -3261,7 +3278,12 @@ fn update_runtime_task_tx(
             "UPDATE quest_member_instructions
              SET party_member_id = ?2
              WHERE run_id = ?1 AND task_id = ?3 AND party_member_id = ?4 AND delivered = 0",
-            params![run.id, task.assigned_party_member_id, task.id, old_member_id],
+            params![
+                run.id,
+                task.assigned_party_member_id,
+                task.id,
+                old_member_id
+            ],
         )?;
     }
 

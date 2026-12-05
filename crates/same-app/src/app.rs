@@ -1179,11 +1179,8 @@ impl SameAppView {
             cx,
         );
         let mcp_ui = mcp::McpUiState::new(storage.clone(), events.clone(), window, cx);
-        let memory_ui = memory::MemoryUiState::new(
-            config.memory.consolidation_model.as_deref(),
-            window,
-            cx,
-        );
+        let memory_ui =
+            memory::MemoryUiState::new(config.memory.consolidation_model.as_deref(), window, cx);
         subscriptions.push(cx.subscribe_in(
             &memory_ui.search_input,
             window,
@@ -1511,7 +1508,11 @@ impl SameAppView {
         );
         set_input(
             &self.quest_ui.question_answer_input,
-            t(lang, "回答を入力（Enter で送信）…", "Type your answer (Enter to send)…"),
+            t(
+                lang,
+                "回答を入力（Enter で送信）…",
+                "Type your answer (Enter to send)…",
+            ),
             window,
             cx,
         );
@@ -1519,7 +1520,11 @@ impl SameAppView {
         for (input, text) in [
             (
                 &board.question_answer_input,
-                t(lang, "回答を入力（Enter で送信）…", "Type your answer (Enter to send)…"),
+                t(
+                    lang,
+                    "回答を入力（Enter で送信）…",
+                    "Type your answer (Enter to send)…",
+                ),
             ),
             (
                 &board.instruction_input,
@@ -1531,7 +1536,11 @@ impl SameAppView {
             ),
             (
                 &board.clear_summary_input,
-                t(lang, "最終完了サマリーを入力・編集…", "Edit final completion summary…"),
+                t(
+                    lang,
+                    "最終完了サマリーを入力・編集…",
+                    "Edit final completion summary…",
+                ),
             ),
             (
                 &board.inherit_title_input,
@@ -1539,7 +1548,11 @@ impl SameAppView {
             ),
             (
                 &board.inherit_request_input,
-                t(lang, "今回の目的・初期依頼（任意）", "New goal or initial request (optional)"),
+                t(
+                    lang,
+                    "今回の目的・初期依頼（任意）",
+                    "New goal or initial request (optional)",
+                ),
             ),
         ] {
             set_input(input, text, window, cx);
@@ -3993,7 +4006,8 @@ impl SameAppView {
                         || tool_call.title.contains("memory_update_propose"));
                 let incoming_completed_quest_tool = tool_call.status == ToolCallStatus::Completed
                     && runtime::is_quest_live_refresh_tool(&tool_call.title);
-                let incoming_dynamic_dispatch_title = (tool_call.status == ToolCallStatus::Completed
+                let incoming_dynamic_dispatch_title = (tool_call.status
+                    == ToolCallStatus::Completed
                     && runtime::is_dynamic_runtime_dispatch_tool(&tool_call.title))
                 .then(|| tool_call.title.clone());
                 let Some(draft) = self.live_drafts.get_mut(&session_id) else {
@@ -4014,7 +4028,8 @@ impl SameAppView {
                     return (changed, false);
                 };
                 let (completed_memory_tool, completed_quest_tool, dynamic_dispatch_title) =
-                    if let Some(existing) = draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
+                    if let Some(existing) =
+                        draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
                     {
                         let was_already_completed = existing.status == ToolCallStatus::Completed;
                         if !tool_call.title.is_empty() {
@@ -4999,12 +5014,13 @@ impl SameAppView {
             }
         });
 
-        let session_prefix: Option<String> = match (memory_prefix.as_deref(), quest_leader_prefix.as_deref()) {
-            (Some(mp), Some(qp)) => Some(format!("{mp}{qp}")),
-            (Some(mp), None) => Some(mp.to_string()),
-            (None, Some(qp)) => Some(qp.to_string()),
-            (None, None) => None,
-        };
+        let session_prefix: Option<String> =
+            match (memory_prefix.as_deref(), quest_leader_prefix.as_deref()) {
+                (Some(mp), Some(qp)) => Some(format!("{mp}{qp}")),
+                (Some(mp), None) => Some(mp.to_string()),
+                (None, Some(qp)) => Some(qp.to_string()),
+                (None, None) => None,
+            };
 
         // Inject memory + Party Leader prefix on brand-new provider sessions (or explicit Fresh handoff).
         if (external_session_id.is_none() || consume_fresh) && session_prefix.is_some() {
@@ -6251,8 +6267,7 @@ impl SameAppView {
                             move |this, window, cx| {
                                 let _ = this.storage.delete_project(&pid_del);
                                 this.projects.retain(|p| p.id != pid_del);
-                                this.quest_digests
-                                    .retain(|_, d| d.project_id != pid_del);
+                                this.quest_digests.retain(|_, d| d.project_id != pid_del);
                                 if this.quest_board_ui.viewing_project_id.as_deref()
                                     == Some(pid_del.as_str())
                                 {
@@ -6307,17 +6322,11 @@ impl SameAppView {
                                 Button::new("btn-open-quest-board")
                                     .xsmall()
                                     .ghost()
-                                    .tooltip(t(
-                                        lang,
-                                        "クエストボードを開く",
-                                        "Open Quest Board",
-                                    ))
+                                    .tooltip(t(lang, "クエストボードを開く", "Open Quest Board"))
                                     .label(t(lang, "ボード", "Board"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let qid = this
-                                            .selected_quest_filter
-                                            .clone()
-                                            .or_else(|| {
+                                        let qid =
+                                            this.selected_quest_filter.clone().or_else(|| {
                                                 this.current_session()
                                                     .and_then(|s| s.quest_id.clone())
                                             });
@@ -7462,7 +7471,9 @@ impl SameAppView {
                     .h_flex()
                     .w_full()
                     .items_center()
-                    .when(self.settings_nav_compact(), |d| d.justify_center().child("←"))
+                    .when(self.settings_nav_compact(), |d| {
+                        d.justify_center().child("←")
+                    })
                     .when(!self.settings_nav_compact(), |d| {
                         d.justify_start()
                             .child(t(lang, "← チャットに戻る", "← Back to chat"))
@@ -8795,8 +8806,8 @@ impl SameAppView {
         let sid_title = session.id.clone();
         // Auxiliary header actions in priority order; those that do not fit fold into ⋯.
         let can_promote = session.quest_id.is_none();
-        let can_extract = !self.messages.is_empty()
-            && self.config.memory.is_project_enabled(&session.project_id);
+        let can_extract =
+            !self.messages.is_empty() && self.config.memory.is_project_enabled(&session.project_id);
         let aux_count = usize::from(can_promote) + usize::from(can_extract);
         let (aux_inline, aux_folded) = responsive::split_aux_actions(aux_count, self.breakpoint());
         let promote_inline = can_promote && aux_inline >= 1;
@@ -9413,16 +9424,11 @@ impl SameAppView {
                 .min_w_0()
                 .px_1()
                 .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(dot))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!(
-                            "{} · {}",
-                            self.provider_name(&session.provider_id),
-                            self.model_label(session)
-                        )),
-                )
+                .child(div().min_w_0().truncate().child(format!(
+                    "{} · {}",
+                    self.provider_name(&session.provider_id),
+                    self.model_label(session)
+                )))
         });
 
         div()
@@ -10037,13 +10043,11 @@ impl SameAppView {
                                     .w_full()
                                     .min_w_0()
                                     // Up / Down recall earlier prompts.
-                                    .capture_action(cx.listener(
-                                        |this, _: &MoveUp, window, cx| {
-                                            if this.recall_prompt_history(true, window, cx) {
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
+                                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                        if this.recall_prompt_history(true, window, cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    }))
                                     .capture_action(cx.listener(
                                         |this, _: &MoveDown, window, cx| {
                                             if this.recall_prompt_history(false, window, cx) {
@@ -10069,11 +10073,13 @@ impl SameAppView {
                             .drag_over::<ExternalPaths>(|style, _, _, cx| {
                                 style.border_color(cx.theme().ring).bg(cx.theme().accent)
                             })
-                            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                                this.add_attachments(paths.paths().iter().cloned());
-                                this.prompt_input.update(cx, |ta, cx| ta.focus(window, cx));
-                                cx.notify();
-                            })),
+                            .on_drop(cx.listener(
+                                |this, paths: &ExternalPaths, window, cx| {
+                                    this.add_attachments(paths.paths().iter().cloned());
+                                    this.prompt_input.update(cx, |ta, cx| ta.focus(window, cx));
+                                    cx.notify();
+                                },
+                            )),
                         ),
                 ),
             )
@@ -10234,7 +10240,13 @@ impl SameAppView {
                         .items_end()
                         .child(
                             div()
-                                .map(|el| if compact { el.px_2p5().py_1p5().text_xs() } else { el.px_3().py_2().text_sm() })
+                                .map(|el| {
+                                    if compact {
+                                        el.px_2p5().py_1p5().text_xs()
+                                    } else {
+                                        el.px_3().py_2().text_sm()
+                                    }
+                                })
                                 .rounded(px(10.0))
                                 .bg(theme.secondary)
                                 .child(text_view.selectable(true)),
@@ -11121,8 +11133,8 @@ impl SameAppView {
         let theme = cx.theme().clone();
 
         // Never wider than the window minus the collapsed sidebar rail and a margin.
-        let width = (self.viewport_width - responsive::RAIL_COLLAPSED_WIDTH - 16.0)
-            .clamp(280.0, 380.0);
+        let width =
+            (self.viewport_width - responsive::RAIL_COLLAPSED_WIDTH - 16.0).clamp(280.0, 380.0);
         div()
             .v_flex()
             .w(px(width))
@@ -11802,10 +11814,12 @@ impl SameAppView {
                                 ))
                                 .build(window, cx)
                             })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_quest_board(window, cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.close_quest_board(window, cx);
+                                    cx.notify();
+                                },
+                            )),
                         )
                     })
                     .when(self.active_view == MainView::Settings, |el| {
@@ -12077,9 +12091,7 @@ impl Render for SameAppView {
                     })
                     .child(match self.active_view {
                         MainView::Chat => self.render_chat_view(cx).into_any_element(),
-                        MainView::QuestBoard => {
-                            self.render_quest_board_view(cx).into_any_element()
-                        }
+                        MainView::QuestBoard => self.render_quest_board_view(cx).into_any_element(),
                         MainView::Settings => self.render_settings_view(cx).into_any_element(),
                     })
                     .when(
@@ -12108,7 +12120,9 @@ impl Render for SameAppView {
                     ),
             )
             .when_some(self.render_quest_delete_dialog(cx), |el, d| el.child(d))
-            .when_some(self.render_inbox_panel(inbox_items, cx), |el, p| el.child(p))
+            .when_some(self.render_inbox_panel(inbox_items, cx), |el, p| {
+                el.child(p)
+            })
             .when_some(self.render_command_palette(cx), |el, p| el.child(p))
     }
 }

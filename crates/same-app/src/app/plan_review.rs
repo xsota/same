@@ -50,11 +50,21 @@ impl PlanDiffSummary {
     }
 
     pub(super) fn task_change(&self, id: &str) -> ItemChange {
-        change_of(id, self.has_baseline, &self.added_tasks, &self.modified_tasks)
+        change_of(
+            id,
+            self.has_baseline,
+            &self.added_tasks,
+            &self.modified_tasks,
+        )
     }
 
     pub(super) fn member_change(&self, id: &str) -> ItemChange {
-        change_of(id, self.has_baseline, &self.added_members, &self.modified_members)
+        change_of(
+            id,
+            self.has_baseline,
+            &self.added_members,
+            &self.modified_members,
+        )
     }
 }
 
@@ -188,9 +198,7 @@ pub(super) fn pick_plan_baselines(
     let older = || plans.iter().filter(|p| p.revision < current_revision);
     let previous = older().max_by_key(|p| p.revision).cloned();
     let approved = older()
-        .filter(|p| {
-            p.status == QuestPlanStatus::Approved || p.approved_at.is_some()
-        })
+        .filter(|p| p.status == QuestPlanStatus::Approved || p.approved_at.is_some())
         .max_by_key(|p| p.revision)
         .cloned();
     (previous, approved)
@@ -252,11 +260,11 @@ impl SameAppView {
         };
         let mut row = div().h_flex().flex_wrap().items_center().gap_1();
         if !diff.has_baseline {
-            return row.child(
-                div()
-                    .text_caption(theme.muted_foreground)
-                    .child(t(lang, "初回の計画（比較対象なし）", "First plan (nothing to compare)")),
-            );
+            return row.child(div().text_caption(theme.muted_foreground).child(t(
+                lang,
+                "初回の計画（比較対象なし）",
+                "First plan (nothing to compare)",
+            )));
         }
         if let Some(rev) = previous_revision {
             row = row.child(
@@ -273,11 +281,11 @@ impl SameAppView {
             + diff.removed_tasks.len()
             + diff.member_change_count();
         if total == 0 {
-            return row.child(
-                div()
-                    .text_caption(theme.muted_foreground)
-                    .child(t(lang, "変更なし", "No changes")),
-            );
+            return row.child(div().text_caption(theme.muted_foreground).child(t(
+                lang,
+                "変更なし",
+                "No changes",
+            )));
         }
         if !diff.added_tasks.is_empty() {
             row = row.child(chip(
@@ -397,7 +405,11 @@ impl SameAppView {
         let lang = self.config.language;
         let members = self.plan_members_for_review(plan);
         let (diff, escalations) = self.board_plan_review_data(plan);
-        let previous_revision = self.quest_board_ui.previous_plan.as_ref().map(|p| p.revision);
+        let previous_revision = self
+            .quest_board_ui
+            .previous_plan
+            .as_ref()
+            .map(|p| p.revision);
         let show_unchanged = self.quest_board_ui.plan_review_show_unchanged;
         let is_proposed = plan.status == QuestPlanStatus::Proposed;
 
@@ -417,7 +429,11 @@ impl SameAppView {
         let title = if is_member_prop {
             format!(
                 "{} (v{})",
-                t(lang, "メンバー / 権限変更の提案", "Member / Permission Proposal"),
+                t(
+                    lang,
+                    "メンバー / 権限変更の提案",
+                    "Member / Permission Proposal"
+                ),
                 plan.revision
             )
         } else {
@@ -493,7 +509,11 @@ impl SameAppView {
         }
 
         body = body.child(section_title(
-            &format!("{} ({})", t(lang, "パーティ編成", "Party Roster"), members.len()),
+            &format!(
+                "{} ({})",
+                t(lang, "パーティ編成", "Party Roster"),
+                members.len()
+            ),
             &theme,
         ));
         for (m_idx, m) in members.iter().enumerate() {
@@ -573,119 +593,121 @@ impl SameAppView {
         }
 
         // Footer (fixed): Reject · Request Revision · Pause & Approve | Approve
-        let footer = div()
-            .h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_4()
-            .h(px(QUEST_STRIP_HEIGHT + 16.0))
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
-            .child(
-                div()
-                    .text_caption(theme.muted_foreground)
-                    .truncate()
-                    .child(if is_proposed {
+        let footer =
+            div()
+                .h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .h(px(QUEST_STRIP_HEIGHT + 16.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .child(div().text_caption(theme.muted_foreground).truncate().child(
+                    if is_proposed {
                         t(
                             lang,
                             "承認すると、この計画（とメンバー権限）で実行されます。",
                             "Approving runs this plan with these member permissions.",
                         )
                     } else {
-                        t(lang, "この計画は承認待ちではありません。", "This plan is not awaiting approval.")
-                    }),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("qb-plan-review-reject")
-                            .small()
-                            .ghost()
-                            .disabled(!is_proposed)
-                            .label(t(lang, "却下", "Reject"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.reject_quest_plan_proposal(&qid_reject, &pid_reject, cx);
-                                this.quest_board_ui.overlay =
-                                    super::quest_board::QuestBoardOverlay::None;
-                                this.refresh_quest_board_state();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("qb-plan-review-revise")
-                            .small()
-                            .outline()
-                            .disabled(!is_proposed)
-                            .label(t(lang, "修正を依頼", "Request Revision"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_quest_session_from_board(
-                                    &proj_revise,
-                                    &qid_revise,
-                                    leader_revise.clone(),
-                                    window,
-                                    cx,
-                                );
-                                this.request_plan_revision(&qid_revise, window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(if is_running_quest {
-                        let rid_p = rid_pause.unwrap_or_default();
-                        Button::new("qb-plan-review-pause-approve")
-                            .small()
-                            .primary()
-                            .disabled(!is_proposed)
-                            .label(format!(
-                                "{} (v{rev_approve})",
-                                t(lang, "一時停止して承認", "Pause & Approve")
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pause_and_approve_quest_plan(
-                                    &qid_approve,
-                                    &rid_p,
-                                    &pid_approve,
-                                    rev_approve,
-                                    cx,
-                                );
-                                this.quest_board_ui.overlay =
-                                    super::quest_board::QuestBoardOverlay::None;
-                                this.refresh_quest_board_state();
-                                cx.notify();
-                            }))
-                    } else {
-                        Button::new("qb-plan-review-approve")
-                            .small()
-                            .primary()
-                            .disabled(
-                                !is_proposed
-                                    || (any_quest_session_running
-                                        && quest.status == QuestStatus::Running),
-                            )
-                            .label(format!(
-                                "{} (v{rev_approve})",
-                                t(lang, "計画を承認", "Approve")
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.approve_active_quest_plan(
-                                    &qid_approve,
-                                    &pid_approve,
-                                    rev_approve,
-                                    cx,
-                                );
-                                this.quest_board_ui.overlay =
-                                    super::quest_board::QuestBoardOverlay::None;
-                                this.refresh_quest_board_state();
-                                cx.notify();
-                            }))
-                    }),
-            );
+                        t(
+                            lang,
+                            "この計画は承認待ちではありません。",
+                            "This plan is not awaiting approval.",
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("qb-plan-review-reject")
+                                .small()
+                                .ghost()
+                                .disabled(!is_proposed)
+                                .label(t(lang, "却下", "Reject"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reject_quest_plan_proposal(&qid_reject, &pid_reject, cx);
+                                    this.quest_board_ui.overlay =
+                                        super::quest_board::QuestBoardOverlay::None;
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("qb-plan-review-revise")
+                                .small()
+                                .outline()
+                                .disabled(!is_proposed)
+                                .label(t(lang, "修正を依頼", "Request Revision"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_quest_session_from_board(
+                                        &proj_revise,
+                                        &qid_revise,
+                                        leader_revise.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    this.request_plan_revision(&qid_revise, window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(if is_running_quest {
+                            let rid_p = rid_pause.unwrap_or_default();
+                            Button::new("qb-plan-review-pause-approve")
+                                .small()
+                                .primary()
+                                .disabled(!is_proposed)
+                                .label(format!(
+                                    "{} (v{rev_approve})",
+                                    t(lang, "一時停止して承認", "Pause & Approve")
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pause_and_approve_quest_plan(
+                                        &qid_approve,
+                                        &rid_p,
+                                        &pid_approve,
+                                        rev_approve,
+                                        cx,
+                                    );
+                                    this.quest_board_ui.overlay =
+                                        super::quest_board::QuestBoardOverlay::None;
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                }))
+                        } else {
+                            Button::new("qb-plan-review-approve")
+                                .small()
+                                .primary()
+                                .disabled(
+                                    !is_proposed
+                                        || (any_quest_session_running
+                                            && quest.status == QuestStatus::Running),
+                                )
+                                .label(format!(
+                                    "{} (v{rev_approve})",
+                                    t(lang, "計画を承認", "Approve")
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.approve_active_quest_plan(
+                                        &qid_approve,
+                                        &pid_approve,
+                                        rev_approve,
+                                        cx,
+                                    );
+                                    this.quest_board_ui.overlay =
+                                        super::quest_board::QuestBoardOverlay::None;
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                }))
+                        }),
+                );
 
         div()
             .v_flex()
@@ -737,7 +759,10 @@ impl SameAppView {
         let prov_label = format!(
             "{}{}",
             m.provider_id.as_deref().unwrap_or("default"),
-            m.model.as_deref().map(|md| format!(" / {md}")).unwrap_or_default()
+            m.model
+                .as_deref()
+                .map(|md| format!(" / {md}"))
+                .unwrap_or_default()
         );
         let mode_label = approval_mode_short(m.approval_mode);
         let pid_cycle_p = plan.id.clone();
@@ -808,7 +833,11 @@ impl SameAppView {
                             .outline()
                             .disabled(!editable)
                             .label(prov_label)
-                            .tooltip(t(lang, "クリックでプロバイダを切り替え", "Click to cycle provider"))
+                            .tooltip(t(
+                                lang,
+                                "クリックでプロバイダを切り替え",
+                                "Click to cycle provider",
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cycle_draft_member_provider(&pid_cycle_p, m_idx);
                                 cx.notify();
@@ -993,7 +1022,12 @@ mod tests {
         }
     }
 
-    fn plan(rev: i64, status: QuestPlanStatus, members: Vec<PlannedPartyMember>, tasks: Vec<PlannedTask>) -> QuestPlan {
+    fn plan(
+        rev: i64,
+        status: QuestPlanStatus,
+        members: Vec<PlannedPartyMember>,
+        tasks: Vec<PlannedTask>,
+    ) -> QuestPlan {
         QuestPlan {
             id: format!("p{rev}"),
             quest_id: "q".into(),
@@ -1036,7 +1070,10 @@ mod tests {
         assert_eq!(d.member_change("m1"), ItemChange::Modified);
 
         let unchanged = compute_plan_diff(Some(&prev), &prev.party_members, &prev.tasks);
-        assert_eq!(unchanged.added_tasks.len() + unchanged.modified_tasks.len(), 0);
+        assert_eq!(
+            unchanged.added_tasks.len() + unchanged.modified_tasks.len(),
+            0
+        );
         assert_eq!(unchanged.member_change_count(), 0);
 
         let first = compute_plan_diff(None, &members, &tasks);
@@ -1083,7 +1120,12 @@ mod tests {
     fn baselines_pick_previous_revision_and_latest_approved() {
         let plans = vec![
             plan(4, QuestPlanStatus::Proposed, vec![], vec![]),
-            plan(3, QuestPlanStatus::Rejected, vec![member("m", Some(ApprovalMode::FullAccess))], vec![]),
+            plan(
+                3,
+                QuestPlanStatus::Rejected,
+                vec![member("m", Some(ApprovalMode::FullAccess))],
+                vec![],
+            ),
             plan(2, QuestPlanStatus::Superseded, vec![], vec![]),
             plan(1, QuestPlanStatus::Approved, vec![], vec![]),
         ];
@@ -1105,9 +1147,12 @@ mod tests {
     #[test]
     fn approval_mode_rank_orders_breadth() {
         assert!(approval_mode_rank(ApprovalMode::Plan) < approval_mode_rank(ApprovalMode::Ask));
-        assert!(approval_mode_rank(ApprovalMode::Ask) < approval_mode_rank(ApprovalMode::AcceptEdits));
         assert!(
-            approval_mode_rank(ApprovalMode::AcceptEdits) < approval_mode_rank(ApprovalMode::FullAccess)
+            approval_mode_rank(ApprovalMode::Ask) < approval_mode_rank(ApprovalMode::AcceptEdits)
+        );
+        assert!(
+            approval_mode_rank(ApprovalMode::AcceptEdits)
+                < approval_mode_rank(ApprovalMode::FullAccess)
         );
     }
 }

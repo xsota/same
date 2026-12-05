@@ -541,7 +541,10 @@ fn append_existing_memories_section(prompt: &mut String, existing_memories: &[Me
     if existing_memories.is_empty() {
         prompt.push_str("(none)\n");
     } else {
-        for mem in existing_memories.iter().take(MAX_EXISTING_MEMORIES_IN_PROMPT) {
+        for mem in existing_memories
+            .iter()
+            .take(MAX_EXISTING_MEMORIES_IN_PROMPT)
+        {
             let clean = mem.sanitized();
             let tags = if clean.tags.is_empty() {
                 String::new()
@@ -621,7 +624,8 @@ pub fn parse_consolidation_output(raw: &str) -> Result<ConsolidationPlan> {
                 raw_p.kind.trim()
             )
         })?;
-        let category = MemoryCategory::parse(raw_p.category.trim()).unwrap_or(MemoryCategory::Other);
+        let category =
+            MemoryCategory::parse(raw_p.category.trim()).unwrap_or(MemoryCategory::Other);
         let tags: Vec<String> = raw_p
             .tags
             .into_iter()
@@ -674,9 +678,7 @@ fn extract_json_object(raw: &str) -> Option<String> {
         };
         if let Some(end_fence) = after_lang.find("```") {
             let block = after_lang[..end_fence].trim();
-            if block.starts_with('{')
-                && serde_json::from_str::<serde_json::Value>(block).is_ok()
-            {
+            if block.starts_with('{') && serde_json::from_str::<serde_json::Value>(block).is_ok() {
                 return Some(block.to_string());
             }
             rest = &after_lang[end_fence + 3..];

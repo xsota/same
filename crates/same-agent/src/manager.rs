@@ -1494,7 +1494,10 @@ impl AgentManager {
         if (read_only || mode == ApprovalMode::Plan)
             && !Self::provider_capabilities(provider).supports_read_only
         {
-            anyhow::bail!("Provider '{}' cannot enforce Read Only execution", provider.name);
+            anyhow::bail!(
+                "Provider '{}' cannot enforce Read Only execution",
+                provider.name
+            );
         }
         Ok(())
     }

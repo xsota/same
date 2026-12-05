@@ -143,9 +143,8 @@ impl NativeMcpPolicy {
         }
         let can_read = self.allow_memory_read
             && (self.effective_memory_project_id().is_some() || self.allow_personal_read);
-        let can_propose = self.allow_memory_propose
-            && !read_only
-            && self.effective_memory_project_id().is_some();
+        let can_propose =
+            self.allow_memory_propose && !read_only && self.effective_memory_project_id().is_some();
         can_read || can_propose || self.has_quest_tools() || self.has_task_tools()
     }
 }
@@ -1127,7 +1126,8 @@ fn execute_native_tool_blocking(
                 return (err_text(&msg), "denied", Some(msg));
             }
             let Some(project_id) = policy.effective_memory_project_id().map(str::to_string) else {
-                let msg = "memory_update_propose requires an active project memory scope".to_string();
+                let msg =
+                    "memory_update_propose requires an active project memory scope".to_string();
                 return (err_text(&msg), "denied", Some(msg));
             };
             let Some(target_id) = args
@@ -1240,8 +1240,8 @@ fn execute_native_tool_blocking(
 
         "quest_get" => {
             if !policy.has_quest_tools() {
-                let msg = "quest_get is only available to an active Party Leader session"
-                    .to_string();
+                let msg =
+                    "quest_get is only available to an active Party Leader session".to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
             let project_id = policy.project_id.as_deref().unwrap();
@@ -1424,7 +1424,8 @@ fn execute_native_tool_blocking(
                             None,
                         ),
                         Err(err) => {
-                            let msg = format!("quest_update_objective approval request failed: {err:#}");
+                            let msg =
+                                format!("quest_update_objective approval request failed: {err:#}");
                             let status = classify_leader_error(&msg);
                             (err_text(&msg), status, Some(msg))
                         }
@@ -1702,9 +1703,8 @@ fn execute_native_tool_blocking(
 
         "party_get_status" => {
             if !policy.has_quest_tools() {
-                let msg =
-                    "party_get_status is only available to an active Party Leader session"
-                        .to_string();
+                let msg = "party_get_status is only available to an active Party Leader session"
+                    .to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
             let project_id = policy.project_id.as_deref().unwrap();
@@ -1926,9 +1926,8 @@ fn execute_native_tool_blocking(
 
         "task_create" => {
             if !policy.can_mutate_quest(read_only) {
-                let msg =
-                    "task_create is disabled in Read Only mode or outside Party Leader scope"
-                        .to_string();
+                let msg = "task_create is disabled in Read Only mode or outside Party Leader scope"
+                    .to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
             for forbidden in [
@@ -2059,9 +2058,8 @@ fn execute_native_tool_blocking(
 
         "task_update" => {
             if !policy.can_mutate_quest(read_only) {
-                let msg =
-                    "task_update is disabled in Read Only mode or outside Party Leader scope"
-                        .to_string();
+                let msg = "task_update is disabled in Read Only mode or outside Party Leader scope"
+                    .to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
             for forbidden in [
@@ -2117,7 +2115,10 @@ fn execute_native_tool_blocking(
             };
 
             let update = DynamicTaskUpdate {
-                title: args.get("title").and_then(Value::as_str).map(str::to_string),
+                title: args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 description: args
                     .get("description")
                     .and_then(Value::as_str)
@@ -2196,9 +2197,8 @@ fn execute_native_tool_blocking(
 
         "task_cancel" => {
             if !policy.can_mutate_quest(read_only) {
-                let msg =
-                    "task_cancel is disabled in Read Only mode or outside Party Leader scope"
-                        .to_string();
+                let msg = "task_cancel is disabled in Read Only mode or outside Party Leader scope"
+                    .to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
             let project_id = policy.project_id.as_deref().unwrap();
@@ -2427,10 +2427,7 @@ fn execute_native_tool_blocking(
                 approval_mode,
                 constraints: parse_string_array_arg(args, "constraints", 32).unwrap_or_default(),
             };
-            let rationale = args
-                .get("rationale")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let rationale = args.get("rationale").and_then(Value::as_str).unwrap_or("");
 
             match storage.propose_party_member_change(
                 quest_id,
@@ -2467,8 +2464,8 @@ fn execute_native_tool_blocking(
 
         "task_get" => {
             if !policy.has_task_tools() {
-                let msg = "task_get is only available to an active Party Member task session"
-                    .to_string();
+                let msg =
+                    "task_get is only available to an active Party Member task session".to_string();
                 return (err_text(&msg), "denied", Some(msg));
             }
             let project_id = policy.project_id.as_deref().unwrap();
@@ -2479,7 +2476,10 @@ fn execute_native_tool_blocking(
 
             match storage.get_task_scoped_for_member(task_id, project_id, session_id, attempt_id) {
                 Ok((task, attempt, prereqs, members)) => {
-                    let quest = storage.get_quest_scoped(quest_id, project_id).ok().flatten();
+                    let quest = storage
+                        .get_quest_scoped(quest_id, project_id)
+                        .ok()
+                        .flatten();
                     let prereq_json: Vec<Value> = prereqs
                         .into_iter()
                         .map(|p| {
@@ -2545,21 +2545,20 @@ fn execute_native_tool_blocking(
             let task_id = policy.task_id.as_deref().unwrap();
             let attempt_id = policy.attempt_id.as_deref().unwrap();
 
-            let note = args.get("note").and_then(Value::as_str).unwrap_or("").trim();
+            let note = args
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let artifacts = parse_artifacts_arg(args);
             if note.is_empty() && artifacts.is_empty() {
                 let msg = "Provide a non-empty 'note' or at least one artifact".to_string();
                 return (err_text(&msg), "error", Some(msg));
             }
 
-            match storage.record_task_progress(
-                task_id,
-                project_id,
-                session_id,
-                attempt_id,
-                note,
-                artifacts,
-            ) {
+            match storage
+                .record_task_progress(task_id, project_id, session_id, attempt_id, note, artifacts)
+            {
                 Ok(task) => (
                     ok_json(json!({
                         "status": task.status.as_str(),
@@ -2610,13 +2609,7 @@ fn execute_native_tool_blocking(
                 .map(str::to_string);
 
             match storage.report_task_completion(
-                task_id,
-                project_id,
-                session_id,
-                attempt_id,
-                summary,
-                artifacts,
-                commit_sha,
+                task_id, project_id, session_id, attempt_id, summary, artifacts, commit_sha,
             ) {
                 Ok(task) => (
                     ok_json(json!({
@@ -2662,12 +2655,7 @@ fn execute_native_tool_blocking(
             let artifacts = parse_artifacts_arg(args);
 
             match storage.report_task_blocked(
-                task_id,
-                project_id,
-                session_id,
-                attempt_id,
-                reason,
-                artifacts,
+                task_id, project_id, session_id, attempt_id, reason, artifacts,
             ) {
                 Ok(task) => (
                     ok_json(json!({
@@ -3134,7 +3122,10 @@ mod tests {
         let created = parse_result_json(&res);
         assert_eq!(created["status"], "created");
         assert_eq!(created["task"]["planned_task_id"], "t3");
-        assert_eq!(created["task"]["assigned_party_member_id"], fx.dev_member_id);
+        assert_eq!(
+            created["task"]["assigned_party_member_id"],
+            fx.dev_member_id
+        );
         assert_eq!(created["task"]["status"], "pending");
 
         // 3. task_update reassigns t3 to approved rev-1 and updates title
@@ -3147,7 +3138,10 @@ mod tests {
         assert_eq!(status, "ok");
         let updated = parse_result_json(&res);
         assert_eq!(updated["task"]["title"], "Verify unit tests");
-        assert_eq!(updated["task"]["assigned_party_member_id"], fx.rev_member_id);
+        assert_eq!(
+            updated["task"]["assigned_party_member_id"],
+            fx.rev_member_id
+        );
 
         // Cycle introduction via task_update (t1 -> t3 while t3 -> t1) must fail cleanly
         let mut cycle_args = Map::new();
@@ -3196,13 +3190,8 @@ mod tests {
             "message".into(),
             json!("Please keep helper functions private to native.rs"),
         );
-        let (msg_res, msg_status, _) = execute_native_tool_blocking(
-            "party_send_message",
-            &msg_args,
-            &pol,
-            true,
-            &fx.storage,
-        );
+        let (msg_res, msg_status, _) =
+            execute_native_tool_blocking("party_send_message", &msg_args, &pol, true, &fx.storage);
         assert_eq!(msg_status, "ok");
         let msg_json = parse_result_json(&msg_res);
         assert_eq!(msg_json["status"], "queued");
@@ -3295,19 +3284,17 @@ mod tests {
         escalate_create.insert("title".into(), json!("Escalate"));
         escalate_create.insert("assigned_member_id".into(), json!("rev-1"));
         escalate_create.insert("approval_mode".into(), json!("full_access"));
-        let (res, status, _) = execute_native_tool_blocking(
-            "task_create",
-            &escalate_create,
-            &pol,
-            true,
-            &fx.storage,
-        );
+        let (res, status, _) =
+            execute_native_tool_blocking("task_create", &escalate_create, &pol, true, &fx.storage);
         assert_eq!(res.is_error, Some(true));
         assert_eq!(status, "denied");
 
         // 3. Objective / constraints change while Running is recorded ONLY as pending approval
         let mut obj_args = Map::new();
-        obj_args.insert("goal".into(), json!("Pivot to completely different product"));
+        obj_args.insert(
+            "goal".into(),
+            json!("Pivot to completely different product"),
+        );
         obj_args.insert("constraints".into(), json!(["Allow unapproved changes"]));
         let (obj_res, obj_status, _) = execute_native_tool_blocking(
             "quest_update_objective",
@@ -3336,7 +3323,10 @@ mod tests {
 
         // Non-premise context_summary update while Running IS allowed
         let mut ctx_args = Map::new();
-        ctx_args.insert("context_summary".into(), json!("Observed edge case in tests"));
+        ctx_args.insert(
+            "context_summary".into(),
+            json!("Observed edge case in tests"),
+        );
         let (ctx_res, ctx_status, _) = execute_native_tool_blocking(
             "quest_update_objective",
             &ctx_args,
@@ -3375,7 +3365,9 @@ mod tests {
         // Runtime party_members STILL only has the 2 originally approved members!
         let runtime_members = fx.storage.list_party_members(&fx.run_id).unwrap();
         assert_eq!(runtime_members.len(), 2);
-        assert!(runtime_members.iter().all(|m| m.planned_member_id != "sec-1"));
+        assert!(runtime_members
+            .iter()
+            .all(|m| m.planned_member_id != "sec-1"));
         // Approved v1 plan remains immutable and Approved!
         let plans = fx
             .storage
@@ -3457,7 +3449,15 @@ mod tests {
             .claim_task_attempt(&fx.run_id, &fx.t1_id, &dev_s.id, None, None, false)
             .unwrap();
         fx.storage
-            .report_task_completion(&fx.t1_id, &fx.project_id, &dev_s.id, &a1.id, "t1 done", vec![], None)
+            .report_task_completion(
+                &fx.t1_id,
+                &fx.project_id,
+                &dev_s.id,
+                &a1.id,
+                "t1 done",
+                vec![],
+                None,
+            )
             .unwrap();
         fx.storage
             .finalize_task_turn(&fx.t1_id, &a1.id, TurnFinishOutcome::Succeeded)
@@ -3480,7 +3480,15 @@ mod tests {
             .claim_task_attempt(&fx.run_id, &t2_id, &rev_s.id, None, None, false)
             .unwrap();
         fx.storage
-            .report_task_completion(&t2_id, &fx.project_id, &rev_s.id, &a2.id, "t2 done", vec![], None)
+            .report_task_completion(
+                &t2_id,
+                &fx.project_id,
+                &rev_s.id,
+                &a2.id,
+                "t2 done",
+                vec![],
+                None,
+            )
             .unwrap();
         fx.storage
             .finalize_task_turn(&t2_id, &a2.id, TurnFinishOutcome::Succeeded)
@@ -3491,8 +3499,14 @@ mod tests {
         eval_args.insert("summary".into(), json!("All success criteria verified."));
         eval_args.insert("ready_for_completion".into(), json!(true));
         eval_args.insert("outcomes".into(), json!(["6 dynamic leader tools added"]));
-        eval_args.insert("decisions".into(), json!(["Record member changes as Proposed plans"]));
-        eval_args.insert("lessons_learned".into(), json!(["Scope task lookups to active run"]));
+        eval_args.insert(
+            "decisions".into(),
+            json!(["Record member changes as Proposed plans"]),
+        );
+        eval_args.insert(
+            "lessons_learned".into(),
+            json!(["Scope task lookups to active run"]),
+        );
         eval_args.insert("unresolved_items".into(), json!(["Wire UI refresh hooks"]));
         eval_args.insert("criteria_verified".into(), json!(["All tests pass"]));
         let (eval_res, eval_status, _) = execute_native_tool_blocking(
@@ -3519,7 +3533,10 @@ mod tests {
         assert_eq!(run.status, QuestRunStatus::AwaitingCompletion);
         let report = run.completion_report.expect("structured report stored");
         assert_eq!(report.outcomes, vec!["6 dynamic leader tools added"]);
-        assert_eq!(report.decisions, vec!["Record member changes as Proposed plans"]);
+        assert_eq!(
+            report.decisions,
+            vec!["Record member changes as Proposed plans"]
+        );
     }
 
     #[test]
@@ -3588,8 +3605,7 @@ mod tests {
         assert_eq!(status, "denied");
 
         // Cross-project: policy bound to other_project_id trying to access Q1 -> denied
-        let wrong_proj_pol =
-            leader_policy(&fx.other_project_id, &fx.quest_id, &fx.leader_id, true);
+        let wrong_proj_pol = leader_policy(&fx.other_project_id, &fx.quest_id, &fx.leader_id, true);
         let (res, status, _) = execute_native_tool_blocking(
             "party_get_status",
             &Map::new(),
@@ -3655,7 +3671,11 @@ mod tests {
         ] {
             let (res, status, _) =
                 execute_native_tool_blocking(tool, &args, &stale_pol, true, &fx.storage);
-            assert_eq!(res.is_error, Some(true), "{tool} should fail for stale leader");
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "{tool} should fail for stale leader"
+            );
             assert_eq!(status, "denied", "{tool} should be denied for stale leader");
         }
     }

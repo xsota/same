@@ -295,7 +295,9 @@ impl SameAppView {
         cx.notify();
     }
 
-    pub(super) fn resolve_consolidation_provider(&self) -> Result<(ProviderConfig, Option<String>), String> {
+    pub(super) fn resolve_consolidation_provider(
+        &self,
+    ) -> Result<(ProviderConfig, Option<String>), String> {
         let lang = self.config.language;
         let eligible = |p: &&ProviderConfig| {
             p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only
@@ -1134,7 +1136,10 @@ impl SameAppView {
                 .config
                 .providers
                 .iter()
-                .filter(|p| p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only)
+                .filter(|p| {
+                    p.enabled
+                        && same_agent::AgentManager::provider_capabilities(p).supports_read_only
+                })
                 .map(|p| (p.id.clone(), p.name.clone()))
                 .collect();
 
@@ -1146,12 +1151,11 @@ impl SameAppView {
                 .pb_2()
                 .border_b_1()
                 .border_color(theme.border)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(t(lang, "整理用モデル", "Consolidation Model")),
-                )
+                .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                    lang,
+                    "整理用モデル",
+                    "Consolidation Model",
+                )))
                 .child(
                     Button::new("mem-cons-prov-default")
                         .xsmall()
@@ -1196,11 +1200,8 @@ impl SameAppView {
                                 .value()
                                 .trim()
                                 .to_string();
-                            this.config.memory.consolidation_model = if val.is_empty() {
-                                None
-                            } else {
-                                Some(val)
-                            };
+                            this.config.memory.consolidation_model =
+                                if val.is_empty() { None } else { Some(val) };
                             this.save_memory_config();
                             this.note(
                                 NoteKind::Info,
@@ -1373,22 +1374,19 @@ impl SameAppView {
                     )))
                     .child(Input::new(&self.memory_ui.tags_input).small()),
             )
-            .when(
-                self.memory_ui.mode != MemoryPanelMode::EditProposal,
-                |el| {
-                    el.child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(t(
-                                lang,
-                                "情報源（任意）",
-                                "Source Reference (optional)",
-                            )))
-                            .child(Input::new(&self.memory_ui.source_ref_input).small()),
-                    )
-                },
-            )
+            .when(self.memory_ui.mode != MemoryPanelMode::EditProposal, |el| {
+                el.child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                            lang,
+                            "情報源（任意）",
+                            "Source Reference (optional)",
+                        )))
+                        .child(Input::new(&self.memory_ui.source_ref_input).small()),
+                )
+            })
             .child(
                 div().h_flex().items_center().gap_2().child(
                     Button::new("mem-form-pin-toggle")

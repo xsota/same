@@ -643,7 +643,10 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
     upd_args.insert("goal".into(), json!("Clarified E2E goal"));
     upd_args.insert("success_criteria".into(), json!(["E2E passes"]));
     upd_args.insert("constraints".into(), json!(["No auto-execution"]));
-    upd_args.insert("context_sources".into(), json!(["crates/same-mcp/src/native.rs"]));
+    upd_args.insert(
+        "context_sources".into(),
+        json!(["crates/same-mcp/src/native.rs"]),
+    );
     let upd_res = leader_client
         .peer()
         .call_tool(CallToolRequestParams::new("quest_update_objective").with_arguments(upd_args))
@@ -699,7 +702,9 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
         .unwrap();
     assert_eq!(ui_plan.revision, 1);
     assert_eq!(ui_plan.party_members.len(), 2);
-    let ui_questions = ui_storage.list_quest_questions(&quest.id, &proj.id).unwrap();
+    let ui_questions = ui_storage
+        .list_quest_questions(&quest.id, &proj.id)
+        .unwrap();
     assert_eq!(ui_questions.len(), 1);
     assert_eq!(ui_questions[0].question, "Proceed with SQLite WAL?");
 
@@ -719,9 +724,7 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
     hijack_args.insert("goal".into(), json!("Hijacked by old leader"));
     let hijack_res = leader_client
         .peer()
-        .call_tool(
-            CallToolRequestParams::new("quest_update_objective").with_arguments(hijack_args),
-        )
+        .call_tool(CallToolRequestParams::new("quest_update_objective").with_arguments(hijack_args))
         .await
         .unwrap();
     assert_eq!(hijack_res.is_error, Some(true));
@@ -856,7 +859,10 @@ async fn party_leader_native_quest_tools_e2e_security_and_sync() {
     assert!(!gate_names.contains(&"memory_propose".to_string()));
 
     let mut gate_upd = Map::new();
-    gate_upd.insert("context_summary".into(), json!("Gathered during planning gate"));
+    gate_upd.insert(
+        "context_summary".into(),
+        json!("Gathered during planning gate"),
+    );
     let gate_upd_res = gate_client
         .peer()
         .call_tool(CallToolRequestParams::new("quest_update_objective").with_arguments(gate_upd))
@@ -1250,7 +1256,10 @@ async fn party_leader_dynamic_runtime_tools_and_autonomy_boundaries_e2e() {
         "party_send_message",
         "party_propose_member",
     ] {
-        assert!(tool_names.contains(&expected.to_string()), "missing {expected}");
+        assert!(
+            tool_names.contains(&expected.to_string()),
+            "missing {expected}"
+        );
     }
 
     // 1. party_get_status

@@ -7,12 +7,16 @@
 //! Clear opens the confirmation view, a permission request expands its full card (Allow /
 //! Deny with the whole description) and a question opens its answer card in the Leader tab.
 
-use super::super::quest::{icon_label, label_close, label_inherit, label_resume, label_review_clear, QuestInboxItem};
+use super::super::quest::{
+    icon_label, label_close, label_inherit, label_resume, label_review_clear, QuestInboxItem,
+};
 use super::super::usage::QUOTA_REFRESH_SOON;
 use super::super::SameAppView;
 use super::{BoardRightTab, QuestBoardTab};
 use crate::i18n::t;
-use crate::theme::{accent_text, status_amber, status_border, status_green, status_red, status_surface};
+use crate::theme::{
+    accent_text, status_amber, status_border, status_green, status_red, status_surface,
+};
 use gpui::{
     div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
@@ -20,7 +24,9 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+};
 use gpui_kit_assets::IconName as LucideIcon;
 use same_core::{Language, Quest, QuestPlanStatus, QuestRun, QuestRunStatus, TaskFailureKind};
 use std::collections::HashSet;
@@ -89,14 +95,24 @@ pub(super) enum InboxAction {
     /// Open the plan review overlay (the plan approval gate).
     OpenPlanReview,
     /// Expand the full permission card (Allow / Deny) under the strip.
-    ReviewPermission { request_id: String },
+    ReviewPermission {
+        request_id: String,
+    },
     /// Jump to a Quest session (user-input requests live in their session).
-    OpenSession { session_id: String },
+    OpenSession {
+        session_id: String,
+    },
     /// Open the question's answer card in the Leader tab.
-    AnswerQuestion { question_id: String },
-    ResumeRun { run_id: String },
+    AnswerQuestion {
+        question_id: String,
+    },
+    ResumeRun {
+        run_id: String,
+    },
     DismissRecovery,
-    RetryTask { task_id: String },
+    RetryTask {
+        task_id: String,
+    },
     OpenPartyQuota,
     ReviewMemory,
     Inherit,
@@ -223,13 +239,10 @@ impl SameAppView {
         // Quota pause guidance.
         if let Some(r) = run {
             if let Some(guidance) = self.quest_ui.quota_pause_guidance.get(&r.id) {
-                let mut item = InboxItem::new(
-                    InboxSeverity::Critical,
-                    InboxIcon::Quota,
-                    guidance.clone(),
-                )
-                .detail(Some(guidance.clone()))
-                .secondary(InboxAction::OpenPartyQuota);
+                let mut item =
+                    InboxItem::new(InboxSeverity::Critical, InboxIcon::Quota, guidance.clone())
+                        .detail(Some(guidance.clone()))
+                        .secondary(InboxAction::OpenPartyQuota);
                 if let Some(task) = ui
                     .run_tasks
                     .iter()
@@ -278,7 +291,11 @@ impl SameAppView {
                     member_proposal,
                 } => {
                     let what = if member_proposal {
-                        t(lang, "メンバー / 権限変更の提案", "Member / permission proposal")
+                        t(
+                            lang,
+                            "メンバー / 権限変更の提案",
+                            "Member / permission proposal",
+                        )
                     } else {
                         t(lang, "計画の承認待ち", "Plan awaiting approval")
                     };
@@ -338,7 +355,11 @@ impl SameAppView {
 
         // Startup recovery notice.
         if let (Some(r), Some(rec_report)) = (run, self.quest_ui.startup_recovery_report.as_ref()) {
-            if let Some(rec) = rec_report.recovered_runs.iter().find(|rr| rr.run_id == r.id) {
+            if let Some(rec) = rec_report
+                .recovered_runs
+                .iter()
+                .find(|rr| rr.run_id == r.id)
+            {
                 let ids = if rec.interrupted_planned_task_ids.is_empty() {
                     String::new()
                 } else {
@@ -358,7 +379,9 @@ impl SameAppView {
                 )
                 .secondary(InboxAction::DismissRecovery);
                 if r.status == QuestRunStatus::Paused {
-                    item = item.primary(InboxAction::ResumeRun { run_id: r.id.clone() });
+                    item = item.primary(InboxAction::ResumeRun {
+                        run_id: r.id.clone(),
+                    });
                 } else {
                     item.primary_action = item.secondary_action.take();
                 }
@@ -373,7 +396,9 @@ impl SameAppView {
             let text = if mem_enabled && pending > 0 {
                 match lang {
                     Language::Ja => format!("クエスト完了 — 承認待ちメモリー候補 {pending} 件"),
-                    Language::En => format!("Quest completed — {pending} pending memory proposal(s)"),
+                    Language::En => {
+                        format!("Quest completed — {pending} pending memory proposal(s)")
+                    }
                 }
             } else {
                 t(
@@ -390,7 +415,8 @@ impl SameAppView {
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| r.leader_summary.clone())
             });
-            let item = InboxItem::new(InboxSeverity::Success, InboxIcon::Completed, text).detail(summary);
+            let item =
+                InboxItem::new(InboxSeverity::Success, InboxIcon::Completed, text).detail(summary);
             items.push(if mem_enabled && pending > 0 {
                 item.primary(InboxAction::ReviewMemory)
                     .secondary(InboxAction::Inherit)
@@ -414,9 +440,9 @@ impl SameAppView {
                     Language::Ja => format!(
                         "Party Leader がメンバーの権限要求（{triaging} 件）を一次確認中です…"
                     ),
-                    Language::En => format!(
-                        "Party Leader is triaging {triaging} member permission request(s)…"
-                    ),
+                    Language::En => {
+                        format!("Party Leader is triaging {triaging} member permission request(s)…")
+                    }
                 },
             ));
         }
@@ -560,7 +586,8 @@ impl SameAppView {
                             .child(item.text.clone())
                             .when_some(detail, |el, d| {
                                 el.tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(d.clone()).build(window, cx)
+                                    gpui_component::tooltip::Tooltip::new(d.clone())
+                                        .build(window, cx)
                                 })
                             }),
                     )
@@ -647,9 +674,16 @@ impl SameAppView {
 
     /// Full card of the permission request expanded from the strip: whole description,
     /// Allow / Deny (the same decision the session card offers) and a session jump.
-    fn render_board_permission_card(&self, quest: &Quest, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_board_permission_card(
+        &self,
+        quest: &Quest,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let rid = self.quest_board_ui.inbox_expanded_permission.as_deref()?;
-        let perm = self.pending_permissions.iter().find(|p| p.request_id == rid)?;
+        let perm = self
+            .pending_permissions
+            .iter()
+            .find(|p| p.request_id == rid)?;
         let in_quest = self
             .quest_sessions(&quest.id)
             .any(|s| s.id == perm.session_id);
@@ -792,12 +826,20 @@ mod tests {
         let actions = [
             InboxAction::OpenClear,
             InboxAction::OpenPlanReview,
-            InboxAction::ReviewPermission { request_id: "r".into() },
-            InboxAction::OpenSession { session_id: "s".into() },
-            InboxAction::AnswerQuestion { question_id: "q".into() },
+            InboxAction::ReviewPermission {
+                request_id: "r".into(),
+            },
+            InboxAction::OpenSession {
+                session_id: "s".into(),
+            },
+            InboxAction::AnswerQuestion {
+                question_id: "q".into(),
+            },
             InboxAction::ResumeRun { run_id: "r".into() },
             InboxAction::DismissRecovery,
-            InboxAction::RetryTask { task_id: "t".into() },
+            InboxAction::RetryTask {
+                task_id: "t".into(),
+            },
             InboxAction::OpenPartyQuota,
             InboxAction::ReviewMemory,
             InboxAction::Inherit,

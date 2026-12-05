@@ -160,9 +160,12 @@ impl SameAppView {
             return;
         };
         if mode == ApprovalMode::Plan
-            && self.config.find_provider(&session.provider_id).is_some_and(|provider| {
-                !same_agent::AgentManager::provider_capabilities(provider).supports_read_only
-            })
+            && self
+                .config
+                .find_provider(&session.provider_id)
+                .is_some_and(|provider| {
+                    !same_agent::AgentManager::provider_capabilities(provider).supports_read_only
+                })
         {
             self.note(
                 NoteKind::Warning,
@@ -181,8 +184,7 @@ impl SameAppView {
             let _ = self
                 .storage
                 .set_session_approval_mode(sid, Some(ApprovalMode::Plan));
-            self.agent_manager
-                .set_session_mode(sid, ApprovalMode::Plan);
+            self.agent_manager.set_session_mode(sid, ApprovalMode::Plan);
             let lang = self.config.language;
             self.note(
                 NoteKind::Info,
@@ -221,11 +223,7 @@ impl SameAppView {
     }
 
     /// The mode picker in the composer bar.
-    pub(super) fn render_mode_menu(
-        &self,
-        session: &Session,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_mode_menu(&self, session: &Session, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.config.language;
         if self.is_party_leader_session_cached(&session.id) {
             let theme = cx.theme().clone();
@@ -281,9 +279,12 @@ impl SameAppView {
                 ))
                 .into_any_element();
         }
-        let supports_plan = self.config.find_provider(&session.provider_id).is_none_or(|provider| {
-            same_agent::AgentManager::provider_capabilities(provider).supports_read_only
-        });
+        let supports_plan =
+            self.config
+                .find_provider(&session.provider_id)
+                .is_none_or(|provider| {
+                    same_agent::AgentManager::provider_capabilities(provider).supports_read_only
+                });
         let current = self.session_mode(session);
         let view = cx.entity().downgrade();
         let sid = session.id.clone();

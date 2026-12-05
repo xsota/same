@@ -491,8 +491,7 @@ impl Storage {
         }
         if user_version < 5 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current_ver: i64 =
-                tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if current_ver < 5 {
                 for (col, def) in [
                     ("initial_request", "TEXT NOT NULL DEFAULT ''"),
@@ -559,8 +558,7 @@ impl Storage {
         }
         if user_version < 6 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current_ver: i64 =
-                tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if current_ver < 6 {
                 tx.execute_batch(
                     "
@@ -690,8 +688,7 @@ impl Storage {
         }
         if user_version < 7 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current_ver: i64 =
-                tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if current_ver < 7 {
                 for (col, def) in [
                     (
@@ -1348,7 +1345,12 @@ impl Storage {
         }
         tx.execute(
             "UPDATE quests SET leader_session_id = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
-            params![quest_id, leader_session_id, quest.status.as_str(), now.to_rfc3339()],
+            params![
+                quest_id,
+                leader_session_id,
+                quest.status.as_str(),
+                now.to_rfc3339()
+            ],
         )?;
         tx.execute(
             "UPDATE sessions SET quest_id = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1791,23 +1793,22 @@ impl Storage {
         })?;
 
         let mut candidate_members = base_plan.party_members.clone();
-        let (proposal_kind, previous_member) = if let Some(slot) =
-            candidate_members.iter_mut().find(|m| m.id == member.id)
-        {
-            if *slot == member {
-                anyhow::bail!(
-                    "Proposed member '{}' has no changes compared to plan v{}",
-                    member.id,
-                    base_plan.revision
-                );
-            }
-            let prev = slot.clone();
-            *slot = member.clone();
-            (PartyMemberProposalKind::UpdateMember, Some(prev))
-        } else {
-            candidate_members.push(member.clone());
-            (PartyMemberProposalKind::AddMember, None)
-        };
+        let (proposal_kind, previous_member) =
+            if let Some(slot) = candidate_members.iter_mut().find(|m| m.id == member.id) {
+                if *slot == member {
+                    anyhow::bail!(
+                        "Proposed member '{}' has no changes compared to plan v{}",
+                        member.id,
+                        base_plan.revision
+                    );
+                }
+                let prev = slot.clone();
+                *slot = member.clone();
+                (PartyMemberProposalKind::UpdateMember, Some(prev))
+            } else {
+                candidate_members.push(member.clone());
+                (PartyMemberProposalKind::AddMember, None)
+            };
 
         validate_quest_plan(&candidate_members, &base_plan.tasks)?;
 
@@ -5762,11 +5763,7 @@ mod tests {
             vec![],
             None,
         )?;
-        storage.finalize_task_turn(
-            &tasks[0].id,
-            &att.id,
-            crate::TurnFinishOutcome::Succeeded,
-        )?;
+        storage.finalize_task_turn(&tasks[0].id, &att.id, crate::TurnFinishOutcome::Succeeded)?;
         let awaiting_run = storage.record_leader_evaluation(
             &q.id,
             &proj.id,
@@ -5774,7 +5771,10 @@ mod tests {
             "Ready for completion",
             true,
         )?;
-        assert_eq!(awaiting_run.status, crate::QuestRunStatus::AwaitingCompletion);
+        assert_eq!(
+            awaiting_run.status,
+            crate::QuestRunStatus::AwaitingCompletion
+        );
 
         // Party Leader proposes adding a new reviewer while AwaitingCompletion
         let prop = storage.propose_party_member_change(
@@ -5807,7 +5807,10 @@ mod tests {
         let (q_approved, plan2_approved) =
             storage.approve_quest_plan(&q.id, &proj.id, &prop.plan.id, prop.plan.revision, None)?;
         assert_eq!(q_approved.status, QuestStatus::Approved);
-        assert_eq!(q_approved.approved_plan_id.as_deref(), Some(plan2_approved.id.as_str()));
+        assert_eq!(
+            q_approved.approved_plan_id.as_deref(),
+            Some(plan2_approved.id.as_str())
+        );
         assert_eq!(plan2_approved.party_members.len(), 2);
         let prior_run = storage.get_quest_run(&run1.id)?.unwrap();
         assert_eq!(prior_run.status, crate::QuestRunStatus::Cancelled);

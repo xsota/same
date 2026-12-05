@@ -835,8 +835,10 @@ pub fn validate_runtime_task_dag(tasks: &[QuestTaskRuntime]) -> Result<()> {
         }
     }
 
-    let mut in_degree: HashMap<&str, usize> =
-        tasks.iter().map(|t| (t.planned_task_id.as_str(), 0usize)).collect();
+    let mut in_degree: HashMap<&str, usize> = tasks
+        .iter()
+        .map(|t| (t.planned_task_id.as_str(), 0usize))
+        .collect();
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
 
     for task in tasks {
@@ -994,7 +996,10 @@ fn escape_runtime_delimiters(input: &str) -> String {
         .replace("<same_task_context>", "<\\same_task_context>")
         .replace("</same_leader_events>", "<\\/same_leader_events>")
         .replace("<same_leader_events>", "<\\same_leader_events>")
-        .replace("</same_member_instructions>", "<\\/same_member_instructions>")
+        .replace(
+            "</same_member_instructions>",
+            "<\\/same_member_instructions>",
+        )
         .replace("<same_member_instructions>", "<\\same_member_instructions>")
 }
 
@@ -1196,7 +1201,9 @@ impl TaskContextBuilder {
         }
         let mut out = String::new();
         out.push_str("<same_member_instructions>\n");
-        out.push_str("Additional Mid-Run Instructions (stay within your approved scope and permissions):\n");
+        out.push_str(
+            "Additional Mid-Run Instructions (stay within your approved scope and permissions):\n",
+        );
         for inst in instructions {
             let sender = match inst.sender {
                 InstructionSender::User => "User",
@@ -1246,7 +1253,9 @@ impl LeaderEventPromptBuilder {
         let member_by_id: HashMap<&str, &PartyMemberRuntime> =
             members.iter().map(|m| (m.id.as_str(), m)).collect();
         for t in tasks {
-            let member = member_by_id.get(t.assigned_party_member_id.as_str()).copied();
+            let member = member_by_id
+                .get(t.assigned_party_member_id.as_str())
+                .copied();
             let assignee = member.map(|m| m.name.as_str()).unwrap_or("unknown");
             let member_loc = member
                 .map(|m| {

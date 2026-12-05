@@ -133,7 +133,14 @@ fn setup_approved_quest(
     storage
         .approve_quest_plan(&quest.id, &proj.id, &plan.id, plan.revision, None)
         .unwrap();
-    (proj.id, proj_other.id, leader.id, quest.id, plan.id, plan.revision)
+    (
+        proj.id,
+        proj_other.id,
+        leader.id,
+        quest.id,
+        plan.id,
+        plan.revision,
+    )
 }
 
 #[test]
@@ -147,11 +154,29 @@ fn dynamic_task_add_update_reassign_cancel_and_acyclic_dag_enforcement() {
     let (run, members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, None, 3, 2)
         .unwrap();
-    let t1 = tasks.iter().find(|t| t.planned_task_id == "t1").unwrap().clone();
-    let t2 = tasks.iter().find(|t| t.planned_task_id == "t2").unwrap().clone();
-    let t3 = tasks.iter().find(|t| t.planned_task_id == "t3").unwrap().clone();
-    let dev1 = members.iter().find(|m| m.planned_member_id == "dev-1").unwrap();
-    let dev2 = members.iter().find(|m| m.planned_member_id == "dev-2").unwrap();
+    let t1 = tasks
+        .iter()
+        .find(|t| t.planned_task_id == "t1")
+        .unwrap()
+        .clone();
+    let t2 = tasks
+        .iter()
+        .find(|t| t.planned_task_id == "t2")
+        .unwrap()
+        .clone();
+    let t3 = tasks
+        .iter()
+        .find(|t| t.planned_task_id == "t3")
+        .unwrap()
+        .clone();
+    let dev1 = members
+        .iter()
+        .find(|m| m.planned_member_id == "dev-1")
+        .unwrap();
+    let dev2 = members
+        .iter()
+        .find(|m| m.planned_member_id == "dev-2")
+        .unwrap();
 
     // Reject unapproved new member (autonomy boundary)
     assert!(storage
@@ -301,7 +326,10 @@ fn dynamic_task_add_update_reassign_cancel_and_acyclic_dag_enforcement() {
         )
         .unwrap();
     assert_eq!(t4_updated.status, QuestTaskStatus::Pending);
-    assert_eq!(t4_updated.depends_on, vec!["t1".to_string(), "t2".to_string()]);
+    assert_eq!(
+        t4_updated.depends_on,
+        vec!["t1".to_string(), "t2".to_string()]
+    );
 
     // Updating t2 to depend on t4 would create cycle t2 -> t4 -> t2: must fail & rollback!
     assert!(storage
@@ -361,11 +389,19 @@ fn dynamic_task_add_update_reassign_cancel_and_acyclic_dag_enforcement() {
 
     let tasks_after_cancel = storage.list_quest_tasks(&run.id).unwrap();
     assert_eq!(
-        tasks_after_cancel.iter().find(|t| t.id == t3.id).unwrap().status,
+        tasks_after_cancel
+            .iter()
+            .find(|t| t.id == t3.id)
+            .unwrap()
+            .status,
         QuestTaskStatus::Blocked
     );
     assert_eq!(
-        tasks_after_cancel.iter().find(|t| t.id == t4.id).unwrap().status,
+        tasks_after_cancel
+            .iter()
+            .find(|t| t.id == t4.id)
+            .unwrap()
+            .status,
         QuestTaskStatus::Blocked
     );
 
@@ -413,7 +449,15 @@ fn dynamic_task_add_update_reassign_cancel_and_acyclic_dag_enforcement() {
         .claim_task_attempt(&run.id, &t4.id, &s1.id, None, None, false)
         .unwrap();
     storage
-        .report_task_completion(&t4.id, &pid, &s1.id, &a4.id, "Storage tests green", vec![], None)
+        .report_task_completion(
+            &t4.id,
+            &pid,
+            &s1.id,
+            &a4.id,
+            "Storage tests green",
+            vec![],
+            None,
+        )
         .unwrap();
     storage
         .finalize_task_turn(&t4.id, &a4.id, TurnFinishOutcome::Succeeded)
@@ -480,7 +524,10 @@ fn member_model_override_instruction_queue_and_run_cancellation() {
     let (run, members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 2)
         .unwrap();
-    let dev1 = members.iter().find(|m| m.planned_member_id == "dev-1").unwrap();
+    let dev1 = members
+        .iter()
+        .find(|m| m.planned_member_id == "dev-1")
+        .unwrap();
     let t1 = tasks.iter().find(|t| t.planned_task_id == "t1").unwrap();
 
     let s1 = storage
@@ -658,9 +705,24 @@ fn startup_detailed_recovery_and_quota_exceeded_recovery_transitions() {
             .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 0)
             .unwrap();
         run_id = run.id.clone();
-        t1_id = tasks.iter().find(|t| t.planned_task_id == "t1").unwrap().id.clone();
-        t2_id = tasks.iter().find(|t| t.planned_task_id == "t2").unwrap().id.clone();
-        t3_id = tasks.iter().find(|t| t.planned_task_id == "t3").unwrap().id.clone();
+        t1_id = tasks
+            .iter()
+            .find(|t| t.planned_task_id == "t1")
+            .unwrap()
+            .id
+            .clone();
+        t2_id = tasks
+            .iter()
+            .find(|t| t.planned_task_id == "t2")
+            .unwrap()
+            .id
+            .clone();
+        t3_id = tasks
+            .iter()
+            .find(|t| t.planned_task_id == "t3")
+            .unwrap()
+            .id
+            .clone();
 
         let s1 = storage
             .create_session(&pid, Some(&qid), "Dev1", "claude", Some("opus"))
@@ -676,7 +738,15 @@ fn startup_detailed_recovery_and_quota_exceeded_recovery_transitions() {
             .unwrap();
         // t2 already reported completion before abrupt app exit
         storage
-            .report_task_completion(&t2_id, &pid, &s2.id, &a2.id, "Almost finished", vec![], None)
+            .report_task_completion(
+                &t2_id,
+                &pid,
+                &s2.id,
+                &a2.id,
+                "Almost finished",
+                vec![],
+                None,
+            )
             .unwrap();
     }
 
@@ -706,8 +776,14 @@ fn startup_detailed_recovery_and_quota_exceeded_recovery_transitions() {
     let resumed = storage.resume_quest_run(&run_id, &pid).unwrap();
     assert_eq!(resumed.status, QuestRunStatus::Running);
     let tasks = storage.list_quest_tasks(&run_id).unwrap();
-    assert_eq!(tasks.iter().find(|t| t.id == t1_id).unwrap().status, QuestTaskStatus::Ready);
-    assert_eq!(tasks.iter().find(|t| t.id == t2_id).unwrap().status, QuestTaskStatus::Ready);
+    assert_eq!(
+        tasks.iter().find(|t| t.id == t1_id).unwrap().status,
+        QuestTaskStatus::Ready
+    );
+    assert_eq!(
+        tasks.iter().find(|t| t.id == t2_id).unwrap().status,
+        QuestTaskStatus::Ready
+    );
 
     // Fail t1 with QuotaExhausted on attempt #1 (max_retries=0 -> attempt_count=1 > max_retries)
     let s1_new = storage
@@ -779,8 +855,10 @@ fn startup_detailed_recovery_and_quota_exceeded_recovery_transitions() {
             .status,
         QuestTaskStatus::Pending
     );
-    assert!(select_dispatchable_tasks(&resumed, &storage.list_quest_tasks(&run_id).unwrap())
-        .contains(&t1_id));
+    assert!(
+        select_dispatchable_tasks(&resumed, &storage.list_quest_tasks(&run_id).unwrap())
+            .contains(&t1_id)
+    );
 
     // Direct record_quota_exceeded with pause_run = true on Ready task t2
     let (paused_run, t2_quota, cancel_list) = storage
@@ -860,7 +938,14 @@ fn structured_completion_report_quest_extracted_consolidation_and_selective_inhe
             .create_session(&pid, Some(&qid), &format!("M{idx}"), "claude", None)
             .unwrap();
         let (_, attempt, _) = storage
-            .claim_task_attempt(&run.id, &task.id, &sess.id, Some("/tmp/proj-a".into()), None, false)
+            .claim_task_attempt(
+                &run.id,
+                &task.id,
+                &sess.id,
+                Some("/tmp/proj-a".into()),
+                None,
+                false,
+            )
             .unwrap();
         storage
             .report_task_completion(
@@ -934,7 +1019,9 @@ fn structured_completion_report_quest_extracted_consolidation_and_selective_inhe
     let cons_input = storage.load_quest_consolidation_input(&qid, &pid).unwrap();
     assert_eq!(cons_input.answered_questions.len(), 1);
     assert_eq!(cons_input.tasks.len(), 3);
-    assert!(storage.load_quest_consolidation_input(&qid, &other_pid).is_err());
+    assert!(storage
+        .load_quest_consolidation_input(&qid, &other_pid)
+        .is_err());
 
     let prompt = build_quest_consolidation_prompt(&cons_input, &[existing_mem], Language::Ja)
         .expect("quest consolidation prompt");
@@ -1055,12 +1142,16 @@ fn structured_completion_report_quest_extracted_consolidation_and_selective_inhe
         child1.background,
         "Legacy static runtime cannot adapt mid-flight"
     );
-    assert!(child1.context_summary.contains("[Inherited Unresolved Items]"));
+    assert!(child1
+        .context_summary
+        .contains("[Inherited Unresolved Items]"));
     assert!(child1
         .context_summary
         .contains("Wire Quest Board UI to new dynamic runtime APIs"));
     // Unselected fields MUST NOT leak!
-    assert!(!child1.context_summary.contains("Analyzed storage_runtime.rs"));
+    assert!(!child1
+        .context_summary
+        .contains("Analyzed storage_runtime.rs"));
     assert!(!child1.context_summary.contains("[Inherited Artifacts]"));
     assert!(!child1.context_summary.contains("[Inherited Decisions]"));
     assert!(child1.context_sources.is_empty());
@@ -1091,13 +1182,13 @@ fn structured_completion_report_quest_extracted_consolidation_and_selective_inhe
     assert!(child2.context_summary.contains("[Inherited Artifacts]"));
     assert!(child2.context_summary.contains("abc1234"));
     assert!(child2.context_summary.contains("[Inherited Decisions]"));
-    assert!(child2
-        .context_summary
-        .contains("Use SQLite user_version=7"));
+    assert!(child2.context_summary.contains("Use SQLite user_version=7"));
     assert!(!child2
         .context_summary
         .contains("Never auto-activate QuestExtracted"));
-    assert!(!child2.context_summary.contains("[Inherited Unresolved Items]"));
+    assert!(!child2
+        .context_summary
+        .contains("[Inherited Unresolved Items]"));
     assert_eq!(
         child2.context_sources,
         vec!["crates/same-core/src/runtime.rs".to_string()]
@@ -1172,7 +1263,12 @@ fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_paus
 
     // 2. Cancelling a running task while run is `Pausing` succeeds and finalizes `Paused`.
     let (after_cancel_run, cancelled_t1, cancelled_sid) = storage
-        .cancel_runtime_task(&t1.id, &pid, Some(&leader_sid), Some("Abandoned while pausing"))
+        .cancel_runtime_task(
+            &t1.id,
+            &pid,
+            Some(&leader_sid),
+            Some("Abandoned while pausing"),
+        )
         .unwrap();
     assert_eq!(cancelled_t1.status, QuestTaskStatus::Cancelled);
     assert_eq!(cancelled_sid.as_deref(), Some(m1_sess.id.as_str()));
@@ -1339,7 +1435,9 @@ fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_paus
     let old_pending = storage
         .list_pending_member_instructions(&run.id, &old_m_id)
         .unwrap();
-    assert!(old_pending.iter().all(|i| i.task_id.as_deref() != Some(t6.id.as_str())));
+    assert!(old_pending
+        .iter()
+        .all(|i| i.task_id.as_deref() != Some(t6.id.as_str())));
     let new_pending = storage
         .list_pending_member_instructions(&run.id, &t6_reassigned.assigned_party_member_id)
         .unwrap();

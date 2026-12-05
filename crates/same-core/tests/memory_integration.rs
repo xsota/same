@@ -761,12 +761,10 @@ fn memory_consolidation_prompt_parse_apply_dedup_and_cursor() -> Result<()> {
     assert!(same_core::parse_consolidation_output(r#"{"summary":"ok","proposals":[]}"#).is_ok());
 
     // Project consolidation requires at least 2 active memories.
-    assert!(
-        same_core::build_project_consolidation_prompt(
-            std::slice::from_ref(&existing_p1),
-            same_core::Language::Ja
-        )
-        .is_none()
-    );
+    assert!(same_core::build_project_consolidation_prompt(
+        std::slice::from_ref(&existing_p1),
+        same_core::Language::Ja
+    )
+    .is_none());
     Ok(())
 }
