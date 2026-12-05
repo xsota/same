@@ -541,6 +541,9 @@ async fn run_isolated_oneshot(
     target: &ExecTarget,
     prompt: &str,
 ) -> Result<String> {
+    if !crate::AgentManager::provider_capabilities(provider).supports_read_only {
+        bail!("Provider '{}' cannot enforce tool restrictions for memory consolidation", provider.name);
+    }
     let isolated_dir = IsolatedTempDir::create()?;
     match provider.kind {
         ProviderKind::ClaudeCli => tokio::time::timeout(

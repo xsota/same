@@ -297,6 +297,9 @@ impl SameAppView {
 
     pub(super) fn resolve_consolidation_provider(&self) -> Result<(ProviderConfig, Option<String>), String> {
         let lang = self.config.language;
+        let eligible = |p: &&ProviderConfig| {
+            p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only
+        };
         let provider = if let Some(explicit_id) = self
             .config
             .memory
@@ -309,17 +312,17 @@ impl SameAppView {
                 .config
                 .providers
                 .iter()
-                .find(|p| p.enabled && p.id == explicit_id)
+                .find(|p| eligible(p) && p.id == explicit_id)
             {
                 Some(p) => p.clone(),
                 None => {
                     return Err(match lang {
                         Language::Ja => format!(
-                            "メモリー整理用に指定されたプロバイダ '{}' は無効または削除されています。設定 → メモリーから整理用プロバイダを再選択してください。",
+                            "メモリー整理用に指定されたプロバイダ '{}' は利用できません。設定 → メモリーから整理用プロバイダを再選択してください。",
                             explicit_id
                         ),
                         Language::En => format!(
-                            "Configured consolidation provider '{}' is disabled or missing. Please select a replacement in Settings → Memory.",
+                            "Configured consolidation provider '{}' is unavailable. Please select a replacement in Settings → Memory.",
                             explicit_id
                         ),
                     });
@@ -329,14 +332,14 @@ impl SameAppView {
             self.config
                 .providers
                 .iter()
-                .find(|p| p.enabled && p.id == self.config.default_provider_id)
-                .or_else(|| self.config.providers.iter().find(|p| p.enabled))
+                .find(|p| eligible(p) && p.id == self.config.default_provider_id)
+                .or_else(|| self.config.providers.iter().find(eligible))
                 .cloned()
                 .ok_or_else(|| {
                     t(
                         lang,
-                        "有効な AI プロバイダが設定されていません。",
-                        "No enabled AI provider is configured.",
+                        "メモリー整理に対応する AI プロバイダを有効にしてください。",
+                        "Enable an AI provider that supports memory consolidation.",
                     )
                     .to_string()
                 })?
@@ -1131,7 +1134,7 @@ impl SameAppView {
                 .config
                 .providers
                 .iter()
-                .filter(|p| p.enabled)
+                .filter(|p| p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only)
                 .map(|p| (p.id.clone(), p.name.clone()))
                 .collect();
 

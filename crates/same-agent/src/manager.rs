@@ -1489,7 +1489,9 @@ impl AgentManager {
     /// Starts a prompt turn on the given session, rejecting duplicate runs on
     /// the same session or runs exceeding `max_concurrent_sessions`.
     pub fn try_start_prompt(&self, req: PromptRequest) -> Result<()> {
-        if req.read_only && !Self::provider_capabilities(&req.provider).supports_read_only {
+        if (req.read_only || req.mode == ApprovalMode::Plan)
+            && !Self::provider_capabilities(&req.provider).supports_read_only
+        {
             anyhow::bail!(
                 "Provider '{}' cannot enforce Read Only execution",
                 req.provider.name

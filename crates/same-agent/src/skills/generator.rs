@@ -30,6 +30,9 @@ pub async fn generate_skill_draft(
     scope: SkillScope,
     existing_draft: Option<(&str, &str, &str)>,
 ) -> Result<GeneratedSkillDraft> {
+    if !crate::AgentManager::provider_capabilities(provider).supports_read_only {
+        bail!("Provider '{}' cannot enforce tool restrictions for skill drafting", provider.name);
+    }
     let prompt = build_generation_prompt(user_request, scope, existing_draft);
     // Run drafting inside an isolated empty temporary directory so agents with
     // agent-side tools cannot inspect or mutate the user's project workspace.

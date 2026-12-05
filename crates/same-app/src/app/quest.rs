@@ -714,10 +714,11 @@ impl SameAppView {
                     NoteKind::Warning,
                     t(
                         lang,
-                        "現在のプロバイダは計画策定（Read Only / Plan モード）に非対応の可能性があります。設定で対応プロバイダを有効にしてください。",
-                        "The selected provider may not support planning (Read Only / Plan mode). Switch to a compatible provider in settings.",
+                        "Party Leader に必要な Read Only に対応するプロバイダを設定で有効にしてください。",
+                        "Enable a provider that supports Read Only in Settings to create a Party Leader.",
                     ),
                 );
+                return None;
             }
         }
         let title = format!("Leader: {}", quest.title);

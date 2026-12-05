@@ -156,7 +156,22 @@ impl SameAppView {
     /// Sets a session's approval mode; a running agent picks it up at once
     /// (Codex applies sandbox/policy changes on the next turn).
     pub(super) fn set_mode_for(&mut self, sid: &str, mode: ApprovalMode) {
-        if !self.sessions.iter().any(|s| s.id == sid) {
+        let Some(session) = self.sessions.iter().find(|s| s.id == sid) else {
+            return;
+        };
+        if mode == ApprovalMode::Plan
+            && self.config.find_provider(&session.provider_id).is_some_and(|provider| {
+                !same_agent::AgentManager::provider_capabilities(provider).supports_read_only
+            })
+        {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    self.config.language,
+                    "このプロバイダはファイル編集を制限する計画モードに対応していません",
+                    "This provider cannot restrict file edits in Plan mode",
+                ),
+            );
             return;
         }
         if self.is_party_leader_session_authoritative(sid) && mode != ApprovalMode::Plan {
@@ -266,6 +281,9 @@ impl SameAppView {
                 ))
                 .into_any_element();
         }
+        let supports_plan = self.config.find_provider(&session.provider_id).is_none_or(|provider| {
+            same_agent::AgentManager::provider_capabilities(provider).supports_read_only
+        });
         let current = self.session_mode(session);
         let view = cx.entity().downgrade();
         let sid = session.id.clone();
@@ -285,6 +303,9 @@ impl SameAppView {
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
                 for mode in ApprovalMode::ALL {
+                    if mode == ApprovalMode::Plan && !supports_plan {
+                        continue;
+                    }
                     let v = view.clone();
                     let sid = sid.clone();
                     menu = menu.item(

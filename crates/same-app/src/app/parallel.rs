@@ -648,6 +648,7 @@ impl SameAppView {
                                     "This provider cannot guarantee strict Read Only enforcement",
                                 ),
                             );
+                            return;
                         }
                     }
                 }

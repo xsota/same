@@ -779,6 +779,7 @@ impl SameAppView {
     fn selected_ai_provider(&self) -> Option<ProviderConfig> {
         let is_selectable = |p: &&ProviderConfig| {
             self.is_provider_visible_in_workspace(p)
+                && same_agent::AgentManager::provider_capabilities(p).supports_read_only
                 && !self
                     .provider_quota_summary(&p.id)
                     .is_some_and(|q| q.exhausted)
@@ -1414,7 +1415,10 @@ impl SameAppView {
             .config
             .providers
             .iter()
-            .filter(|p| self.is_provider_visible_in_workspace(p))
+            .filter(|p| {
+                self.is_provider_visible_in_workspace(p)
+                    && same_agent::AgentManager::provider_capabilities(p).supports_read_only
+            })
             .cloned()
             .collect();
         let active_provider_id = self

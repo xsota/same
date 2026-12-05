@@ -2553,7 +2553,7 @@ impl SameAppView {
             .and_then(|ls| {
                 self.config
                     .find_provider(&ls.provider_id)
-                    .filter(|p| p.enabled)
+                    .filter(|p| p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only)
                     .cloned()
                     .map(|p| (p, ls.model))
             })
