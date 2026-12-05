@@ -44,7 +44,10 @@ On Windows, agents run where the project lives. A project folder inside WSL (`\\
 | Key | Action |
 | --- | --- |
 | `Enter` / `Shift+Enter` | Send prompt / insert newline (configurable to `Ctrl+Enter` / `Cmd+Enter` in Settings) |
-| `Esc` | Stop the running agent (or cancel a rename) |
+| `Cmd+K` / `Ctrl+K` | Open / close the Command Palette (jump across Chat, Quest Board, tabs, Global Inbox, Quest actions, and Settings) |
+| `Cmd+Shift+A` / `Ctrl+Shift+A` | Open / close the Global Needs-Action Inbox (`j`/`k` or `↑`/`↓` to navigate, `Enter` to jump to the review surface) |
+| `Cmd+,` / `Ctrl+,` | Open Settings |
+| `Esc` | Close the active overlay, modal, palette, Global Inbox, confirmation strip, free-text question input, skill picker, rename/font menu, Quest Board overlay/selection/view, or Settings; when the prompt is focused, stop the running agent |
 | `Ctrl+N` | New session |
 | `Ctrl+S` | Save the file open in the file panel |
 | `Ctrl+L` | Focus the prompt |
@@ -90,17 +93,27 @@ Quests let you coordinate multi-agent workflows across providers while keeping y
 - **Autonomy & Human in Control**:
   - Within an approved plan and approved party roster, the **Party Leader** can autonomously inspect live status (`party_get_status`), dynamically add/update/reassign/retry/cancel tasks (`task_create`, `task_update`, `task_cancel`) while maintaining an acyclic DAG, and queue mid-run instructions (`party_send_message`).
   - **Explicit user approval is always required** for: changing Quest objectives/success criteria/constraints mid-run, approving execution plans (immutable once approved), adding new party members or expanding member permissions (`party_propose_member`), confirming **Quest Clear** (`Awaiting Completion` → `Completed`), activating extracted Project Memory proposals (`Proposed` → `Active`), and merging isolated Git worktrees.
+- **Navigation, Global Needs-Action Inbox & Responsive Layout**:
+  - **Global Needs-Action Inbox**: The title bar bell icon displays the cross-project count of items requiring your attention (permission requests, pending plan/member approvals, open clarifying questions, Quest Clear confirmations, startup/quota recovery, and worktree actions). Open it with the bell or `Cmd/Ctrl+Shift+A`, navigate with `j`/`k` (`↑`/`↓`), and press `Enter` to jump straight to the corresponding review surface—items are never auto-approved from the inbox.
+  - **Unified Navigation & `Chat | Board` Switch**: Switch between Chat and the Quest Board from the title bar `Chat | Board` segmented control (or `Cmd/Ctrl+K` Command Palette). The chat sidebar and Quest Board left rail share the same status-grouped Quest list (with finished Quests collapsed and live task progress badges) and automatically collapse into a **56px icon rail** below `960px`.
+  - **Responsive Breakpoints**: Every screen adapts across **Compact** (`< 960px`), **Medium** (`960–1279px`), and **Wide** (`≥ 1280px`) viewports—collapsing side rails to icons, turning docked side panes into overlay drawers when horizontal space is tight, scaling modals/master-detail panes, and folding secondary toolbar actions into `⋯`.
+- **Unified Chat Experience & Quest Strip**:
+  - Above Quest chats, a pinned **32px Quest strip** shows live status, progress, primary run controls, and a collapsible needs-action inbox without crowding the conversation.
+  - Full chat and the Quest Board's Party Leader side chat share the exact same message, card, and composer UI. Party Leader sessions display a locked **Read Only (Delegation Only)** chip in the composer so the Leader coordinates work via MCP without editing workspace files directly.
+- **Plan Approval Review**:
+  - Pending execution plans and member proposals open in a dedicated **Plan Review overlay** (reachable from the Quest Board, Chat Quest strip inbox, Global Inbox, or Command Palette) with an item-level **diff summary** against the previous revision, prominent **red permission-escalation warnings** whenever member privileges widen, and a **fixed footer** (`Reject`, `Request Revision`, `Pause & Approve`, `Approve`).
+  - Bulk elevation (**Set All to Full Access…**) is tucked inside the `⋯` overflow menu behind an explicit inline confirmation strip and only updates draft members—explicit plan approval is still required before execution.
 - **Quest Board**: Full-screen operational workspace with 5 views and one-click session jump:
-  - **Kanban**: 6 columns (`Pending`, `Ready`, `Running`, `Blocked`, `Completed`, `Failed`), `QuotaExhausted` badges, and a Selected Task Inspector.
-  - **DAG**: Topological dependency graph with per-node session jump and task inspector.
-  - **Timeline**: Clickable attempt duration spans and filterable chronological history of attempts, leader events, member instructions, milestones, and clarifying questions.
+  - **Kanban**: 6 columns (`Pending`, `Ready`, `Running`, `Blocked`, `Completed`, `Failed`), `QuotaExhausted` badges, card density toggle, and a Selected Task Inspector.
+  - **DAG**: Topological dependency graph with cubic **Bézier curve edges**, arrowheads, interactive node selection highlighting prerequisites and downstream paths (dimming unrelated nodes), per-node session jump, and task inspector.
+  - **Timeline**: **2-pane** view combining a top **Gantt band** of clickable attempt duration spans (clicking a span scrolls to its attempt event) with a bottom **category-filtered event list** (attempts, leader events, member instructions, milestones, and clarifying questions).
   - **Artifacts**: Aggregated task artifacts, attempt commits, and final report deliverables with kind filters, `Open Session`, file-manager `Reveal`, and `Copy`.
   - **Party & Quota**: Live Party Leader and member status, inline provider/model switching (strictly preserving approved permissions), isolated worktree Folder / Merge confirmation, Provider Quota cards, and Token Usage summary.
 - **Live Interventions & Failure Recovery**:
-  - Start, Pause, Resume, or Cancel a run; Dispatch, Retry, Quota-Recover, or Cancel individual tasks; send mid-run instructions directly to the Party Leader or any approved member; answer open clarifying questions; and Approve, Pause & Approve, Reject, or Request Revision on pending plan/member proposals directly from the Quest Panel or Quest Board.
+  - Start, Pause, Resume, or Cancel a run (Cancel uses an inline confirmation strip); Dispatch, Retry, Quota-Recover, or Cancel individual tasks; send mid-run instructions directly to the Party Leader or any approved member; answer open clarifying questions inline; and jump to the unified **Plan Review overlay** to Approve, Pause & Approve, Reject, or Request Revision on pending plan/member proposals.
   - On app restart, interrupted runs and tasks are safely paused (`Interrupted`, without burning retry budgets) for manual resume—never auto-restarted. Quota exhaustion pauses affected tasks with bilingual recovery guidance (reassigning to another approved member or switching provider/model without altering permissions).
 - **Quest Clear, Memory Consolidation & Selective Inheritance**:
-  - **Quest Clear Confirmation View** lets you verify success criteria, edit the final summary, review structured outcomes/decisions/lessons/unresolved items/deliverables, check for unmerged or dirty isolated worktrees, and opt in to asynchronous `QuestExtracted` Project Memory consolidation (proposals are saved strictly as `Proposed` for review in **Settings → Memory**).
+  - **Quest Clear Confirmation View** runs a live pre-confirmation check for unmerged worktrees, dirty worktrees, unmet success criteria, and open clarifying questions—enforcing an exact-match **two-step confirmation** whenever blockers are present. It also lets you verify success criteria, edit the final summary, review structured outcomes/decisions/lessons/unresolved items/deliverables, and opt in to asynchronous `QuestExtracted` Project Memory consolidation (proposals are saved strictly as `Proposed` for review in **Settings → Memory**).
   - **Selective Quest Inheritance** creates a follow-up `Clarifying` child Quest with parent/child lineage tracking by letting you check specific categories (`Background`, `Context`, `Constraints`, `Artifacts`, `Decisions`, `Unresolved Items`) and individual items—sanitizing all copied text and starting with a fresh Party Leader session without carrying over prior approvals.
 
 ## Approval Modes
@@ -118,7 +131,7 @@ In plan mode the agent's questions (Claude Code's AskUserQuestion, Codex `reques
 
 The Claude Code and Codex CLIs run as one process per session that lives across turns (so "Allow for this session" grants last), and stop after 10 minutes unused; the next turn resumes the conversation.
 
-Settings open from the ⚙ next to the version at the bottom of the sidebar (click again, or pick a session, to go back). Double-click a session (in the sidebar or its title) to rename it. Delete buttons ask for a second click to confirm.
+Settings open from the ⚙ next to the version at the bottom of the sidebar or via `Cmd/Ctrl+,` (click again, press `Esc`, or pick a session to go back). Double-click a session (in the sidebar or its title) to rename it. Session delete buttons ask for a second click to confirm, while Quests are deleted via their `⋯` overflow menu with a dedicated confirmation dialog.
 
 ## Architecture
 
