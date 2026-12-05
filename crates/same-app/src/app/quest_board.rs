@@ -1541,6 +1541,12 @@ impl SameAppView {
     /// Refreshes the cached Quest Clear worktree snapshot when an in-app merge or removal
     /// changes worktree state while the confirmation overlay is open.
     pub(super) fn refresh_clear_worktree_snapshot(&mut self) {
+        if !matches!(
+            self.quest_board_ui.overlay,
+            QuestBoardOverlay::ClearConfirmation
+        ) {
+            return;
+        }
         let Some(quest_id) = self
             .quest_board_ui
             .clear_draft
@@ -7214,6 +7220,7 @@ impl SameAppView {
                     )
                     .when(needs_ack, |el| {
                         let ack = precheck.clone();
+                        let q_ack = quest.clone();
                         el.child(
                             Button::new("qb-clear-ack-btn")
                                 .small()
@@ -7222,8 +7229,20 @@ impl SameAppView {
                                 .icon(IconName::TriangleAlert)
                                 .label(t(lang, "警告を確認して確定", "Acknowledge warnings"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(d) = this.quest_board_ui.clear_draft.as_mut() {
-                                        d.acknowledged_blockers = Some(ack.clone());
+                                    let (w, u, d) = this.inspect_clear_worktree_snapshot(&q_ack);
+                                    if let Some(draft) = this.quest_board_ui.clear_draft.as_mut() {
+                                        if draft.quest_id == q_ack.id {
+                                            let unchanged = draft.cached_unmerged_worktrees == u
+                                                && draft.cached_dirty_worktrees == d;
+                                            draft.cached_worktree_warnings = w;
+                                            draft.cached_unmerged_worktrees = u;
+                                            draft.cached_dirty_worktrees = d;
+                                            draft.acknowledged_blockers = if unchanged {
+                                                Some(ack.clone())
+                                            } else {
+                                                None
+                                            };
+                                        }
                                     }
                                     cx.notify();
                                 })),
