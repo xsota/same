@@ -1,20 +1,27 @@
 //! Dedicated Quest Board workspace view: provides a full-width operational view of
 //! Quests across five switchable perspectives plus Quest Clear & Selective Inheritance flows:
-//! 1. Kanban board (Pending / Ready / Running / Blocked / Completed / Failed + live inspector)
-//! 2. Dependency Graph (DAG stages with upstream/downstream highlighting + live inspector)
-//! 3. Execution Timeline (clickable attempt span bars + full event/instruction stream)
+//! 1. Kanban board (Pending / Ready / Running / Blocked / Completed / Failed, standard / compact cards)
+//! 2. Dependency Graph (stage rows with Bézier dependency edges and upstream/downstream highlighting)
+//! 3. Execution Timeline (Gantt attempt band + filterable event list, linked by scrolling)
 //! 4. Artifacts (aggregated deliverables with kind filter, session jump & file/copy actions)
-//! 5. Party & Quota Summary (Party Leader + live member interventions + provider quota & token stats)
+//! 5. Party & Quota Summary (Party Leader + member ⋯ actions + collapsible provider quota & token stats)
+//!
+//! Layout: two-row header, needs-action strip ([`inbox`]), view tabs, and a right pane with
+//! `[詳細 (Inspector)] [Leader]` tabs (collapsible, resizable).
+
+mod dag;
+mod inbox;
 
 use super::quest::{
-    approval_mode_short, compute_quest_priority_summary, quest_status_badge_label,
+    approval_mode_short, icon_label, primary_action_for,
+    quest_status_badge_label,
 };
 use super::runtime::inspect_member_worktree_summary;
 use super::token_stats::{fmt_tokens, period_label, PERIODS as STATS_PERIODS};
 use super::usage::{fmt_duration, fmt_pct, local_time, QUOTA_REFRESH_SOON};
 use super::{MainView, NoteKind, SameAppView};
 use crate::i18n::t;
-use crate::theme::{accent, accent_text, status_amber, status_green, status_red};
+use crate::theme::{accent, accent_indicator, accent_text, status_amber, status_border, status_green, status_red, status_surface, TextScale as _};
 use crate::workspace_fs::reveal_in_file_manager;
 use chrono::{DateTime, Utc};
 use gpui::{
@@ -23,7 +30,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit_assets::IconName as LucideIcon;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
 };
@@ -83,6 +92,8 @@ pub(super) enum QuestBoardOverlay {
     None,
     ClearConfirmation,
     InheritQuest,
+    /// Full plan approval review (diff, permission warning, fixed decision footer).
+    PlanReview,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +101,53 @@ pub(super) struct QuestClearDraft {
     pub quest_id: String,
     pub criteria_checked: Vec<bool>,
     pub extract_memory: bool,
+    /// Blocker set the user acknowledged with "警告を確認して確定" (first step of the
+    /// two-step confirmation). Reset whenever the current blocker set differs.
+    pub acknowledged_blockers: Option<ClearPrecheck>,
+}
+
+/// Pre-confirmation check for Quest Clear: anything here forces a two-step confirmation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ClearPrecheck {
+    /// Members whose isolated worktree has commits not merged into the base.
+    pub unmerged_worktrees: usize,
+    /// Members whose isolated worktree has uncommitted changes.
+    pub dirty_worktrees: usize,
+    /// Quest success criteria (acceptance conditions) not checked as met.
+    pub unmet_criteria: usize,
+    /// Leader questions still open.
+    pub open_questions: usize,
+}
+
+/// Quest Clear may be submitted when there are no blockers, or when the user acknowledged
+/// exactly the current blocker set (a changed set needs a fresh acknowledgement).
+pub(super) fn clear_confirm_allowed(pre: &ClearPrecheck, acknowledged: Option<&ClearPrecheck>) -> bool {
+    !pre.has_blockers() || acknowledged == Some(pre)
+}
+
+impl ClearPrecheck {
+    pub(super) fn has_blockers(&self) -> bool {
+        self.unmerged_worktrees + self.dirty_worktrees + self.unmet_criteria + self.open_questions
+            > 0
+    }
+}
+
+/// Right-hand pane tab of the Quest Board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoardRightTab {
+    /// Selected task inspector (details, actions, member instruction).
+    Inspector,
+    /// Party Leader side chat (+ open questions).
+    Leader,
+}
+
+/// Kanban card density.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardDensity {
+    /// 3-row card: ID + status dot + warning / title (max 2 lines) / @assignee · artifacts · attempts.
+    Standard,
+    /// Single-row card.
+    Compact,
 }
 
 #[derive(Debug, Clone)]
@@ -174,16 +232,44 @@ pub(super) struct QuestBoardUiState {
     /// Cached recent messages of the selected Quest's Party Leader session for the collapsible
     /// right-hand Party Leader live chat pane (so render never hits SQLite per frame).
     pub leader_messages: Vec<same_core::Message>,
+    /// Previous plan revision of the selected Quest (diff baseline for plan review).
+    pub previous_plan: Option<QuestPlan>,
+    /// Latest approved plan revision below the latest one (permission-widening baseline).
+    pub approved_plan: Option<QuestPlan>,
+    /// Plan review: show items unchanged since the previous revision.
+    pub plan_review_show_unchanged: bool,
+    /// The selected Quest's Party Leader session (may belong to another project than the
+    /// sidebar's, so it is cached here instead of looked up in `SameAppView::sessions`).
+    pub leader_session: Option<same_core::Session>,
+    /// Virtualized, tail-following feed of the side chat (same renderer as the full chat).
+    pub leader_feed: gpui::ListState,
+    /// `(leader session id, item count)` the feed was last synced to.
+    pub leader_feed_synced: std::cell::RefCell<(Option<String>, usize)>,
 
     // 3-pane & view toggles
-    pub leader_pane_open: bool,
-    pub leader_chat_input: Entity<InputState>,
+    /// Right pane (Inspector / Leader) visible. Its width survives collapse.
+    pub right_pane_open: bool,
+    pub right_tab: BoardRightTab,
+    pub right_pane_width: f32,
+    /// Drag-resizing the right pane: `Some((start mouse x, start width))`.
+    pub right_pane_drag: Option<(f32, f32)>,
+    pub card_density: CardDensity,
+    /// Party & Quota: provider quota / token stats section expanded.
+    pub quota_section_open: bool,
+    /// Timeline: attempt id focused from the Gantt band (highlighted in the event list).
+    pub timeline_focus_attempt: Option<String>,
+    pub timeline_scroll: gpui::ScrollHandle,
+    /// Permission request expanded from the needs-action strip into its full card.
+    pub inbox_expanded_permission: Option<String>,
+    pub leader_chat_input: Entity<TextareaState>,
+    pub leader_prompt_empty: bool,
     pub party_compact_mode: bool,
 
     // Live intervention & lifecycle UI state
     pub answering_question_id: Option<String>,
     pub question_answer_input: Entity<InputState>,
-    /// `None` = closed, `Some(None)` = Leader, `Some(Some(member_id))` = Member.
+    /// Member instruction composer in the Inspector tab: `Some(Some(member_id))` = open.
+    /// (Leader instructions are sent from the Leader tab composer.)
     pub instruction_target: Option<Option<String>>,
     pub instruction_task_id: Option<String>,
     pub instruction_input: Entity<InputState>,
@@ -194,36 +280,41 @@ pub(super) struct QuestBoardUiState {
     pub inherit_draft: Option<QuestInheritDraft>,
     pub inherit_title_input: Entity<InputState>,
     pub inherit_request_input: Entity<InputState>,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl QuestBoardUiState {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<SameAppView>) -> Self {
-        let question_answer_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("回答を入力... / Type your answer...")
-        });
-        let instruction_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("追加指示を入力... / Type additional instruction...")
-        });
-        let member_model_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("モデル名 (空で既定) / Model (empty = default)")
-        });
-        let clear_summary_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("最終完了サマリーを入力・編集... / Edit final completion summary...")
-        });
-        let inherit_title_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("新しいクエスト名 / New Quest title")
-        });
-        let inherit_request_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("今回の目的・初期依頼 (任意) / New goal or initial request (optional)")
-        });
+    pub(super) fn new(
+        submit_key: same_core::SubmitKey,
+        window: &mut Window,
+        cx: &mut Context<SameAppView>,
+    ) -> Self {
+        // Localized placeholders are applied in `SameAppView::apply_placeholders`.
+        let question_answer_input = cx.new(|cx| InputState::new(window, cx));
+        let instruction_input = cx.new(|cx| InputState::new(window, cx));
+        let member_model_input = cx.new(|cx| InputState::new(window, cx));
+        let clear_summary_input = cx.new(|cx| InputState::new(window, cx));
+        let inherit_title_input = cx.new(|cx| InputState::new(window, cx));
+        let inherit_request_input = cx.new(|cx| InputState::new(window, cx));
         let leader_chat_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Party Leader へメッセージ... / Message Party Leader...")
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(submit_key == same_core::SubmitKey::Enter)
         });
+        let leader_feed = gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.0));
+        leader_feed.set_follow_mode(gpui::FollowMode::Tail);
+        let _subscriptions = vec![
+            cx.subscribe_in(
+                &question_answer_input,
+                window,
+                |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        this.submit_board_question_answer(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(&leader_chat_input, window, SameAppView::on_board_leader_input_event),
+        ];
         Self {
             viewing_project_id: None,
             selected_quest_id: None,
@@ -244,8 +335,23 @@ impl QuestBoardUiState {
             run_instructions: Vec::new(),
             pending_memory_proposals_count: 0,
             leader_messages: Vec::new(),
-            leader_pane_open: true,
+            previous_plan: None,
+            approved_plan: None,
+            plan_review_show_unchanged: false,
+            leader_session: None,
+            leader_feed,
+            leader_feed_synced: std::cell::RefCell::new((None, 0)),
+            right_pane_open: true,
+            right_tab: BoardRightTab::Leader,
+            right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
+            right_pane_drag: None,
+            card_density: CardDensity::Standard,
+            quota_section_open: false,
+            timeline_focus_attempt: None,
+            timeline_scroll: gpui::ScrollHandle::new(),
+            inbox_expanded_permission: None,
             leader_chat_input,
+            leader_prompt_empty: true,
             party_compact_mode: false,
             answering_question_id: None,
             question_answer_input,
@@ -259,6 +365,7 @@ impl QuestBoardUiState {
             inherit_draft: None,
             inherit_title_input,
             inherit_request_input,
+            _subscriptions,
         }
     }
 
@@ -273,7 +380,12 @@ impl QuestBoardUiState {
         self.pending_leader_events.clear();
         self.run_instructions.clear();
         self.leader_messages.clear();
+        self.leader_session = None;
+        self.previous_plan = None;
+        self.approved_plan = None;
         self.selected_task_id = None;
+        self.timeline_focus_attempt = None;
+        self.inbox_expanded_permission = None;
         self.answering_question_id = None;
         self.instruction_target = None;
         self.instruction_task_id = None;
@@ -295,6 +407,9 @@ impl QuestBoardUiState {
             return true;
         }
         if self.answering_question_id.take().is_some() {
+            return true;
+        }
+        if self.inbox_expanded_permission.take().is_some() {
             return true;
         }
         false
@@ -360,10 +475,10 @@ impl KanbanColumn {
 
     fn title(self, lang: Language) -> &'static str {
         match self {
-            Self::Pending => t(lang, "Pending（待機）", "Pending"),
-            Self::Working => t(lang, "Working（作業中）", "Working"),
-            Self::Blocked => t(lang, "Blocked（要確認）", "Blocked"),
-            Self::Done => t(lang, "Done（完了）", "Done"),
+            Self::Pending => t(lang, "待機", "Pending"),
+            Self::Working => t(lang, "作業中", "Working"),
+            Self::Blocked => t(lang, "要確認", "Blocked"),
+            Self::Done => t(lang, "完了", "Done"),
         }
     }
 
@@ -478,6 +593,8 @@ struct TimelineEntry {
     duration_secs: Option<i64>,
     session_id: Option<String>,
     tone: TimelineTone,
+    /// Set for `Attempt` entries (links the Gantt band to the event list).
+    attempt_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +608,7 @@ enum TimelineTone {
 
 #[derive(Debug, Clone)]
 struct AttemptSpan {
+    attempt_id: String,
     task_label: String,
     member_label: String,
     session_id: String,
@@ -514,42 +632,71 @@ struct BoardArtifactEntry {
     branch_name: Option<String>,
 }
 
+/// Max stored Leader messages shown in the Board side chat.
+const LEADER_PANE_MESSAGE_LIMIT: usize = 60;
+/// Fixed heights of the two Quest Board header rows.
+const BOARD_HEADER_ROW1_HEIGHT: f32 = 32.0;
+const BOARD_HEADER_ROW2_HEIGHT: f32 = 28.0;
+
+/// Breadcrumb stage (目的整理 → 編成 → 実行 → 報告) of a Quest status.
+fn quest_stage_index(status: QuestStatus) -> usize {
+    match status {
+        QuestStatus::Clarifying => 0,
+        QuestStatus::Planning | QuestStatus::AwaitingApproval | QuestStatus::Approved => 1,
+        QuestStatus::Running | QuestStatus::Paused | QuestStatus::Active => 2,
+        QuestStatus::AwaitingCompletion | QuestStatus::Completed | QuestStatus::Archived => 3,
+    }
+}
+
+fn clamp_right_pane_width(w: f32) -> f32 {
+    w.clamp(RIGHT_PANE_MIN_WIDTH, RIGHT_PANE_MAX_WIDTH)
+}
+
+/// Fixed height of the Timeline Gantt band (top pane).
+const TIMELINE_GANTT_HEIGHT: f32 = 184.0;
+
+/// Index of `attempt_id`'s event in the event list as filtered by `filter`, plus whether
+/// the filter must be reset to "All" for it to be visible.
+fn timeline_scroll_target(
+    entries: &[TimelineEntry],
+    filter: Option<TimelineCategory>,
+    attempt_id: &str,
+) -> Option<(usize, bool)> {
+    let pos_in = |f: Option<TimelineCategory>| {
+        entries
+            .iter()
+            .filter(|e| f.is_none_or(|c| e.category == c))
+            .position(|e| e.attempt_id.as_deref() == Some(attempt_id))
+    };
+    pos_in(filter)
+        .map(|ix| (ix, false))
+        .or_else(|| pos_in(None).map(|ix| (ix, true)))
+}
+
+/// Minimum Kanban column width (columns flex to fill the rest).
+const KANBAN_COLUMN_MIN_WIDTH: f32 = 200.0;
+
+/// `(text, is_error)` for a card's warning icon tooltip: error > quota > blocker.
+fn kanban_card_warning(task: &BoardTaskItem, lang: Language) -> Option<(String, bool)> {
+    if let Some(err) = task.error.as_ref().filter(|e| !e.trim().is_empty()) {
+        return Some((err.clone(), true));
+    }
+    if task.failure_kind == Some(TaskFailureKind::QuotaExhausted) {
+        return Some((t(lang, "利用枠超過で停止しました", "Stopped: quota exhausted").to_string(), true));
+    }
+    task.blocker_reason
+        .as_ref()
+        .filter(|r| !r.trim().is_empty())
+        .map(|r| (r.clone(), false))
+}
+
+/// Default / min / max width of the Board right pane (Inspector / Leader).
+const RIGHT_PANE_DEFAULT_WIDTH: f32 = 360.0;
+const RIGHT_PANE_MIN_WIDTH: f32 = 280.0;
+const RIGHT_PANE_MAX_WIDTH: f32 = 720.0;
+
 fn is_member_proposal_plan(plan: &QuestPlan) -> bool {
     plan.summary.starts_with("[Member Proposal]")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProposedMemberDiff {
-    Added,
-    Modified,
-    Unchanged,
-}
-
-fn diff_proposed_member(
-    candidate: &PlannedPartyMember,
-    run_members: &[PartyMemberRuntime],
-) -> ProposedMemberDiff {
-    if run_members.is_empty() {
-        return ProposedMemberDiff::Unchanged;
-    }
-    let Some(existing) = run_members
-        .iter()
-        .find(|m| m.planned_member_id == candidate.id)
-    else {
-        return ProposedMemberDiff::Added;
-    };
-    if existing.name != candidate.name
-        || existing.role != candidate.role
-        || existing.approval_mode != candidate.approval_mode
-        || existing.skills != candidate.skills
-        || existing.constraints != candidate.constraints
-        || existing.provider_id != candidate.provider_id
-        || existing.model != candidate.model
-    {
-        ProposedMemberDiff::Modified
-    } else {
-        ProposedMemberDiff::Unchanged
-    }
 }
 
 /// Pure builder assembling a [`QuestCompletionReportInput`] from the Clear Confirmation form,
@@ -722,6 +869,7 @@ fn compute_timeline_entries(
         members.iter().map(|m| (m.id.as_str(), m)).collect();
 
     entries.push(TimelineEntry {
+        attempt_id: None,
         at: quest.created_at,
         category: TimelineCategory::Milestone,
         title: t(lang, "クエストを作成", "Quest created").to_string(),
@@ -734,6 +882,7 @@ fn compute_timeline_entries(
 
     if let Some(plan) = latest_plan {
         entries.push(TimelineEntry {
+            attempt_id: None,
             at: plan.created_at,
             category: TimelineCategory::Milestone,
             title: format!(
@@ -756,6 +905,7 @@ fn compute_timeline_entries(
         });
         if let Some(approved_at) = plan.approved_at {
             entries.push(TimelineEntry {
+                attempt_id: None,
                 at: approved_at,
                 category: TimelineCategory::Milestone,
                 title: format!(
@@ -780,6 +930,7 @@ fn compute_timeline_entries(
 
     for q in questions {
         entries.push(TimelineEntry {
+            attempt_id: None,
             at: q.created_at,
             category: TimelineCategory::Question,
             title: q.question.clone(),
@@ -802,6 +953,7 @@ fn compute_timeline_entries(
 
     if let Some(run) = latest_run {
         entries.push(TimelineEntry {
+            attempt_id: None,
             at: run.started_at,
             category: TimelineCategory::Milestone,
             title: format!(
@@ -822,6 +974,7 @@ fn compute_timeline_entries(
         });
         if let Some(finished_at) = run.finished_at {
             entries.push(TimelineEntry {
+                attempt_id: None,
                 at: finished_at,
                 category: TimelineCategory::Milestone,
                 title: t(lang, "パーティ実行を終了", "Party execution finished").to_string(),
@@ -874,6 +1027,7 @@ fn compute_timeline_entries(
             duration_secs,
             session_id: Some(att.session_id.clone()),
             tone,
+            attempt_id: Some(att.id.clone()),
         });
     }
 
@@ -885,6 +1039,7 @@ fn compute_timeline_entries(
             .map(|t| format!("[{}] ", t.planned_task_id))
             .unwrap_or_default();
         entries.push(TimelineEntry {
+            attempt_id: None,
             at: ev.created_at,
             category: TimelineCategory::LeaderEvent,
             title: format!("{task_prefix}Leader Event: {}", ev.kind.as_str()),
@@ -920,6 +1075,7 @@ fn compute_timeline_entries(
             .map(|t| format!(" ([{}])", t.planned_task_id))
             .unwrap_or_default();
         entries.push(TimelineEntry {
+            attempt_id: None,
             at: inst.created_at,
             category: TimelineCategory::Instruction,
             title: format!("{sender_label} → {member_label}{task_suffix}"),
@@ -993,6 +1149,7 @@ fn compute_attempt_spans(
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| att.party_member_id.clone());
             AttemptSpan {
+                attempt_id: att.id.clone(),
                 task_label,
                 member_label,
                 session_id: att.session_id.clone(),
@@ -1239,6 +1396,7 @@ impl SameAppView {
             quest_id: quest.id.clone(),
             criteria_checked,
             extract_memory,
+            acknowledged_blockers: None,
         });
         self.quest_board_ui
             .clear_summary_input
@@ -1268,6 +1426,15 @@ impl SameAppView {
         else {
             return;
         };
+        // Two-step gate: blockers must have been acknowledged exactly as they are now.
+        let precheck = self.clear_precheck_for(&quest, &draft.criteria_checked);
+        if !clear_confirm_allowed(&precheck, draft.acknowledged_blockers.as_ref()) {
+            if let Some(d) = self.quest_board_ui.clear_draft.as_mut() {
+                d.acknowledged_blockers = None;
+            }
+            cx.notify();
+            return;
+        }
         let existing_report = self
             .quest_board_ui
             .latest_run
@@ -1410,7 +1577,7 @@ impl SameAppView {
                     self.quest_board_ui.selected_quest_id = Some(child.id.clone());
                     self.active_view = MainView::Chat;
                     self.focus_board_root = false;
-                    self.quest_ui.expanded = true;
+                    self.quest_ui.inbox_open = true;
 
                     let fields_str = if child.inherited_fields.is_empty() {
                         t(lang, "なし", "none").to_string()
@@ -1478,6 +1645,11 @@ impl SameAppView {
     }
 
     pub(super) fn refresh_quest_board_state(&mut self) {
+        self.refresh_quest_board_state_inner();
+        self.refresh_board_quest_digest();
+    }
+
+    fn refresh_quest_board_state_inner(&mut self) {
         let Some(pid) = self.quest_board_viewing_project_id() else {
             self.quest_board_ui.viewing_project_id = None;
             self.quest_board_ui.quests.clear();
@@ -1517,6 +1689,15 @@ impl SameAppView {
             .get_latest_quest_plan(&qid, &pid)
             .ok()
             .flatten();
+        let (previous_plan, approved_plan) = match latest_plan.as_ref() {
+            Some(plan) if plan.revision > 1 => {
+                let history = self.storage.list_quest_plans(&qid, &pid).unwrap_or_default();
+                super::plan_review::pick_plan_baselines(&history, plan.revision)
+            }
+            _ => (None, None),
+        };
+        self.quest_board_ui.previous_plan = previous_plan;
+        self.quest_board_ui.approved_plan = approved_plan;
         if let Some(ref plan) = latest_plan {
             if plan.status == QuestPlanStatus::Proposed {
                 self.quest_ui
@@ -1556,20 +1737,30 @@ impl SameAppView {
             .cloned()
             .collect();
 
-        let leader_messages = self
+        let leader_sid = self
             .quest_board_ui
             .quests
             .iter()
             .find(|q| q.id == qid)
-            .and_then(|q| q.leader_session_id.as_deref())
+            .and_then(|q| q.leader_session_id.clone());
+        let leader_messages = leader_sid
+            .as_deref()
             .and_then(|lsid| self.storage.list_messages(lsid).ok())
             .map(|mut msgs| {
-                if msgs.len() > 30 {
-                    msgs.drain(0..msgs.len() - 30);
+                if msgs.len() > LEADER_PANE_MESSAGE_LIMIT {
+                    msgs.drain(0..msgs.len() - LEADER_PANE_MESSAGE_LIMIT);
                 }
                 msgs
             })
             .unwrap_or_default();
+        let leader_session = leader_sid.as_deref().and_then(|lsid| {
+            self.sessions
+                .iter()
+                .find(|s| s.id == lsid)
+                .cloned()
+                .or_else(|| self.storage.get_session(lsid).ok().flatten())
+        });
+        self.quest_board_ui.leader_session = leader_session;
 
         self.quest_board_ui.latest_plan = latest_plan;
         self.quest_board_ui.questions = questions;
@@ -1588,7 +1779,7 @@ impl SameAppView {
         self.quest_board_ui.quests.iter().find(|q| q.id == qid)
     }
 
-    fn open_quest_session_from_board(
+    pub(super) fn open_quest_session_from_board(
         &mut self,
         project_id: &str,
         quest_id: &str,
@@ -1735,80 +1926,378 @@ impl SameAppView {
         let lang = self.config.language;
         let viewing_project_id = self.quest_board_viewing_project_id();
         let selected_quest = self.quest_board_selected_quest().cloned();
+        // Built once per frame and shared by the main area and the right-pane Inspector.
+        let board_tasks = if selected_quest.is_some() {
+            self.build_board_tasks()
+        } else {
+            Vec::new()
+        };
 
         let left_rail = self.render_quest_board_rail(viewing_project_id.as_deref(), &theme, lang, cx);
 
-        let main_area: AnyElement = match self.quest_board_ui.overlay {
-            QuestBoardOverlay::ClearConfirmation => {
-                if let (Some(quest), Some(draft)) = (
-                    selected_quest.as_ref(),
-                    self.quest_board_ui.clear_draft.as_ref(),
-                ) {
-                    if draft.quest_id == quest.id {
-                        self.render_quest_clear_overlay(quest, draft, &theme, lang, cx)
-                            .into_any_element()
-                    } else {
-                        self.render_quest_board_main(quest, &theme, lang, cx)
-                            .into_any_element()
-                    }
-                } else if let Some(ref quest) = selected_quest {
-                    self.render_quest_board_main(quest, &theme, lang, cx)
-                        .into_any_element()
-                } else {
-                    self.render_quest_board_empty(&theme, lang, cx)
-                        .into_any_element()
-                }
-            }
-            QuestBoardOverlay::InheritQuest => {
-                if let Some(draft) = self.quest_board_ui.inherit_draft.as_ref() {
-                    self.render_quest_inherit_overlay(draft, &theme, lang, cx)
-                        .into_any_element()
-                } else if let Some(ref quest) = selected_quest {
-                    self.render_quest_board_main(quest, &theme, lang, cx)
-                        .into_any_element()
-                } else {
-                    self.render_quest_board_empty(&theme, lang, cx)
-                        .into_any_element()
-                }
-            }
-            QuestBoardOverlay::None => {
-                if let Some(ref quest) = selected_quest {
-                    self.render_quest_board_main(quest, &theme, lang, cx)
-                        .into_any_element()
-                } else {
-                    self.render_quest_board_empty(&theme, lang, cx)
-                        .into_any_element()
-                }
+        let main_or_empty = |this: &Self, cx: &mut Context<Self>| -> AnyElement {
+            match selected_quest.as_ref() {
+                Some(quest) => this
+                    .render_quest_board_main(quest, &board_tasks, &theme, lang, cx)
+                    .into_any_element(),
+                None => this.render_quest_board_empty(&theme, lang, cx).into_any_element(),
             }
         };
 
-        let right_leader_pane: Option<AnyElement> =
-            if self.quest_board_ui.overlay == QuestBoardOverlay::None
-                && self.quest_board_ui.leader_pane_open
-            {
-                selected_quest.as_ref().map(|q| {
-                    self.render_quest_leader_side_pane(q, &theme, lang, cx)
-                        .into_any_element()
-                })
-            } else {
-                None
-            };
+        let main_area: AnyElement = match self.quest_board_ui.overlay {
+            QuestBoardOverlay::ClearConfirmation => match (
+                selected_quest.as_ref(),
+                self.quest_board_ui.clear_draft.as_ref(),
+            ) {
+                (Some(quest), Some(draft)) if draft.quest_id == quest.id => self
+                    .render_quest_clear_overlay(quest, draft, &theme, lang, cx)
+                    .into_any_element(),
+                _ => main_or_empty(self, cx),
+            },
+            QuestBoardOverlay::InheritQuest => match self.quest_board_ui.inherit_draft.as_ref() {
+                Some(draft) => self
+                    .render_quest_inherit_overlay(draft, &theme, lang, cx)
+                    .into_any_element(),
+                None => main_or_empty(self, cx),
+            },
+            QuestBoardOverlay::PlanReview => {
+                let pending = selected_quest.as_ref().zip(
+                    self.quest_board_ui
+                        .latest_plan
+                        .as_ref()
+                        .filter(|p| p.status == QuestPlanStatus::Proposed),
+                );
+                if let Some((quest, plan)) = pending {
+                    let any_running = self.quest_has_running_session(&quest.id);
+                    self.render_plan_review_overlay(quest, plan, any_running, &theme, lang, cx)
+                } else {
+                    main_or_empty(self, cx)
+                }
+            }
+            QuestBoardOverlay::None => main_or_empty(self, cx),
+        };
 
+        let right_pane: Option<AnyElement> = if self.quest_board_ui.overlay
+            == QuestBoardOverlay::None
+            && self.quest_board_ui.right_pane_open
+        {
+            selected_quest.as_ref().map(|q| {
+                self.render_board_right_pane(q, &board_tasks, &theme, lang, cx)
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
+
+        let dragging = self.quest_board_ui.right_pane_drag.is_some();
         div()
+            .id("qb-root")
+            .relative()
             .h_flex()
             .flex_1()
             .h_full()
             .min_w_0()
             .bg(theme.background)
+            .when(dragging, |el| {
+                el.cursor_col_resize()
+                    .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                        if let Some((start_x, start_w)) = this.quest_board_ui.right_pane_drag {
+                            let x = f32::from(ev.position.x);
+                            this.quest_board_ui.right_pane_width =
+                                clamp_right_pane_width(start_w + (start_x - x));
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.quest_board_ui.right_pane_drag = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.quest_board_ui.right_pane_drag = None;
+                            cx.notify();
+                        }),
+                    )
+            })
             .child(left_rail)
             .child(main_area)
-            .when_some(right_leader_pane, |el, pane| el.child(pane))
+            .when_some(right_pane, |el, pane| el.child(pane))
     }
 
-    /// Collapsible right-hand Party Leader live chat pane (Reference Layout #1).
-    /// Allows users to read Party Leader updates and converse with the Leader without leaving
-    /// the Quest Board, or collapse it to maximize horizontal space.
-    fn render_quest_leader_side_pane(
+    /// `(width, as_overlay)` of the right pane for the current window (see
+    /// [`super::responsive::right_pane_layout`]).
+    pub(super) fn board_right_pane_layout(&self) -> (f32, bool) {
+        super::responsive::right_pane_layout(
+            self.quest_board_ui.right_pane_width,
+            RIGHT_PANE_MIN_WIDTH,
+            self.viewport_width,
+            self.board_rail_width(),
+        )
+    }
+
+    /// Selects a task card / DAG node (toggles off when already selected). Selecting opens
+    /// the right pane on its "詳細 / Details" tab.
+    pub(super) fn select_board_task(&mut self, planned_id: &str) {
+        let ui = &mut self.quest_board_ui;
+        if ui.selected_task_id.as_deref() == Some(planned_id) {
+            ui.selected_task_id = None;
+        } else {
+            ui.selected_task_id = Some(planned_id.to_string());
+            ui.right_tab = BoardRightTab::Inspector;
+            ui.right_pane_open = true;
+        }
+    }
+
+    /// Opens the Leader tab and focuses its composer (Leader instructions).
+    pub(super) fn focus_board_leader_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quest_board_ui.right_pane_open = true;
+        self.quest_board_ui.right_tab = BoardRightTab::Leader;
+        self.quest_board_ui
+            .leader_chat_input
+            .update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Opens the member instruction composer in the Inspector tab (task optional).
+    pub(super) fn open_board_member_instruction(
+        &mut self,
+        member_id: String,
+        task_runtime_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ui = &mut self.quest_board_ui;
+        ui.instruction_target = Some(Some(member_id));
+        ui.instruction_task_id = task_runtime_id;
+        ui.right_pane_open = true;
+        ui.right_tab = BoardRightTab::Inspector;
+        ui.instruction_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    /// Right pane: `[詳細 (Inspector)] [Leader]` tabs, collapsible, drag-resizable (the
+    /// width is kept while collapsed).
+    fn render_board_right_pane(
+        &self,
+        quest: &Quest,
+        board_tasks: &[BoardTaskItem],
+        theme: &Theme,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tab = self.quest_board_ui.right_tab;
+        let open_questions = self
+            .quest_board_ui
+            .questions
+            .iter()
+            .filter(|q| q.status == QuestQuestionStatus::Open)
+            .count();
+        let leader_running = quest
+            .leader_session_id
+            .as_deref()
+            .is_some_and(|sid| self.is_session_running(sid));
+        let tab_button = |id: &'static str, this_tab: BoardRightTab, label: String| {
+            let active = tab == this_tab;
+            div()
+                .border_b_2()
+                .border_color(if active {
+                    Hsla::from(accent_indicator())
+                } else {
+                    gpui::transparent_black()
+                })
+                .child(
+                    Button::new(id)
+                        .xsmall()
+                        .ghost()
+                        .when(active, |b| {
+                            b.text_color(accent_text()).font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!active, |b| b.text_color(theme.muted_foreground))
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.quest_board_ui.right_tab = this_tab;
+                            cx.notify();
+                        })),
+                )
+        };
+        let leader_label = {
+            let mut l = "Leader".to_string();
+            if leader_running {
+                l.push_str(" •");
+            }
+            if open_questions > 0 {
+                l.push_str(&format!(" ({open_questions})"));
+            }
+            l
+        };
+
+        let q_pid_full = quest.project_id.clone();
+        let q_id_full = quest.id.clone();
+        let q_sid_full = quest.leader_session_id.clone();
+        let header = div()
+            .h_flex()
+            .flex_shrink_0()
+            .items_end()
+            .justify_between()
+            .gap_1()
+            .px_2()
+            .h(px(super::quest::QUEST_STRIP_HEIGHT))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .h_flex()
+                    .items_end()
+                    .gap_1()
+                    .child(tab_button(
+                        "qb-right-tab-inspector",
+                        BoardRightTab::Inspector,
+                        t(lang, "詳細", "Details").to_string(),
+                    ))
+                    .child(tab_button(
+                        "qb-right-tab-leader",
+                        BoardRightTab::Leader,
+                        leader_label,
+                    )),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .self_center()
+                    .gap_0p5()
+                    .when(tab == BoardRightTab::Leader, |el| {
+                        el.child(
+                            Button::new("qb-leader-pane-full-chat")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ExternalLink)
+                                .tooltip(t(lang, "フルチャットを開く", "Open full chat"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_quest_session_from_board(
+                                        &q_pid_full,
+                                        &q_id_full,
+                                        q_sid_full.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("qb-right-pane-collapse")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::PanelRightClose)
+                            .tooltip(t(lang, "右ペインを折りたたむ", "Collapse right pane"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quest_board_ui.right_pane_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let body: AnyElement = match tab {
+            BoardRightTab::Inspector => self
+                .render_board_inspector_tab(quest, board_tasks, theme, lang, cx)
+                .into_any_element(),
+            BoardRightTab::Leader => self
+                .render_board_leader_tab(quest, theme, lang, cx)
+                .into_any_element(),
+        };
+
+        let (width, overlay) = self.board_right_pane_layout();
+        let resize_handle = div()
+            .id("qb-right-pane-resize")
+            .absolute()
+            .left(px(-3.0))
+            .top_0()
+            .bottom_0()
+            .w(px(6.0))
+            .cursor_col_resize()
+            .hover(|s| s.bg(accent().opacity(0.35)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    this.quest_board_ui.right_pane_drag =
+                        Some((f32::from(ev.position.x), this.quest_board_ui.right_pane_width));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+
+        div()
+            .relative()
+            .v_flex()
+            .w(px(width))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme.background)
+            .border_l_1()
+            .border_color(theme.border)
+            // Too narrow to dock beside the body: float over it as a drawer.
+            .when(overlay, |el| {
+                el.absolute().top_0().bottom_0().right_0().occlude().shadow_lg()
+            })
+            .child(header)
+            .child(body)
+            .child(resize_handle)
+    }
+
+    /// "詳細" tab: member instruction composer (when open) + the selected task inspector.
+    fn render_board_inspector_tab(
+        &self,
+        quest: &Quest,
+        board_tasks: &[BoardTaskItem],
+        theme: &Theme,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let run = self.quest_board_ui.latest_run.as_ref();
+        let selected = self
+            .quest_board_ui
+            .selected_task_id
+            .as_deref()
+            .and_then(|pid| board_tasks.iter().find(|t| t.planned_id == pid));
+        let composer = self.render_board_instruction_composer(quest, run, theme, lang, cx);
+        div()
+            .id("qb-inspector-scroll")
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .p_3()
+            .overflow_y_scroll()
+            .when_some(composer, |el, c| el.child(c))
+            .when_some(selected, |el, task| {
+                el.child(self.render_selected_task_inspector(quest, task, theme, lang, cx))
+            })
+            .when(selected.is_none(), |el| {
+                el.child(
+                    div()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_caption(theme.muted_foreground)
+                        .child(t(
+                            lang,
+                            "カンバンのカードや DAG のノードを選ぶと、ここに詳細と操作（再試行・中止・指示など）が表示されます。",
+                            "Select a Kanban card or DAG node to see its details and actions (retry, cancel, instruct…) here.",
+                        )),
+                )
+            })
+    }
+
+    /// "Leader" tab: open Leader questions (answerable here) + the Party Leader side chat.
+    fn render_board_leader_tab(
         &self,
         quest: &Quest,
         theme: &Theme,
@@ -1816,305 +2305,307 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let leader_sid = quest.leader_session_id.clone();
+        let leader_session = self
+            .quest_board_ui
+            .leader_session
+            .as_ref()
+            .filter(|s| Some(&s.id) == leader_sid.as_ref())
+            .map(|cached| {
+                // Prefer the live in-memory copy (status / model changes).
+                self.sessions
+                    .iter()
+                    .find(|s| s.id == cached.id)
+                    .cloned()
+                    .unwrap_or_else(|| cached.clone())
+            });
         let leader_running = leader_sid
             .as_deref()
             .is_some_and(|sid| self.is_session_running(sid));
-        let leader_session_meta = leader_sid
-            .as_deref()
-            .and_then(|sid| self.sessions.iter().find(|s| s.id == sid));
-        let provider_label = leader_session_meta
-            .map(|s| {
-                let p = self
-                    .config
-                    .find_provider(&s.provider_id)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or(s.provider_id.as_str());
-                match s.model.as_deref() {
-                    Some(m) if !m.is_empty() => format!("{p} · {m}"),
-                    _ => p.to_string(),
-                }
-            })
-            .unwrap_or_else(|| "Party Leader".to_string());
-        let status_label = if leader_running {
-            t(lang, "応答中", "Working")
-        } else if quest.status == QuestStatus::Running {
-            t(lang, "監視中", "Monitoring")
-        } else {
-            t(lang, "待機中", "Ready")
+
+        let open_questions: Vec<&QuestQuestion> = self
+            .quest_board_ui
+            .questions
+            .iter()
+            .filter(|q| q.status == QuestQuestionStatus::Open)
+            .collect();
+        let questions = (!open_questions.is_empty()).then(|| {
+            let mut card = div()
+                .id("qb-leader-questions")
+                .v_flex()
+                .flex_shrink_0()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .gap_1p5()
+                .px_3()
+                .py_2()
+                .bg(status_surface(status_amber()))
+                .border_b_1()
+                .border_color(status_border(status_amber()))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.foreground)
+                        .child(icon_label(
+                            LucideIcon::CircleQuestionMark,
+                            format!(
+                                "{} ({})",
+                                t(lang, "未回答の確認事項", "Open Questions"),
+                                open_questions.len()
+                            ),
+                        )),
+                );
+            for (idx, q) in open_questions.iter().enumerate() {
+                let is_answering =
+                    self.quest_board_ui.answering_question_id.as_deref() == Some(q.id.as_str());
+                card = card.child(self.render_question_row(
+                    "qb-q",
+                    idx,
+                    q,
+                    is_answering,
+                    &self.quest_board_ui.question_answer_input,
+                    true,
+                    cx,
+                ));
+            }
+            card
+        });
+
+        let pane = div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .when_some(questions, |el, q| el.child(q));
+
+        let Some(session) = leader_session else {
+            return pane.child(
+                div().p_3().child(board_empty_card(
+                    t(lang, "Party Leader 未割り当て", "No Party Leader"),
+                    t(
+                        lang,
+                        "このクエストには Party Leader セッションがまだありません。",
+                        "This Quest has no Party Leader session yet.",
+                    ),
+                    theme,
+                )),
+            );
         };
 
-        let live_text = leader_sid
-            .as_deref()
-            .and_then(|sid| self.live_drafts.get(sid))
-            .map(|d| d.content.clone())
-            .filter(|s| !s.trim().is_empty());
+        // Feed: stored messages + one trailing item (live reply, cards).
+        let item_count = self.quest_board_ui.leader_messages.len() + 1;
+        {
+            let mut synced = self.quest_board_ui.leader_feed_synced.borrow_mut();
+            let feed = &self.quest_board_ui.leader_feed;
+            if synced.0.as_deref() != Some(session.id.as_str()) {
+                feed.reset(item_count);
+                feed.set_follow_mode(gpui::FollowMode::Tail);
+            } else if synced.1 != item_count {
+                let old = synced.1;
+                if item_count > old && old > 0 {
+                    // New messages replace the old tail item and append.
+                    feed.splice(old - 1..old, item_count - old + 1);
+                } else {
+                    feed.reset(item_count);
+                }
+            } else {
+                // The live reply grows in place.
+                feed.remeasure_items(item_count - 1..item_count);
+            }
+            *synced = (Some(session.id.clone()), item_count);
+        }
 
-        let q_pid_full = quest.project_id.clone();
-        let q_id_full = quest.id.clone();
-        let q_sid_full = leader_sid.clone();
-        let q_id_send = quest.id.clone();
-        let q_pid_send = quest.project_id.clone();
-        let q_sid_send = leader_sid.clone();
+        let empty_hint = self.quest_board_ui.leader_messages.is_empty()
+            && !self.live_drafts.contains_key(&session.id);
+        let feed = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(empty_hint, |el| {
+                el.child(
+                    div().p_3().child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.0))
+                            .bg(theme.sidebar)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_caption(theme.muted_foreground)
+                            .child(t(
+                                lang,
+                                "Party Leader との対話履歴がここに表示されます。下の入力欄から追加指示や方針を送れます。",
+                                "Party Leader conversation appears here. Send instructions or guidance below.",
+                            )),
+                    ),
+                )
+            })
+            .when(!empty_hint, |el| {
+                let sid = session.id.clone();
+                el.child(
+                    gpui::list(
+                        self.quest_board_ui.leader_feed.clone(),
+                        cx.processor(move |this, ix: usize, _window, cx| {
+                            this.render_leader_feed_item(ix, &sid, cx)
+                        }),
+                    )
+                    .size_full(),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        gpui_component::scroll::Scrollbar::new(&self.quest_board_ui.leader_feed)
+                            .id("qb-leader-feed-scrollbar")
+                            .axis(gpui_component::scroll::ScrollbarAxis::Vertical)
+                            .viewport_from_layout(),
+                    ),
+                )
+            });
 
-        div()
-            .v_flex()
-            .w(px(330.0))
-            .min_w(px(280.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(theme.sidebar)
-            .border_l_1()
-            .border_color(theme.border)
-            // Pane Header
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme.foreground)
-                                                    .child("Party Leader"),
-                                            )
-                                            .child({
-                                                let tip = super::quest::party_leader_read_only_tooltip(lang)
-                                                    .to_string();
-                                                div()
-                                                    .id("qb-leader-readonly-badge")
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(theme.info.opacity(0.14))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.info)
-                                                    .tooltip(move |window, cx| {
-                                                        gpui_component::tooltip::Tooltip::new(
-                                                            tip.clone(),
-                                                        )
-                                                        .build(window, cx)
-                                                    })
-                                                    .child(format!(
-                                                        "🔒 {}",
-                                                        super::quest::party_leader_read_only_badge_label(lang)
-                                                    ))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if leader_running {
-                                                Hsla::from(accent_text())
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .truncate()
-                                            .child(format!("{provider_label} · {status_label}")),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("qb-leader-pane-full-chat")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("↗")
-                                    .tooltip(t(lang, "フルチャットを開く", "Open full chat"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_quest_session_from_board(
-                                            &q_pid_full,
-                                            &q_id_full,
-                                            q_sid_full.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("qb-leader-pane-collapse")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("⟩")
-                                    .tooltip(t(
-                                        lang,
-                                        "Party Leader パネルを折りたたむ",
-                                        "Collapse Party Leader pane",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.quest_board_ui.leader_pane_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            // Scrollable Leader Conversation Feed
-            .child(
-                div()
-                    .id("qb-leader-pane-messages")
-                    .v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .gap_2()
-                    .when(
-                        self.quest_board_ui.leader_messages.is_empty() && live_text.is_none(),
-                        |el| {
-                            el.child(
-                                div()
-                                    .p_3()
-                                    .rounded(px(8.0))
-                                    .bg(theme.background)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t(
-                                        lang,
-                                        "Party Leader との対話履歴がここに表示されます。下の入力欄から直接メッセージや方針を送れます。",
-                                        "Party Leader conversation appears here. Send guidance or questions below.",
-                                    )),
-                            )
-                        },
-                    )
-                    .children(self.quest_board_ui.leader_messages.iter().map(|m| {
-                        let is_user = m.role == same_core::MessageRole::User;
-                        let snippet: String = if m.content.chars().count() > 500 {
-                            format!("{}…", m.content.chars().take(500).collect::<String>())
-                        } else {
-                            m.content.clone()
-                        };
-                        div()
-                            .v_flex()
-                            .w_full()
-                            .when(is_user, |d| d.items_end())
-                            .when(!is_user, |d| d.items_start())
-                            .child(
-                                div()
-                                    .max_w(px(280.0))
-                                    .px_2p5()
-                                    .py_2()
-                                    .rounded(px(8.0))
-                                    .bg(if is_user {
-                                        Hsla::from(accent()).opacity(0.20)
-                                    } else {
-                                        theme.background
-                                    })
-                                    .border_1()
-                                    .border_color(if is_user {
-                                        Hsla::from(accent()).opacity(0.45)
-                                    } else {
-                                        theme.border
-                                    })
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child(snippet),
-                            )
-                    }))
-                    .when_some(live_text, |el, streaming| {
-                        let snippet: String = if streaming.chars().count() > 500 {
-                            format!("{}…", streaming.chars().take(500).collect::<String>())
-                        } else {
-                            streaming
-                        };
-                        el.child(
-                            div()
-                                .max_w(px(280.0))
-                                .px_2p5()
-                                .py_2()
-                                .rounded(px(8.0))
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(accent().opacity(0.6))
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(snippet),
-                        )
-                    }),
-            )
-            // Bottom Message Composer
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .p_2p5()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.quest_board_ui.leader_chat_input).small()),
-                    )
-                    .child(
-                        Button::new("qb-leader-pane-send")
-                            .small()
-                            .primary()
-                            .label("↑")
-                            .tooltip(t(lang, "Party Leader に送信", "Send to Party Leader"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let text = this
-                                    .quest_board_ui
-                                    .leader_chat_input
-                                    .read(cx)
-                                    .value()
-                                    .to_string();
-                                let trimmed = text.trim().to_string();
-                                if trimmed.is_empty() {
-                                    return;
-                                }
-                                let sent = this.send_additional_instruction_to_leader(
-                                    &q_id_send,
-                                    &trimmed,
-                                    cx,
-                                );
-                                if sent {
-                                    this.quest_board_ui.leader_chat_input.update(cx, |inp, cx| {
-                                        inp.set_value("", window, cx);
-                                    });
-                                    this.refresh_quest_board_state();
-                                    cx.notify();
-                                } else {
-                                    // Fallback: jump to Leader chat with the session selected.
-                                    this.open_quest_session_from_board(
-                                        &q_pid_send,
-                                        &q_id_send,
-                                        q_sid_send.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    ),
-            )
+        let target = super::chat_ui::ComposerTarget::BoardLeader {
+            quest_id: quest.id.clone(),
+        };
+        let bar = self.render_composer_bar(&session, leader_running, target, cx);
+        let composer = div().flex_shrink_0().px_2p5().pt_1().pb_2p5().child(
+            self.render_composer_card(
+                "qb-leader-composer-card",
+                super::chat_ui::ChatDensity::Compact,
+                None,
+                Textarea::new(&self.quest_board_ui.leader_chat_input)
+                    .appearance(false)
+                    .into_any_element(),
+                bar,
+                cx,
+            ),
+        );
+
+        pane.child(feed).child(composer)
+    }
+
+    /// One item of the side chat feed: a stored Leader message, or (last) the trailing
+    /// live reply / permission / question cards — the same renderers as the full chat.
+    fn render_leader_feed_item(
+        &mut self,
+        ix: usize,
+        leader_sid: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let wrap = |ix: usize, el: AnyElement| {
+            div()
+                .w_full()
+                .px_3()
+                .when(ix == 0, |d| d.pt_3())
+                .pb_2p5()
+                .child(el)
+                .into_any_element()
+        };
+        let compact = super::chat_ui::ChatDensity::Compact;
+        if let Some(msg) = self.quest_board_ui.leader_messages.get(ix).cloned() {
+            let el = self.render_message(ix, &msg, None, None, compact, cx);
+            return wrap(ix, el);
+        }
+        let Some(session) = self
+            .quest_board_ui
+            .leader_session
+            .as_ref()
+            .filter(|s| s.id == leader_sid)
+            .map(|cached| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.id == cached.id)
+                    .cloned()
+                    .unwrap_or_else(|| cached.clone())
+            })
+        else {
+            return div().into_any_element();
+        };
+        let last = self.quest_board_ui.leader_messages.last().cloned();
+        let tail = self
+            .render_chat_tail(ix, &session, last.as_ref(), compact, cx)
+            .into_any_element();
+        wrap(ix, tail)
+    }
+
+    pub(super) fn remeasure_leader_feed_item(&self, ix: usize) {
+        let feed = &self.quest_board_ui.leader_feed;
+        if ix < feed.item_count() {
+            feed.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    /// Enter / Ctrl+Enter in the side chat follows the same submit-key setting as the
+    /// full chat prompt.
+    pub(super) fn on_board_leader_input_event(
+        &mut self,
+        state: &Entity<TextareaState>,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            InputEvent::PressEnter { shift, .. } => {
+                let send = match self.config.submit_key {
+                    same_core::SubmitKey::Enter => !*shift,
+                    same_core::SubmitKey::ModEnter => window.modifiers().secondary(cx),
+                };
+                if send {
+                    if let Some(qid) = self.quest_board_ui.selected_quest_id.clone() {
+                        self.send_board_leader_chat(&qid, window, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            InputEvent::Change => {
+                let empty = state.read(cx).value().trim().is_empty();
+                if empty != self.quest_board_ui.leader_prompt_empty {
+                    self.quest_board_ui.leader_prompt_empty = empty;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Sends the side chat text to the Quest's Party Leader as an additional instruction
+    /// (sanitised and queued while the Leader is busy); falls back to the full chat.
+    pub(super) fn send_board_leader_chat(
+        &mut self,
+        quest_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self
+            .quest_board_ui
+            .leader_chat_input
+            .read(cx)
+            .value()
+            .to_string();
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let sent = self.send_additional_instruction_to_leader(quest_id, &trimmed, cx);
+        if sent {
+            self.quest_board_ui.leader_chat_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+            self.quest_board_ui.leader_prompt_empty = true;
+            self.refresh_quest_board_state();
+            cx.notify();
+        } else if let Some(quest) = self
+            .quest_board_ui
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .cloned()
+        {
+            // Fallback: jump to Leader chat with the session selected.
+            self.open_quest_session_from_board(
+                &quest.project_id,
+                &quest.id,
+                quest.leader_session_id.clone(),
+                window,
+                cx,
+            );
+        }
     }
 
     fn render_quest_board_rail(
@@ -2124,42 +2615,143 @@ impl SameAppView {
         lang: Language,
         cx: &mut Context<Self>,
     ) -> Div {
-        let back_button = Button::new("quest-board-back-to-chat")
+        let expanded = self.board_rail_expanded();
+        let digests = self.project_digests(viewing_project_id);
+        let rows = self.render_grouped_quest_rows(
+            super::nav::QuestRowSurface::BoardRail,
+            &digests,
+            self.quest_board_ui.selected_quest_id.as_deref(),
+            !expanded,
+            cx,
+        );
+        // Most recent regular (non-Quest) session of the selected project.
+        let recent_session = self
+            .sessions
+            .iter()
+            .find(|s| s.quest_id.is_none())
+            .map(|s| (s.id.clone(), self.session_title(s)));
+
+        let rail = div()
+            .v_flex()
+            .w(px(self.board_rail_width()))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border);
+
+        if !expanded {
+            return rail
+                .items_center()
+                .py_2()
+                .gap_1()
+                .child(self.rail_toggle_button("qb-rail-toggle", false, true, cx))
+                .child(
+                    Button::new("qb-rail-to-chat")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowLeft)
+                        .tooltip(t(lang, "チャットへ (Esc)", "To chat (Esc)"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_quest_board(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .when_some(recent_session, |el, (sid, title)| {
+                    el.child(
+                        Button::new("qb-rail-recent")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Bot)
+                            .tooltip(SharedString::from(match lang {
+                                Language::Ja => format!("直近のセッション: {title}"),
+                                Language::En => format!("Recent session: {title}"),
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_quest_board(window, cx);
+                                this.select_session(sid.clone(), window, cx);
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(div().w(px(28.0)).h(px(1.0)).my_1().bg(theme.border))
+                .child(
+                    div()
+                        .id("quest-board-rail-list")
+                        .v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .overflow_y_scroll()
+                        .children(rows),
+                );
+        }
+
+        let to_chat = Button::new("quest-board-back-to-chat")
             .ghost()
             .small()
-            .w_full()
-            .h(px(30.0))
-            .accessibility_label(t(lang, "チャットに戻る", "Back to chat"))
-            .tooltip(t(
-                lang,
-                "ワークスペースに戻る (Esc)",
-                "Back to workspace (Esc)",
-            ))
+            .flex_1()
+            .min_w_0()
+            .accessibility_label(t(lang, "チャットへ", "To chat"))
+            .tooltip(t(lang, "ワークスペースに戻る (Esc)", "Back to workspace (Esc)"))
             .child(
                 div()
                     .h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_center()
-                    .justify_start()
                     .gap_2()
-                    .child(t(lang, "← チャットに戻る", "← Back to chat")),
+                    .child(Icon::new(IconName::ArrowLeft).small())
+                    .child(div().truncate().child(t(lang, "チャットへ", "To chat"))),
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_quest_board(window, cx);
                 cx.notify();
             }));
 
-        div()
-            .v_flex()
-            .w(px(244.0))
-            .h_full()
-            .flex_shrink_0()
-            .bg(theme.sidebar)
-            .p_3()
-            .gap_3()
-            .border_r_1()
-            .border_color(theme.border)
-            .child(back_button)
+        rail.p_3()
+            .gap_2()
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(to_chat)
+                    .child(self.rail_toggle_button("qb-rail-toggle", true, true, cx)),
+            )
+            .when_some(recent_session, |el, (sid, title)| {
+                el.child(
+                    div()
+                        .id("qb-rail-recent")
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
+                        .child(Icon::new(IconName::Bot).xsmall())
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(t(
+                                lang,
+                                "直近の通常セッションを開く",
+                                "Open the most recent regular session",
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_quest_board(window, cx);
+                            this.select_session(sid.clone(), window, cx);
+                            cx.notify();
+                        })),
+                )
+            })
             .child(div().h(px(1.0)).bg(theme.border))
             .when(self.projects.len() > 1, |el| {
                 el.child(
@@ -2196,126 +2788,39 @@ impl SameAppView {
             })
             .child(
                 div()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "{} ({})",
+                        t(lang, "クエスト一覧", "QUESTS"),
+                        digests.len()
+                    )),
+            )
+            .child(
+                div()
+                    .id("quest-board-rail-list")
                     .v_flex()
                     .flex_1()
                     .min_h_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .px_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} ({})",
-                                        t(lang, "クエスト一覧", "QUESTS"),
-                                        self.quest_board_ui.quests.len()
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("quest-board-rail-list")
-                            .v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .gap_1()
-                            .overflow_y_scroll()
-                            .when(self.quest_board_ui.quests.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py_3()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(t(
-                                            lang,
-                                            "このプロジェクトにクエストはありません",
-                                            "No quests in this project",
-                                        )),
-                                )
-                            })
-                            .children(self.quest_board_ui.quests.iter().map(|q| {
-                                let selected = self.quest_board_ui.selected_quest_id.as_deref()
-                                    == Some(q.id.as_str());
-                                let s_color = quest_status_color(q.status, theme);
-                                let qid = q.id.clone();
-                                let has_parent = q.parent_quest_id.is_some();
-                                div()
-                                    .id(SharedString::from(format!("qb-quest-row-{}", q.id)))
-                                    .v_flex()
-                                    .gap_0p5()
-                                    .px_2()
-                                    .py_1p5()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if selected {
-                                        Hsla::from(accent()).opacity(0.6)
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .bg(if selected {
-                                        theme.background
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(theme.background.opacity(0.7)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.quest_board_ui.selected_quest_id = Some(qid.clone());
-                                        this.quest_board_ui.selected_task_id = None;
-                                        this.quest_board_ui.overlay = QuestBoardOverlay::None;
-                                        this.quest_board_ui.instruction_target = None;
-                                        this.quest_board_ui.editing_member_model_id = None;
-                                        this.quest_board_ui.answering_question_id = None;
-                                        this.refresh_quest_board_state();
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
-                                                    .rounded_full()
-                                                    .flex_shrink_0()
-                                                    .bg(s_color),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(if selected {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(theme.foreground)
-                                                    .truncate()
-                                                    .child(if has_parent {
-                                                        format!("↳ {}", q.title)
-                                                    } else {
-                                                        q.title.clone()
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_3()
-                                            .text_xs()
-                                            .text_color(s_color)
-                                            .truncate()
-                                            .child(quest_status_badge_label(q.status, lang)),
-                                    )
-                            })),
-                    ),
+                    .gap_0p5()
+                    .overflow_y_scroll()
+                    .when(digests.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_3()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(t(
+                                    lang,
+                                    "このプロジェクトにクエストはありません",
+                                    "No quests in this project",
+                                )),
+                        )
+                    })
+                    .children(rows),
             )
     }
 
@@ -2365,12 +2870,12 @@ impl SameAppView {
     fn render_quest_board_main(
         &self,
         quest: &Quest,
+        board_tasks: &[BoardTaskItem],
         theme: &Theme,
         lang: Language,
         cx: &mut Context<Self>,
     ) -> Div {
-        let board_tasks = self.build_board_tasks();
-        let dag_layers = compute_dag_layers(&board_tasks);
+        let dag_layers = compute_dag_layers(board_tasks);
         let run = self.quest_board_ui.latest_run.as_ref();
         let artifacts = collect_board_artifacts(
             &self.quest_board_ui.run_tasks,
@@ -2391,23 +2896,7 @@ impl SameAppView {
             &self.quest_board_ui.questions,
             lang,
         );
-        let priority = compute_quest_priority_summary(
-            quest,
-            &self.quest_board_ui.questions,
-            self.quest_board_ui.latest_plan.as_ref(),
-        );
-
         let total_tasks = board_tasks.len();
-        let completed_tasks = board_tasks
-            .iter()
-            .filter(|t| t.status == Some(QuestTaskStatus::Completed))
-            .count();
-        let progress_ratio = if total_tasks > 0 {
-            (completed_tasks as f32 / total_tasks as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
         let member_count = if !self.quest_board_ui.run_members.is_empty() {
             self.quest_board_ui.run_members.len()
         } else {
@@ -2417,12 +2906,163 @@ impl SameAppView {
                 .map(|p| p.party_members.len())
                 .unwrap_or(0)
         };
+        let any_quest_session_running = self.quest_has_running_session(&quest.id);
 
-        let status_color = quest_status_color(quest.status, theme);
-        let any_quest_session_running = self
-            .sessions
+        let header = self.render_board_header(quest, board_tasks, any_quest_session_running, theme, lang, cx);
+        let inbox_strip = self.render_board_inbox_strip(quest, run, any_quest_session_running, cx);
+
+        // View tab bar
+        let tab_bar = div()
+            .h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_5()
+            .pt_1()
+            .bg(theme.background)
+            .border_b_1()
+            .border_color(theme.border)
+            .children(QuestBoardTab::ALL.into_iter().map(|tab| {
+                let active = self.quest_board_ui.active_tab == tab;
+                let count_badge = match tab {
+                    QuestBoardTab::Kanban => Some(total_tasks),
+                    QuestBoardTab::Dag => None,
+                    QuestBoardTab::Timeline => Some(timeline_entries.len()),
+                    QuestBoardTab::Artifacts => Some(artifacts.len()),
+                    QuestBoardTab::PartyQuota => Some(member_count),
+                };
+                let label = match count_badge {
+                    Some(n) => format!("{} ({n})", tab.label(lang)),
+                    None => tab.label(lang).to_string(),
+                };
+                // Underline style on a wrapper so the button's hover border cannot override it.
+                div()
+                    .border_b_2()
+                    .border_color(if active {
+                        Hsla::from(accent_indicator())
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .pb_0p5()
+                    .child(
+                        Button::new(SharedString::from(format!("qb-tab-{}", tab.id_suffix())))
+                            .small()
+                            .ghost()
+                            .when(active, |b| {
+                                b.text_color(accent_text()).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!active, |b| b.text_color(theme.muted_foreground))
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.quest_board_ui.active_tab = tab;
+                                if tab == QuestBoardTab::PartyQuota {
+                                    this.refresh_quotas(QUOTA_REFRESH_SOON, None);
+                                    this.refresh_stats(QUOTA_REFRESH_SOON);
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }));
+
+        let body: AnyElement = match self.quest_board_ui.active_tab {
+            QuestBoardTab::Kanban => self
+                .render_board_kanban(quest, board_tasks, theme, lang, cx)
+                .into_any_element(),
+            QuestBoardTab::Dag => self
+                .render_board_dag(quest, &dag_layers, theme, lang, cx)
+                .into_any_element(),
+            QuestBoardTab::Timeline => self
+                .render_board_timeline(quest, &timeline_entries, theme, lang, cx)
+                .into_any_element(),
+            QuestBoardTab::Artifacts => self
+                .render_board_artifacts(quest, &artifacts, theme, lang, cx)
+                .into_any_element(),
+            QuestBoardTab::PartyQuota => self
+                .render_board_party_quota(quest, board_tasks, theme, lang, cx)
+                .into_any_element(),
+        };
+
+        let confirm_banner = self.render_quest_confirm_banner(&quest.id, cx);
+        div()
+            .v_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .bg(theme.background)
+            .child(header)
+            .when_some(confirm_banner, |el, b| el.child(b))
+            .when_some(inbox_strip, |el, b| el.child(b))
+            .child(tab_bar)
+            .child(body)
+    }
+
+    /// Fixed two-row header.
+    /// Row 1: Quest name · status · lineage · breadcrumb stepper · refresh / right-pane toggle.
+    /// Row 2: TASKS progress bar · stuck count · elapsed time · one primary button · ⋯.
+    fn render_board_header(
+        &self,
+        quest: &Quest,
+        board_tasks: &[BoardTaskItem],
+        busy: bool,
+        theme: &Theme,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let run = self.quest_board_ui.latest_run.as_ref();
+        let total = board_tasks.len();
+        let done = board_tasks
             .iter()
-            .any(|s| s.quest_id.as_deref() == Some(quest.id.as_str()) && self.is_session_running(&s.id));
+            .filter(|t| t.status == Some(QuestTaskStatus::Completed))
+            .count();
+        let stuck = board_tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    Some(
+                        QuestTaskStatus::Blocked
+                            | QuestTaskStatus::Failed
+                            | QuestTaskStatus::Interrupted
+                    )
+                )
+            })
+            .count();
+        let ratio = if total > 0 {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let status_color = quest_status_color(quest.status, theme);
+
+        // Plan / run / lineage details live in the status chip tooltip.
+        let mut status_tip = vec![quest_status_badge_label(quest.status, lang).to_string()];
+        if let Some(plan) = self.quest_board_ui.latest_plan.as_ref() {
+            status_tip.push(format!("Plan v{} [{}]", plan.revision, plan.status.as_str()));
+        }
+        if let Some(r) = run {
+            let base = r
+                .base_commit
+                .as_deref()
+                .map(|c| format!(" · {}", &c[..c.len().min(7)]))
+                .unwrap_or_default();
+            status_tip.push(format!("Run [{}]{base}", r.status.as_str()));
+        }
+        let child_quest_count = self
+            .quest_board_ui
+            .quests
+            .iter()
+            .filter(|q| q.parent_quest_id.as_deref() == Some(quest.id.as_str()))
+            .count();
+        if child_quest_count > 0 {
+            status_tip.push(match lang {
+                Language::Ja => format!("派生クエスト {child_quest_count} 件"),
+                Language::En => format!("{child_quest_count} follow-up Quest(s)"),
+            });
+        }
+        if !quest.goal.trim().is_empty() {
+            status_tip.push(format!("{}: {}", t(lang, "目的", "Objective"), quest.goal));
+        }
+        let status_tip = SharedString::from(status_tip.join("\n"));
 
         let parent_quest_info: Option<(String, String)> =
             quest.parent_quest_id.as_deref().and_then(|parent_id| {
@@ -2432,1607 +3072,383 @@ impl SameAppView {
                     .find(|q| q.id == parent_id)
                     .map(|q| (q.id.clone(), q.title.clone()))
             });
-        let child_quest_count = self
-            .quest_board_ui
-            .quests
-            .iter()
-            .filter(|q| q.parent_quest_id.as_deref() == Some(quest.id.as_str()))
-            .count();
 
-        let q_pid_chat = quest.project_id.clone();
-        let q_id_chat = quest.id.clone();
-        let q_leader_sid = quest.leader_session_id.clone();
-        let q_id_inherit = quest.id.clone();
-        let is_extracting_memory = self
-            .quest_ui
-            .consolidating_quest_ids
-            .contains(&quest.id);
+        let bp = self.breakpoint();
+        // Auxiliary row-1 actions in priority order; the ones that do not fit fold into ⋯.
+        let aux_count = 1 + usize::from(parent_quest_info.is_some());
+        let (aux_inline, aux_folded) = super::responsive::split_aux_actions(aux_count, bp);
+        let show_refresh_inline = aux_inline >= 1;
+        let show_parent_inline = aux_inline >= 2;
+        let active_stage = quest_stage_index(quest.status);
+        let stages = [
+            t(lang, "目的整理", "Clarify"),
+            t(lang, "編成", "Plan"),
+            t(lang, "実行", "Run"),
+            t(lang, "報告", "Report"),
+        ];
+        let mut stepper = div().h_flex().flex_shrink_0().items_center().gap_1();
+        for (idx, label) in stages.into_iter().enumerate() {
+            if idx > 0 {
+                stepper = stepper.child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                );
+            }
+            let is_current = idx == active_stage;
+            let is_done = idx < active_stage;
+            // Medium windows keep only the current stage label (the rest stay as ticks).
+            let label = if bp == super::responsive::Breakpoint::Wide || is_current {
+                label
+            } else {
+                ""
+            };
+            stepper = stepper.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .px_1p5()
+                    .rounded_sm()
+                    .when(is_current, |el| el.bg(status_surface(accent())))
+                    .text_xs()
+                    .font_weight(if is_current {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_current {
+                        Hsla::from(accent_text())
+                    } else if is_done {
+                        Hsla::from(status_green())
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .when(is_done, |el| el.child(Icon::new(IconName::Check).xsmall()))
+                    .child(label),
+            );
+        }
 
-        // Top Header Band
-        let header = div()
-            .v_flex()
+        let pane_open = self.quest_board_ui.right_pane_open;
+        let row1 = div()
+            .h_flex()
+            .h(px(BOARD_HEADER_ROW1_HEIGHT))
+            .items_center()
             .gap_2()
-            .px_5()
-            .py_3()
-            .bg(theme.sidebar)
-            .border_b_1()
-            .border_color(theme.border)
+            .overflow_hidden()
             .child(
                 div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.foreground)
-                                            .truncate()
-                                            .child(quest.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(status_color.opacity(0.16))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(status_color)
-                                            .child(quest_status_badge_label(quest.status, lang)),
-                                    )
-                                    .when_some(
-                                        self.quest_board_ui.latest_plan.as_ref(),
-                                        |el, plan| {
-                                            el.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(theme.background)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!(
-                                                        "Plan v{} [{}]",
-                                                        plan.revision,
-                                                        plan.status.as_str()
-                                                    )),
-                                            )
-                                        },
-                                    )
-                                    .when_some(run, |el, r| {
-                                        let base = r
-                                            .base_commit
-                                            .as_deref()
-                                            .map(|c| format!(" · {}", &c[..c.len().min(7)]))
-                                            .unwrap_or_default();
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("Run [{}]{base}", r.status.as_str())),
-                                        )
-                                    })
-                                    .when_some(parent_quest_info, |el, (parent_id, parent_title)| {
-                                        let fields_tag = if quest.inherited_fields.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" [{}]", quest.inherited_fields.join(", "))
-                                        };
-                                        el.child(
-                                            Button::new("qb-parent-lineage-btn")
-                                                .xsmall()
-                                                .ghost()
-                                                .label(format!(
-                                                    "↳ {}: {parent_title}{fields_tag}",
-                                                    t(lang, "継承元", "Inherited from")
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.quest_board_ui.selected_quest_id =
-                                                        Some(parent_id.clone());
-                                                    this.quest_board_ui.selected_task_id = None;
-                                                    this.refresh_quest_board_state();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .when(child_quest_count > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(theme.background)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(match lang {
-                                                    Language::Ja => {
-                                                        format!("派生 {child_quest_count}件")
-                                                    }
-                                                    Language::En => {
-                                                        format!("{child_quest_count} follow-up(s)")
-                                                    }
-                                                }),
-                                        )
-                                    }),
-                            )
-                            .when(!quest.goal.is_empty() || !quest.initial_request.is_empty(), |el| {
-                                let subtitle = if !quest.goal.is_empty() {
-                                    quest.goal.clone()
-                                } else {
-                                    quest.initial_request.clone()
-                                };
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .truncate()
-                                        .child(subtitle),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .flex_shrink_0()
-                            .when(
-                                quest.status == QuestStatus::Approved
-                                    && quest.approved_plan_id.is_some()
-                                    && run.is_none_or(|r| !r.status.is_active()),
-                                |el| {
-                                    let qid_start = quest.id.clone();
-                                    el.child(
-                                        Button::new("qb-start-run-btn")
-                                            .xsmall()
-                                            .primary()
-                                            .disabled(any_quest_session_running)
-                                            .label(t(lang, "▶ 実行開始", "▶ Start Quest"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_quest_execution(&qid_start, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when_some(
-                                run.filter(|r| r.status == QuestRunStatus::Running),
-                                |el, r| {
-                                    let rid = r.id.clone();
-                                    el.child(
-                                        Button::new("qb-pause-run-btn")
-                                            .xsmall()
-                                            .outline()
-                                            .label(t(lang, "⏸ 一時停止", "⏸ Pause"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.pause_quest_execution(&rid, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when(
-                                run.is_some_and(|r| r.status == QuestRunStatus::Pausing),
-                                |el| {
-                                    el.child(
-                                        Button::new("qb-pausing-run-btn")
-                                            .xsmall()
-                                            .outline()
-                                            .disabled(true)
-                                            .label(t(lang, "⏸ 停止中...", "⏸ Pausing...")),
-                                    )
-                                },
-                            )
-                            .when_some(
-                                run.filter(|r| r.status == QuestRunStatus::Paused),
-                                |el, r| {
-                                    let rid = r.id.clone();
-                                    el.child(
-                                        Button::new("qb-resume-run-btn")
-                                            .xsmall()
-                                            .primary()
-                                            .label(t(lang, "▶ 再開", "▶ Resume"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.resume_quest_execution(&rid, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when_some(
-                                run.filter(|r| {
-                                    matches!(
-                                        r.status,
-                                        QuestRunStatus::Running
-                                            | QuestRunStatus::Pausing
-                                            | QuestRunStatus::Paused
-                                            | QuestRunStatus::AwaitingCompletion
-                                    )
-                                }),
-                                |el, r| {
-                                    let rid_cancel = r.id.clone();
-                                    el.child(
-                                        Button::new("qb-cancel-run-btn")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(t(lang, "✕ 実行中止", "✕ Cancel Run"))
-                                            .tooltip(t(
-                                                lang,
-                                                "実行中のメンバーを停止してクエスト実行を中止します（Worktree は保持されます）",
-                                                "Stop active members and cancel this Quest run (worktrees are preserved)",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.cancel_quest_run_execution(
-                                                    &rid_cancel,
-                                                    None,
-                                                    cx,
-                                                );
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when(quest.status == QuestStatus::AwaitingCompletion, |el| {
-                                let qid_clear = quest.id.clone();
-                                el.child(
-                                    Button::new("qb-review-clear-btn")
-                                        .xsmall()
-                                        .primary()
-                                        .disabled(any_quest_session_running)
-                                        .label(t(lang, "✓ 完了確認…", "✓ Review & Clear…"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_quest_clear_confirmation(
-                                                &qid_clear, window, cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .when(
-                                quest.status == QuestStatus::Completed
-                                    && self.config.memory.is_project_enabled(&quest.project_id),
-                                |el| {
-                                    let qid_extract = quest.id.clone();
-                                    let pid_extract = quest.project_id.clone();
-                                    el.child(
-                                        Button::new("qb-extract-memory-btn")
-                                            .xsmall()
-                                            .outline()
-                                            .disabled(is_extracting_memory)
-                                            .label(if is_extracting_memory {
-                                                t(lang, "メモリー抽出中…", "Extracting…")
-                                            } else {
-                                                t(lang, "メモリー抽出", "Extract Memory")
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_quest_memory_consolidation(
-                                                    pid_extract.clone(),
-                                                    qid_extract.clone(),
-                                                    false,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                },
-                            )
-                            .child(
-                                Button::new("qb-inherit-quest-btn")
-                                    .xsmall()
-                                    .outline()
-                                    .label(t(lang, "継承して作成", "Inherit"))
-                                    .tooltip(t(
-                                        lang,
-                                        "このクエストから引き継ぐ項目を選択して新しいクエストを作成します",
-                                        "Create a new Quest by selectively inheriting context, artifacts, and decisions",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_quest_inherit_modal(&q_id_inherit, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("qb-toggle-leader-pane")
-                                    .xsmall()
-                                    .when(self.quest_board_ui.leader_pane_open, |b| b.primary())
-                                    .when(!self.quest_board_ui.leader_pane_open, |b| b.outline())
-                                    .label(if self.quest_board_ui.leader_pane_open {
-                                        "Leader ▸"
-                                    } else {
-                                        "Leader ◂"
-                                    })
-                                    .tooltip(t(
-                                        lang,
-                                        "右側の Party Leader 対話パネルを表示/折りたたみします",
-                                        "Show or collapse the right-hand Party Leader chat pane",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.quest_board_ui.leader_pane_open =
-                                            !this.quest_board_ui.leader_pane_open;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("qb-open-leader-chat")
-                                    .xsmall()
-                                    .outline()
-                                    .label(t(lang, "フルチャット", "Full Chat"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_quest_session_from_board(
-                                            &q_pid_chat,
-                                            &q_id_chat,
-                                            q_leader_sid.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("qb-refresh-btn")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::RefreshCw).small())
-                                    .tooltip(t(lang, "最新状態に更新", "Refresh"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_quest_board_state();
-                                        this.refresh_quotas(Duration::ZERO, None);
-                                        this.refresh_stats(Duration::ZERO);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    .min_w_0()
+                    .truncate()
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.foreground)
+                    .child(quest.title.clone()),
             )
-            // 4-step Quest Stage Stepper (Reference Layout #2: 目的整理 -> 編成 -> 実行 -> 報告)
-            .child({
-                let active_stage: usize = match quest.status {
-                    QuestStatus::Clarifying => 0,
-                    QuestStatus::Planning | QuestStatus::AwaitingApproval | QuestStatus::Approved => 1,
-                    QuestStatus::Running | QuestStatus::Paused | QuestStatus::Active => 2,
-                    QuestStatus::AwaitingCompletion
-                    | QuestStatus::Completed
-                    | QuestStatus::Archived => 3,
-                };
-                let stages = [
-                    t(lang, "1. 目的整理", "1. Clarify"),
-                    t(lang, "2. 編成", "2. Plan"),
-                    t(lang, "3. 実行", "3. Run"),
-                    t(lang, "4. 報告", "4. Report"),
-                ];
+            .child(
                 div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .children(stages.into_iter().enumerate().map(|(idx, label)| {
-                        let is_current = idx == active_stage;
-                        let is_done = idx < active_stage;
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(if is_current {
-                                Hsla::from(accent()).opacity(0.18)
-                            } else {
-                                theme.background
-                            })
-                            .border_1()
-                            .border_color(if is_current {
-                                Hsla::from(accent()).opacity(0.55)
-                            } else {
-                                theme.border
-                            })
-                            .text_xs()
-                            .font_weight(if is_current {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_current {
-                                Hsla::from(accent_text())
-                            } else if is_done {
-                                Hsla::from(status_green())
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(if is_done {
-                                format!("✓ {label}")
-                            } else {
-                                label.to_string()
-                            })
-                    }))
+                    .id("qb-header-status")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(status_surface(status_color))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(status_color)
+                    .child(quest_status_badge_label(quest.status, lang))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)
+                    }),
+            )
+            .when_some(
+                parent_quest_info.clone().filter(|_| show_parent_inline),
+                |el, (parent_id, parent_title)| {
+                el.child(
+                    div().min_w_0().max_w(px(220.0)).child(
+                        Button::new("qb-parent-lineage-btn")
+                            .xsmall()
+                            .ghost()
+                            .label(format!("↳ {parent_title}"))
+                            .tooltip(t(lang, "継承元クエストを開く", "Open the parent Quest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.quest_board_ui.selected_quest_id = Some(parent_id.clone());
+                                this.quest_board_ui.selected_task_id = None;
+                                this.refresh_quest_board_state();
+                                cx.notify();
+                            })),
+                    ),
+                )
+            },
+            )
+            .child(div().flex_1())
+            .when(!bp.is_compact(), |el| el.child(stepper))
+            .when(aux_folded > 0, |el| {
+                let view = cx.entity().downgrade();
+                let parent = parent_quest_info.clone().filter(|_| !show_parent_inline);
+                el.child(
+                    Button::new("qb-header-aux-more")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Ellipsis)
+                        .tooltip(super::quest::label_more_actions(lang))
+                        .dropdown_menu(move |menu, _, _| {
+                            let mut menu = menu;
+                            if let Some((parent_id, parent_title)) = parent.clone() {
+                                let v = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("↳ {parent_title}")).on_click(
+                                        move |_, _, cx| {
+                                            let _ = v.update(cx, |this, cx| {
+                                                this.quest_board_ui.selected_quest_id =
+                                                    Some(parent_id.clone());
+                                                this.quest_board_ui.selected_task_id = None;
+                                                this.refresh_quest_board_state();
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            if !show_refresh_inline {
+                                let v = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(t(lang, "最新状態に更新", "Refresh"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = v.update(cx, |this, cx| {
+                                                this.refresh_quest_board_state();
+                                                this.refresh_quotas(Duration::ZERO, None);
+                                                this.refresh_stats(Duration::ZERO);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
             })
-            // Compact task progress bar (Reference Layout #1: "TASKS  2 / 6 completed")
-            .when(total_tasks > 0, |el| {
+            .when(show_refresh_inline, |el| el.child(
+                Button::new("qb-refresh-btn")
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::RefreshCw).small())
+                    .tooltip(t(lang, "最新状態に更新", "Refresh"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_quest_board_state();
+                        this.refresh_quotas(Duration::ZERO, None);
+                        this.refresh_stats(Duration::ZERO);
+                        cx.notify();
+                    })),
+            ))
+            .child(
+                Button::new("qb-toggle-right-pane")
+                    .xsmall()
+                    .ghost()
+                    .icon(if pane_open {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRightOpen
+                    })
+                    .tooltip(t(
+                        lang,
+                        "右ペイン（詳細 / Leader）を表示・折りたたみ",
+                        "Show or collapse the right pane (Details / Leader)",
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quest_board_ui.right_pane_open = !this.quest_board_ui.right_pane_open;
+                        cx.notify();
+                    })),
+            );
+
+        let elapsed = run.map(|r| {
+            let end = r.finished_at.unwrap_or_else(Utc::now);
+            fmt_elapsed_duration((end - r.started_at).num_seconds().max(0), lang)
+        });
+        let row2 = div()
+            .h_flex()
+            .h(px(BOARD_HEADER_ROW2_HEIGHT))
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(t(lang, "タスク", "TASKS")),
+            )
+            .when(total > 0, |el| {
                 el.child(
                     div()
-                        .v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.muted_foreground)
-                                        .child("TASKS"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(match lang {
-                                            Language::Ja => {
-                                                format!("{completed_tasks} / {total_tasks} 完了")
-                                            }
-                                            Language::En => {
-                                                format!("{completed_tasks} / {total_tasks} completed")
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(5.0))
-                                .rounded_full()
-                                .bg(theme.border)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(progress_ratio))
-                                        .bg(if completed_tasks == total_tasks {
-                                            status_green()
-                                        } else {
-                                            accent()
-                                        }),
-                                ),
-                        ),
+                        .w(px(if bp.is_compact() { 72.0 } else { 160.0 }))
+                        .flex_shrink_0()
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(theme.border)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(ratio)).bg(if done == total {
+                            status_green()
+                        } else {
+                            accent()
+                        })),
                 )
-            });
-
-        // Operational Banners (Startup Recovery / QuotaExceeded / Completed Memory / Priority Approvals & Questions)
-        let recovery_banners = self.render_board_operational_banners(
-            quest,
-            run,
-            &priority,
-            any_quest_session_running,
-            theme,
-            lang,
-            cx,
-        );
-
-        // Global Inline Instruction Composer (when open from any tab)
-        let instruction_bar = self.render_board_instruction_composer(quest, run, theme, lang, cx);
-
-        // 5-View Tab Bar
-        let tab_bar = div()
-            .h_flex()
-            .items_center()
-            .gap_1()
-            .px_5()
-            .py_2()
-            .bg(theme.background)
-            .border_b_1()
-            .border_color(theme.border)
-            .children(QuestBoardTab::ALL.into_iter().map(|tab| {
-                let active = self.quest_board_ui.active_tab == tab;
-                let count_badge = match tab {
-                    QuestBoardTab::Kanban => Some(total_tasks),
-                    QuestBoardTab::Dag => Some(dag_layers.len()),
-                    QuestBoardTab::Timeline => Some(timeline_entries.len()),
-                    QuestBoardTab::Artifacts => Some(artifacts.len()),
-                    QuestBoardTab::PartyQuota => Some(member_count),
-                };
-                let label = match count_badge {
-                    Some(n) => format!("{} ({n})", tab.label(lang)),
-                    None => tab.label(lang).to_string(),
-                };
-                Button::new(SharedString::from(format!("qb-tab-{}", tab.id_suffix())))
-                    .small()
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.ghost())
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.quest_board_ui.active_tab = tab;
-                        if tab == QuestBoardTab::PartyQuota {
-                            this.refresh_quotas(QUOTA_REFRESH_SOON, None);
-                            this.refresh_stats(QUOTA_REFRESH_SOON);
-                        }
-                        cx.notify();
-                    }))
-            }));
-
-        // Active View Body
-        let body: AnyElement = match self.quest_board_ui.active_tab {
-            QuestBoardTab::Kanban => self
-                .render_board_kanban(quest, &board_tasks, theme, lang, cx)
-                .into_any_element(),
-            QuestBoardTab::Dag => self
-                .render_board_dag(quest, &dag_layers, &board_tasks, theme, lang, cx)
-                .into_any_element(),
-            QuestBoardTab::Timeline => self
-                .render_board_timeline(quest, &timeline_entries, theme, lang, cx)
-                .into_any_element(),
-            QuestBoardTab::Artifacts => self
-                .render_board_artifacts(quest, &artifacts, theme, lang, cx)
-                .into_any_element(),
-            QuestBoardTab::PartyQuota => self
-                .render_board_party_quota(quest, &board_tasks, theme, lang, cx)
-                .into_any_element(),
-        };
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(format!("{done} / {total}")),
+                )
+            })
+            .when(total == 0, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t(lang, "計画待ち", "No plan yet")),
+                )
+            })
+            .when(stuck > 0, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(status_red())
+                        .child(icon_label(
+                            IconName::TriangleAlert,
+                            format!("{} {stuck}", t(lang, "詰まり", "Stuck")),
+                        )),
+                )
+            })
+            .when_some(elapsed.filter(|_| !bp.is_compact()), |el, e| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(icon_label(LucideIcon::Clock, e)),
+                )
+            })
+            .child(div().flex_1())
+            .when_some(
+                primary_action_for(quest, run).filter(|a| a.shown_in_header()),
+                |el, action| {
+                    el.child(self.render_quest_primary_button(
+                        "qb-primary-action-btn",
+                        quest,
+                        run,
+                        action,
+                        busy,
+                        true,
+                        cx,
+                    ))
+                },
+            )
+            .child(self.render_quest_more_menu("qb-more-menu", quest, run, busy, true, cx));
 
         div()
             .v_flex()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .bg(theme.background)
-            .child(header)
-            .when_some(recovery_banners, |el, b| el.child(b))
-            .when_some(instruction_bar, |el, bar| el.child(bar))
-            .child(tab_bar)
-            .child(body)
+            .flex_shrink_0()
+            .when(bp.is_compact(), |d| d.px_3())
+            .when(!bp.is_compact(), |d| d.px_5())
+            .py_1()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(row1)
+            .child(row2)
     }
 
-    /// Operational & Priority Action Banners rendered directly beneath the Quest Board header:
-    /// - Startup Crash Recovery notice
-    /// - QuotaExceeded safe-pause guidance + quick recovery action
-    /// - Completed Quest summary & Project Memory consolidation / pending review CTA
-    /// - Priority actions: AwaitingCompletion CTA, Inline Open Questions, and Pending Plan / Member Proposal approval!
-    #[allow(clippy::too_many_arguments)]
-    fn render_board_operational_banners(
-        &self,
-        quest: &Quest,
-        run: Option<&QuestRun>,
-        priority: &super::quest::QuestPrioritySummary,
-        any_quest_session_running: bool,
-        theme: &Theme,
-        lang: Language,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let mut items: Vec<AnyElement> = Vec::new();
-
-        // 0. Escalated Permission Requests ("ユーザーの判断が必要です") & Leader Triage Status
-        let quest_session_ids: HashSet<&str> = self
-            .sessions
-            .iter()
-            .filter(|s| s.quest_id.as_deref() == Some(quest.id.as_str()))
-            .map(|s| s.id.as_str())
-            .collect();
-        let triaging_count = self
-            .quest_ui
-            .triaging_permissions
-            .values()
-            .filter(|p| quest_session_ids.contains(p.session_id.as_str()))
-            .count();
-        if triaging_count > 0 {
-            items.push(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_1p5()
-                    .bg(accent().opacity(0.08))
-                    .border_b_1()
-                    .border_color(accent().opacity(0.3))
-                    .text_xs()
-                    .text_color(accent_text())
-                    .child(match lang {
-                        Language::Ja => format!(
-                            "Party Leader がメンバーの権限要求（{triaging_count} 件）を一次確認中です…"
-                        ),
-                        Language::En => format!(
-                            "Party Leader is triaging {triaging_count} member permission request(s)…"
-                        ),
-                    })
-                    .into_any_element(),
-            );
-        }
-        for perm in self
-            .pending_permissions
-            .iter()
-            .filter(|p| quest_session_ids.contains(p.session_id.as_str()))
+    /// Opens the plan review overlay for `quest_id` (from the Board or the chat inbox).
+    pub(super) fn open_plan_review(&mut self, quest_id: &str) {
+        if self.active_view != MainView::QuestBoard
+            || self.quest_board_ui.selected_quest_id.as_deref() != Some(quest_id)
         {
-            let rid_allow = perm.request_id.clone();
-            let rid_deny = perm.request_id.clone();
-            let allow_opt = super::runtime::pick_permission_option_id(&perm.options, true);
-            let deny_opt = super::runtime::pick_permission_option_id(&perm.options, false);
-            let sid_open = perm.session_id.clone();
-            let pid_open = quest.project_id.clone();
-            let qid_open = quest.id.clone();
-            let session_title = self.session_title_by_id(&perm.session_id);
-            let desc_preview = if perm.description.chars().count() > 200 {
-                format!(
-                    "{}…",
-                    perm.description.chars().take(200).collect::<String>()
-                )
-            } else {
-                perm.description.clone()
-            };
-            items.push(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .bg(status_amber().opacity(0.14))
-                    .border_b_1()
-                    .border_color(status_amber().opacity(0.5))
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(status_amber())
-                                            .child(t(
-                                                lang,
-                                                "⚠ ユーザーの判断が必要です",
-                                                "⚠ User decision required",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("[{session_title}] {}", perm.title)),
-                                    ),
-                            )
-                            .when(!desc_preview.trim().is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(desc_preview),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .when_some(allow_opt, |el, opt_id| {
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "qb-perm-allow-{}",
-                                        perm.request_id
-                                    )))
-                                    .xsmall()
-                                    .primary()
-                                    .label(t(lang, "許可", "Allow"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.answer_permission(
-                                            &rid_allow,
-                                            Some(opt_id.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "qb-perm-deny-{}",
-                                    perm.request_id
-                                )))
-                                .xsmall()
-                                .outline()
-                                .label(t(lang, "拒否", "Deny"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.answer_permission(
-                                        &rid_deny,
-                                        deny_opt.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "qb-perm-jump-{}",
-                                    perm.request_id
-                                )))
-                                .xsmall()
-                                .ghost()
-                                .label("↗")
-                                .tooltip(t(lang, "セッションを開く", "Open session"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_quest_session_from_board(
-                                        &pid_open,
-                                        &qid_open,
-                                        Some(sid_open.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
+            self.open_quest_board(Some(quest_id.to_string()), None);
         }
-
-        // 1. Startup recovery banner
-        if let (Some(r), Some(ref rec_report)) = (run, &self.quest_ui.startup_recovery_report) {
-            if let Some(rec) = rec_report.recovered_runs.iter().find(|rr| rr.run_id == r.id) {
-                let interrupted_label = if rec.interrupted_planned_task_ids.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", rec.interrupted_planned_task_ids.join(", "))
-                };
-                let rid_resume = r.id.clone();
-                items.push(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_4()
-                        .py_2()
-                        .bg(status_amber().opacity(0.12))
-                        .border_b_1()
-                        .border_color(status_amber().opacity(0.4))
-                        .child(
-                            div()
-                                .text_xs()
-                                .flex_1()
-                                .text_color(theme.foreground)
-                                .child(match lang {
-                                    Language::Ja => format!(
-                                        "前回の未完了実行{interrupted_label}を安全に一時停止状態で復元しました。内容を確認してから再開できます。"
-                                    ),
-                                    Language::En => format!(
-                                        "Safely paused interrupted run{interrupted_label} on startup. Review and click Resume to continue."
-                                    ),
-                                }),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1()
-                                .when(r.status == QuestRunStatus::Paused, |el| {
-                                    el.child(
-                                        Button::new("qb-recovery-resume-btn")
-                                            .xsmall()
-                                            .primary()
-                                            .label(t(lang, "▶ 再開", "▶ Resume"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.resume_quest_execution(&rid_resume, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("qb-recovery-dismiss-btn")
-                                        .xsmall()
-                                        .ghost()
-                                        .label(t(lang, "閉じる", "Dismiss"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dismiss_startup_recovery_report(cx);
-                                        })),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-
-        // 2. QuotaExceeded safe-pause banner
-        if let Some(r) = run {
-            if let Some(guidance) = self.quest_ui.quota_pause_guidance.get(&r.id).cloned() {
-                let quota_failed_task_id = self
-                    .quest_board_ui
-                    .run_tasks
-                    .iter()
-                    .find(|t| t.failure_kind == Some(TaskFailureKind::QuotaExhausted))
-                    .map(|t| t.id.clone());
-                items.push(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px_4()
-                        .py_2()
-                        .bg(status_red().opacity(0.10))
-                        .border_b_1()
-                        .border_color(status_red().opacity(0.4))
-                        .child(
-                            div()
-                                .text_xs()
-                                .flex_1()
-                                .text_color(theme.foreground)
-                                .child(guidance),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .child(
-                                    Button::new("qb-quota-switch-provider-btn")
-                                        .xsmall()
-                                        .outline()
-                                        .label(t(lang, "モデル/プロバイダ変更", "Switch Provider"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.quest_board_ui.active_tab =
-                                                QuestBoardTab::PartyQuota;
-                                            this.refresh_quotas(Duration::ZERO, None);
-                                            cx.notify();
-                                        })),
-                                )
-                                .when_some(quota_failed_task_id, |el, tid| {
-                                    el.child(
-                                        Button::new("qb-quota-retry-task-btn")
-                                            .xsmall()
-                                            .primary()
-                                            .label(t(lang, "復旧して再試行", "Recover & Retry"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.retry_quest_task_execution(&tid, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                }),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-
-        // 3. Completed Quest & Memory Consolidation Banner
-        if quest.status == QuestStatus::Completed {
-            let pid_mem = quest.project_id.clone();
-            let qid_extract = quest.id.clone();
-            let qid_inherit = quest.id.clone();
-            let pid_extract = quest.project_id.clone();
-            let pending_mem = self.quest_board_ui.pending_memory_proposals_count;
-            let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
-            let is_extracting = self.quest_ui.consolidating_quest_ids.contains(&quest.id);
-            let summary_preview = run
-                .and_then(|r| {
-                    r.completion_report
-                        .as_ref()
-                        .map(|rep| rep.summary.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .or(r.leader_summary.as_deref())
-                })
-                .map(str::to_string);
-
-            items.push(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .bg(status_green().opacity(0.08))
-                    .border_b_1()
-                    .border_color(status_green().opacity(0.35))
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_0p5()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(status_green())
-                                    .child(t(
-                                        lang,
-                                        "✓ クエスト完了済み — 知識のメモリー還元・後継クエスト作成が可能です",
-                                        "✓ Quest Completed — Review extracted memory proposals or create a follow-up Quest",
-                                    )),
-                            )
-                            .when_some(summary_preview, |el, s| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .truncate()
-                                        .child(s),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_shrink_0()
-                            .when(mem_enabled && pending_mem > 0, |el| {
-                                el.child(
-                                    Button::new("qb-completed-review-memory-btn")
-                                        .xsmall()
-                                        .primary()
-                                        .label(match lang {
-                                            Language::Ja => {
-                                                format!("承認待ちメモリーを確認 ({pending_mem}) →")
-                                            }
-                                            Language::En => {
-                                                format!("Review Pending Memory ({pending_mem}) →")
-                                            }
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_project_pending_memory(&pid_mem);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(mem_enabled, |el| {
-                                el.child(
-                                    Button::new("qb-completed-extract-memory-btn")
-                                        .xsmall()
-                                        .outline()
-                                        .disabled(is_extracting)
-                                        .label(if is_extracting {
-                                            t(lang, "メモリー抽出中…", "Extracting…")
-                                        } else {
-                                            t(lang, "メモリー候補を抽出", "Extract Memory")
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.start_quest_memory_consolidation(
-                                                pid_extract.clone(),
-                                                qid_extract.clone(),
-                                                false,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("qb-completed-inherit-btn")
-                                    .xsmall()
-                                    .outline()
-                                    .label(t(lang, "継承して新規作成…", "Inherit & Create…"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_quest_inherit_modal(&qid_inherit, window, cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        // 4. Completion Confirmation Banner
-        if priority.needs_completion_confirmation {
-            let qid_clear = quest.id.clone();
-            let eval_summary = run
-                .and_then(|r| {
-                    r.completion_report
-                        .as_ref()
-                        .map(|rep| rep.summary.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .or(r.leader_summary.as_deref())
-                })
-                .map(str::to_string);
-            items.push(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .bg(status_green().opacity(0.10))
-                    .border_b_1()
-                    .border_color(status_green().opacity(0.45))
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_0p5()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(status_green())
-                                    .child(t(
-                                        lang,
-                                        "⚡ 完了確認待ち — 最終報告と成功条件を確認してクエスト完了を確定してください",
-                                        "⚡ Awaiting Completion — Review final report and success criteria to confirm Quest Clear",
-                                    )),
-                            )
-                            .when_some(eval_summary, |el, s| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .truncate()
-                                        .child(s),
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new("qb-banner-open-clear-btn")
-                            .xsmall()
-                            .primary()
-                            .disabled(any_quest_session_running)
-                            .label(t(lang, "✓ 完了確認ビューを開く", "✓ Open Clear Review"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_quest_clear_confirmation(&qid_clear, window, cx);
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        // 5. Pending Plan / New Member Proposal Approval Card (directly actionable on Quest Board!)
-        if priority.has_pending_plan_approval {
-            if let Some(plan) = self.quest_board_ui.latest_plan.as_ref() {
-                if plan.status == QuestPlanStatus::Proposed {
-                    items.push(self.render_board_plan_approval_banner(
-                        quest,
-                        plan,
-                        run,
-                        any_quest_session_running,
-                        theme,
-                        lang,
-                        cx,
-                    ));
-                }
-            }
-        }
-
-        // 6. Inline Open Questions (answerable directly on Quest Board!)
-        let open_questions: Vec<&QuestQuestion> = self
-            .quest_board_ui
-            .questions
-            .iter()
-            .filter(|q| q.status == QuestQuestionStatus::Open)
-            .collect();
-        if !open_questions.is_empty() {
-            items.push(self.render_board_open_questions_banner(
-                quest,
-                &open_questions,
-                theme,
-                lang,
-                cx,
-            ));
-        }
-
-        if items.is_empty() {
-            None
-        } else {
-            Some(
-                div()
-                    .id("qb-operational-banners")
-                    .v_flex()
-                    .max_h(px(280.0))
-                    .overflow_y_scroll()
-                    .children(items)
-                    .into_any_element(),
-            )
-        }
+        self.quest_board_ui.plan_review_show_unchanged = false;
+        self.quest_board_ui.overlay = QuestBoardOverlay::PlanReview;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_board_plan_approval_banner(
+    fn render_plan_review_overlay(
         &self,
         quest: &Quest,
         plan: &QuestPlan,
-        run: Option<&QuestRun>,
         any_quest_session_running: bool,
         theme: &Theme,
         lang: Language,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_member_prop = is_member_proposal_plan(plan);
-        let members_to_show = self
-            .quest_ui
-            .draft_members_by_plan
-            .get(&plan.id)
-            .filter(|m| !m.is_empty())
-            .map(Vec::as_slice)
-            .unwrap_or(&plan.party_members);
-        let is_running_quest = quest.status == QuestStatus::Running
-            && run.is_some_and(|r| r.status == QuestRunStatus::Running);
-        let qid_approve = quest.id.clone();
-        let pid_approve = plan.id.clone();
-        let rev_approve = plan.revision;
-        let rid_pause = run.map(|r| r.id.clone());
-        let qid_reject = quest.id.clone();
-        let pid_reject = plan.id.clone();
-        let qid_revise = quest.id.clone();
-        let proj_revise = quest.project_id.clone();
-        let leader_revise = quest.leader_session_id.clone();
-
-        let title_str = if is_member_prop {
-            format!(
-                "⚡ {} (v{})",
-                t(
-                    lang,
-                    "新規メンバー / 権限変更提案（承認待ち）",
-                    "New Member / Permission Proposal (Approval Required)",
-                ),
-                plan.revision
-            )
-        } else {
-            format!(
-                "⚡ {} (v{})",
-                t(lang, "承認待ちの実行計画案", "Pending Execution Plan Approval"),
-                plan.revision
-            )
-        };
-
+        let run = self.quest_board_ui.latest_run.clone();
         div()
             .v_flex()
-            .gap_1p5()
-            .px_4()
-            .py_2p5()
-            .bg(status_amber().opacity(0.09))
-            .border_b_1()
-            .border_color(status_amber().opacity(0.45))
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .child(
                 div()
                     .h_flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .justify_between()
                     .gap_2()
+                    .px_3()
+                    .h(px(super::quest::QUEST_STRIP_HEIGHT + 8.0))
+                    .border_b_1()
+                    .border_color(theme.border)
                     .child(
-                        div()
-                            .v_flex()
-                            .gap_0p5()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(status_amber())
-                                    .child(title_str),
-                            )
-                            .when(!plan.summary.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(plan.summary.clone()),
-                                )
-                            }),
+                        Button::new("qb-plan-review-back")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .label(super::quest::label_close(lang))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quest_board_ui.overlay = QuestBoardOverlay::None;
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("qb-proposal-reject-btn")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(t(lang, "却下", "Reject"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.reject_quest_plan_proposal(
-                                            &qid_reject,
-                                            &pid_reject,
-                                            cx,
-                                        );
-                                        this.refresh_quest_board_state();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("qb-proposal-revise-btn")
-                                    .xsmall()
-                                    .outline()
-                                    .label(t(lang, "チャットで修正依頼", "Request Revision"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_quest_session_from_board(
-                                            &proj_revise,
-                                            &qid_revise,
-                                            leader_revise.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                        this.request_plan_revision(&qid_revise, window, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(if is_running_quest {
-                                let rid_p = rid_pause.unwrap_or_default();
-                                Button::new("qb-proposal-pause-approve-btn")
-                                    .xsmall()
-                                    .primary()
-                                    .label(format!(
-                                        "{} (v{rev_approve})",
-                                        t(lang, "一時停止して承認", "Pause & Approve")
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.pause_and_approve_quest_plan(
-                                            &qid_approve,
-                                            &rid_p,
-                                            &pid_approve,
-                                            rev_approve,
-                                            cx,
-                                        );
-                                        this.refresh_quest_board_state();
-                                        cx.notify();
-                                    }))
-                            } else {
-                                Button::new("qb-proposal-approve-btn")
-                                    .xsmall()
-                                    .primary()
-                                    .disabled(
-                                        any_quest_session_running
-                                            && quest.status == QuestStatus::Running,
-                                    )
-                                    .label(format!(
-                                        "{} (v{rev_approve})",
-                                        t(lang, "計画を承認", "Approve")
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.approve_active_quest_plan(
-                                            &qid_approve,
-                                            &pid_approve,
-                                            rev_approve,
-                                            cx,
-                                        );
-                                        this.refresh_quest_board_state();
-                                        cx.notify();
-                                    }))
-                            })
-                            .when(!members_to_show.is_empty(), |el| {
-                                let pid_all_fa = plan.id.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "qb-plan-all-fa-{}",
-                                        plan.id
-                                    )))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(t(lang, "⚡ 全員 Full Access", "⚡ All Full Access"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_all_draft_members_full_access(&pid_all_fa);
-                                        cx.notify();
-                                    })),
-                                )
-                            }),
+                            .min_w_0()
+                            .truncate()
+                            .text_title()
+                            .text_color(theme.foreground)
+                            .child(quest.title.clone()),
                     ),
             )
-            // Editable party roster chips (highlight Added / Modified members)
             .child(
                 div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(members_to_show.iter().enumerate().map(|(m_idx, m)| {
-                        let diff = diff_proposed_member(m, &self.quest_board_ui.run_members);
-                        let prov_label = m.provider_id.as_deref().unwrap_or("default");
-                        let mode_label = approval_mode_short(m.approval_mode);
-                        let pid_cycle_p = plan.id.clone();
-                        let pid_cycle_m = plan.id.clone();
-                        let border_c: Hsla = match diff {
-                            ProposedMemberDiff::Added => status_green().into(),
-                            ProposedMemberDiff::Modified => status_amber().into(),
-                            ProposedMemberDiff::Unchanged => theme.border,
-                        };
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(border_c)
-                            .when(diff == ProposedMemberDiff::Added, |el| {
-                                el.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(status_green().opacity(0.18))
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(status_green())
-                                        .child(t(lang, "新規", "NEW")),
-                                )
-                            })
-                            .when(diff == ProposedMemberDiff::Modified, |el| {
-                                el.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(status_amber().opacity(0.18))
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(status_amber())
-                                        .child(t(lang, "変更", "MOD")),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(format!("{} [{}]", m.name, m.role)),
-                            )
-                            .child(
-                                Button::new(("qb-prop-member-prov", m_idx))
-                                    .xsmall()
-                                    .outline()
-                                    .label(prov_label.to_string())
-                                    .tooltip(t(
-                                        lang,
-                                        "クリックでプロバイダを切り替え",
-                                        "Click to cycle provider",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cycle_draft_member_provider(&pid_cycle_p, m_idx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(("qb-prop-member-mode", m_idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(mode_label)
-                                    .tooltip(t(
-                                        lang,
-                                        "クリックで権限モードを切り替え",
-                                        "Click to cycle permission mode",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cycle_draft_member_approval_mode(&pid_cycle_m, m_idx);
-                                        cx.notify();
-                                    })),
-                            )
-                    })),
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_plan_review(
+                        quest,
+                        plan,
+                        run.as_ref(),
+                        any_quest_session_running,
+                        cx,
+                    )),
             )
             .into_any_element()
     }
 
-    fn render_board_open_questions_banner(
+    /// Member instruction composer shown at the top of the Inspector tab (opened from the
+    /// Inspector's 「指示」 or a Party member's ⋯ menu). Leader instructions use the Leader tab.
+    fn render_board_instruction_composer(
         &self,
-        quest: &Quest,
-        open_questions: &[&QuestQuestion],
+        _quest: &Quest,
+        run: Option<&QuestRun>,
         theme: &Theme,
         lang: Language,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pid_chat = quest.project_id.clone();
-        let qid_chat = quest.id.clone();
-        let leader_chat = quest.leader_session_id.clone();
-
-        let mut card = div()
-            .v_flex()
-            .gap_1p5()
-            .px_4()
-            .py_2()
-            .bg(status_amber().opacity(0.07))
-            .border_b_1()
-            .border_color(status_amber().opacity(0.35))
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(status_amber())
-                            .child(format!(
-                                "❓ {} ({})",
-                                t(lang, "未回答の確認事項", "Open Questions"),
-                                open_questions.len()
-                            )),
-                    )
-                    .child(
-                        Button::new("qb-questions-jump-chat")
-                            .xsmall()
-                            .ghost()
-                            .label(t(lang, "チャットで回答", "Open Leader Chat"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_quest_session_from_board(
-                                    &pid_chat,
-                                    &qid_chat,
-                                    leader_chat.clone(),
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        for (idx, q) in open_questions.iter().enumerate() {
-            let is_answering =
-                self.quest_board_ui.answering_question_id.as_deref() == Some(q.id.as_str());
-            let qid_toggle = q.id.clone();
-            let qid_dismiss = q.id.clone();
-            let qid_submit = q.id.clone();
-
-            let mut row = div()
-                .v_flex()
-                .gap_1()
-                .p_2()
-                .rounded_sm()
-                .bg(theme.background)
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .flex_1()
-                                .text_color(theme.foreground)
-                                .child(q.question.clone()),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .child(
-                                    Button::new(("qb-q-reply-toggle", idx))
-                                        .xsmall()
-                                        .outline()
-                                        .label(t(lang, "自由回答", "Reply"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if this
-                                                .quest_board_ui
-                                                .answering_question_id
-                                                .as_deref()
-                                                == Some(qid_toggle.as_str())
-                                            {
-                                                this.quest_board_ui.answering_question_id = None;
-                                            } else {
-                                                this.quest_board_ui.answering_question_id =
-                                                    Some(qid_toggle.clone());
-                                                this.quest_board_ui
-                                                    .question_answer_input
-                                                    .update(cx, |s, cx| {
-                                                        s.set_value("", window, cx);
-                                                        s.focus(window, cx);
-                                                    });
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("qb-q-dismiss", idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(t(lang, "スキップ", "Dismiss"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismiss_quest_question_ui(&qid_dismiss, cx);
-                                            this.refresh_quest_board_state();
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
-
-            if !q.options.is_empty() {
-                row = row.child(div().h_flex().flex_wrap().gap_1().children(
-                    q.options.iter().enumerate().map(|(opt_idx, opt)| {
-                        let qid_opt = q.id.clone();
-                        let opt_val = opt.clone();
-                        Button::new(("qb-q-opt", idx * 32 + opt_idx))
-                            .xsmall()
-                            .outline()
-                            .label(opt.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.answer_quest_question_ui(&qid_opt, opt_val.clone(), cx);
-                                this.refresh_quest_board_state();
-                                cx.notify();
-                            }))
-                    }),
-                ));
-            }
-
-            if is_answering {
-                row = row.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div().flex_1().child(
-                                Input::new(&self.quest_board_ui.question_answer_input).xsmall(),
-                            ),
-                        )
-                        .child(
-                            Button::new(("qb-q-submit", idx))
-                                .xsmall()
-                                .primary()
-                                .label(t(lang, "送信", "Send"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let val = this
-                                        .quest_board_ui
-                                        .question_answer_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_string();
-                                    if !val.is_empty() {
-                                        this.answer_quest_question_ui(&qid_submit, val, cx);
-                                        this.refresh_quest_board_state();
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                );
-            }
-
-            card = card.child(row);
-        }
-
-        card.into_any_element()
-    }
-
-    fn render_board_instruction_composer(
-        &self,
-        quest: &Quest,
-        run: Option<&QuestRun>,
-        _theme: &Theme,
-        lang: Language,
-        cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let target = self.quest_board_ui.instruction_target.as_ref()?;
+        let Some(Some(member_id)) = self.quest_board_ui.instruction_target.as_ref() else {
+            return None;
+        };
+        let rid = run.map(|r| r.id.clone())?;
         let task_suffix = self
             .quest_board_ui
             .instruction_task_id
@@ -4042,107 +3458,106 @@ impl SameAppView {
                     .run_tasks
                     .iter()
                     .find(|t| t.id == tid)
-                    .map(|t| format!(" ([{}])", t.planned_task_id))
+                    .map(|t| format!(" [{}]", t.planned_task_id))
             })
             .unwrap_or_default();
-
-        let target_label = match target {
-            None => t(
-                lang,
-                "Party Leader への追加指示",
-                "Additional instruction for Party Leader",
-            )
-            .to_string(),
-            Some(mid) => {
-                let m_name = self
-                    .quest_board_ui
-                    .run_members
-                    .iter()
-                    .find(|m| &m.id == mid)
-                    .map(|m| m.name.as_str())
-                    .unwrap_or("Member");
-                match lang {
-                    Language::Ja => format!("{m_name} への追加指示{task_suffix}"),
-                    Language::En => format!("Additional instruction for {m_name}{task_suffix}"),
-                }
-            }
+        let m_name = self
+            .quest_board_ui
+            .run_members
+            .iter()
+            .find(|m| &m.id == member_id)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "Member".to_string());
+        let target_label = match lang {
+            Language::Ja => format!("{m_name} への追加指示{task_suffix}"),
+            Language::En => format!("Instruction for {m_name}{task_suffix}"),
         };
-
-        let target_clone = target.clone();
-        let qid_send = quest.id.clone();
-        let rid_send = run.map(|r| r.id.clone());
+        let mid = member_id.clone();
         let tid_send = self.quest_board_ui.instruction_task_id.clone();
 
         Some(
             div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .px_5()
-                .py_2()
-                .bg(accent().opacity(0.08))
-                .border_b_1()
-                .border_color(accent().opacity(0.4))
+                .v_flex()
+                .gap_1p5()
+                .p_2p5()
+                .rounded(px(8.0))
+                .bg(status_surface(accent()))
+                .border_1()
+                .border_color(status_border(accent()))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(accent_text())
-                        .flex_shrink_0()
-                        .child(target_label),
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent_text())
+                                .child(target_label),
+                        )
+                        .child(
+                            Button::new("qb-cancel-instruction-btn")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip(super::quest::label_close(lang))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.quest_board_ui.instruction_target = None;
+                                    this.quest_board_ui.instruction_task_id = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
+                .child(Input::new(&self.quest_board_ui.instruction_input).small())
                 .child(
                     div()
-                        .flex_1()
-                        .child(Input::new(&self.quest_board_ui.instruction_input).xsmall()),
-                )
-                .child(
-                    Button::new("qb-send-instruction-btn")
-                        .xsmall()
-                        .primary()
-                        .label(t(lang, "送信", "Send"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let text = this
-                                .quest_board_ui
-                                .instruction_input
-                                .read(cx)
-                                .value()
-                                .to_string();
-                            let ok = match (&target_clone, &rid_send) {
-                                (None, _) => this.send_additional_instruction_to_leader(
-                                    &qid_send, &text, cx,
-                                ),
-                                (Some(mid), Some(rid)) => this
-                                    .send_additional_instruction_to_member(
-                                        rid,
-                                        mid,
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(t(
+                                    lang,
+                                    "承認済み権限の範囲で、実行中/次のターンに届けます",
+                                    "Delivered within approved permissions on the current / next turn",
+                                )),
+                        )
+                        .child(
+                            Button::new("qb-send-instruction-btn")
+                                .xsmall()
+                                .primary()
+                                .label(super::quest::label_send(lang))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let text = this
+                                        .quest_board_ui
+                                        .instruction_input
+                                        .read(cx)
+                                        .value()
+                                        .to_string();
+                                    if this.send_additional_instruction_to_member(
+                                        &rid,
+                                        &mid,
                                         tid_send.as_deref(),
                                         &text,
                                         cx,
-                                    ),
-                                (Some(_), None) => false,
-                            };
-                            if ok {
-                                this.quest_board_ui.instruction_target = None;
-                                this.quest_board_ui.instruction_task_id = None;
-                                this.quest_board_ui
-                                    .instruction_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.refresh_quest_board_state();
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("qb-cancel-instruction-btn")
-                        .xsmall()
-                        .ghost()
-                        .label(t(lang, "閉じる", "Close"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.quest_board_ui.instruction_target = None;
-                            this.quest_board_ui.instruction_task_id = None;
-                            cx.notify();
-                        })),
+                                    ) {
+                                        this.quest_board_ui.instruction_target = None;
+                                        this.quest_board_ui.instruction_task_id = None;
+                                        this.quest_board_ui
+                                            .instruction_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.refresh_quest_board_state();
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                 ),
         )
     }
@@ -4157,12 +3572,8 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let is_planned_only = self.quest_board_ui.latest_run.is_none();
-        let selected_task = self
-            .quest_board_ui
-            .selected_task_id
-            .as_deref()
-            .and_then(|pid| tasks.iter().find(|t| t.planned_id == pid));
 
+        let density = self.quest_board_ui.card_density;
         let columns_row = div()
             .id("qb-kanban-columns")
             .h_flex()
@@ -4179,9 +3590,8 @@ impl SameAppView {
 
                 div()
                     .v_flex()
-                    .w(px(228.0))
-                    .min_w(px(210.0))
                     .flex_1()
+                    .min_w(px(KANBAN_COLUMN_MIN_WIDTH))
                     .h_full()
                     .rounded(px(8.0))
                     .bg(theme.sidebar)
@@ -4193,7 +3603,7 @@ impl SameAppView {
                             .items_center()
                             .justify_between()
                             .px_2p5()
-                            .py_2()
+                            .py_1p5()
                             .border_b_1()
                             .border_color(theme.border)
                             .child(
@@ -4201,13 +3611,7 @@ impl SameAppView {
                                     .h_flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(
-                                        div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded_full()
-                                            .bg(col_color),
-                                    )
+                                    .child(div().size(px(8.0)).rounded_full().bg(col_color))
                                     .child(
                                         div()
                                             .text_xs()
@@ -4218,10 +3622,6 @@ impl SameAppView {
                             )
                             .child(
                                 div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme.background)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
@@ -4234,13 +3634,13 @@ impl SameAppView {
                             .v_flex()
                             .flex_1()
                             .min_h_0()
-                            .gap_2()
-                            .p_2()
+                            .when(density == CardDensity::Standard, |el| el.gap_2().p_2())
+                            .when(density == CardDensity::Compact, |el| el.gap_1().p_1p5())
                             .overflow_y_scroll()
                             .when(col_tasks.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .py_4()
+                                        .py_3()
                                         .px_2()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
@@ -4248,199 +3648,40 @@ impl SameAppView {
                                 )
                             })
                             .children(col_tasks.into_iter().map(|task| {
-                                let is_sel = self.quest_board_ui.selected_task_id.as_deref()
-                                    == Some(task.planned_id.as_str());
-                                let tid_click = task.planned_id.clone();
-                                let s_color = task_status_color(task.status, theme);
-                                let pid_jump = quest.project_id.clone();
-                                let qid_jump = quest.id.clone();
-                                let sid_jump = task.assignee_session_id.clone();
-                                let is_quota_fail =
-                                    task.failure_kind == Some(TaskFailureKind::QuotaExhausted);
-
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "qb-kanban-card-{}",
-                                        task.planned_id
-                                    )))
-                                    .v_flex()
-                                    .gap_1()
-                                    .p_2p5()
-                                    .rounded(px(6.0))
-                                    .bg(theme.background)
-                                    .border_1()
-                                    .border_color(if is_sel {
-                                        Hsla::from(accent())
-                                    } else {
-                                        theme.border
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(accent().opacity(0.6)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.quest_board_ui.selected_task_id.as_deref()
-                                            == Some(tid_click.as_str())
-                                        {
-                                            this.quest_board_ui.selected_task_id = None;
-                                        } else {
-                                            this.quest_board_ui.selected_task_id =
-                                                Some(tid_click.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .px_1()
-                                                            .py_0p5()
-                                                            .rounded_sm()
-                                                            .bg(s_color.opacity(0.14))
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(s_color)
-                                                            .child(task.planned_id.clone()),
-                                                    )
-                                                    .when(is_quota_fail, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .px_1()
-                                                                .py_0p5()
-                                                                .rounded_sm()
-                                                                .bg(status_red().opacity(0.16))
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(status_red())
-                                                                .child(t(lang, "利用枠超過", "Quota")),
-                                                        )
-                                                    }),
-                                            )
-                                            .when(task.can_run_parallel, |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(t(lang, "並列", "Parallel")),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(task.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .truncate()
-                                                    .child(format!("@{}", task.assignee_label)),
-                                            )
-                                            .when_some(sid_jump, |el, sid| {
-                                                let card_pid = task.planned_id.clone();
-                                                el.child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "qb-kanban-card-sess-{card_pid}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("↗")
-                                                    .tooltip(t(
-                                                        lang,
-                                                        "担当メンバーのセッションを開く",
-                                                        "Open assigned member session",
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_quest_session_from_board(
-                                                                &pid_jump,
-                                                                &qid_jump,
-                                                                Some(sid.clone()),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                                )
-                                            }),
-                                    )
-                                    .when(!task.depends_on.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!(
-                                                    "← {}",
-                                                    task.depends_on.join(", ")
-                                                )),
-                                        )
-                                    })
-                                    .when(task.attempt_count > 0 || task.artifact_count > 0, |el| {
-                                        let mut meta = Vec::new();
-                                        if task.attempt_count > 0 {
-                                            meta.push(format!(
-                                                "#{} / {}",
-                                                task.attempt_count,
-                                                task.max_retries + 1
-                                            ));
-                                        }
-                                        if task.artifact_count > 0 {
-                                            meta.push(format!("📎 {}", task.artifact_count));
-                                        }
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(meta.join(" · ")),
-                                        )
-                                    })
-                                    .when_some(task.blocker_reason.as_ref(), |el, reason| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(status_amber())
-                                                .truncate()
-                                                .child(format!("⚠ {reason}")),
-                                        )
-                                    })
-                                    .when_some(task.error.as_ref(), |el, err| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(status_red())
-                                                .truncate()
-                                                .child(format!("✖ {err}")),
-                                        )
-                                    })
-                                    .when_some(task.result_summary.as_ref(), |el, res| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(status_green())
-                                                .truncate()
-                                                .child(format!("✓ {res}")),
-                                        )
-                                    })
+                                self.render_kanban_card(task, density, theme, lang, cx)
                             })),
                     )
             }));
+
+        let density_toggle = div()
+            .h_flex()
+            .items_center()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .mr_1()
+                    .child(t(lang, "表示密度", "Density")),
+            )
+            .children(
+                [
+                    (CardDensity::Standard, t(lang, "標準", "Standard"), "qb-density-standard"),
+                    (CardDensity::Compact, t(lang, "コンパクト", "Compact"), "qb-density-compact"),
+                ]
+                .into_iter()
+                .map(|(d, label, id)| {
+                    Button::new(id)
+                        .xsmall()
+                        .when(density == d, |b| b.primary())
+                        .when(density != d, |b| b.ghost())
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.quest_board_ui.card_density = d;
+                            cx.notify();
+                        }))
+                }),
+            );
 
         div()
             .v_flex()
@@ -4448,22 +3689,28 @@ impl SameAppView {
             .min_h_0()
             .gap_3()
             .p_4()
-            .when(is_planned_only && !tasks.is_empty(), |el| {
+            .when(!tasks.is_empty(), |el| {
                 el.child(
                     div()
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .bg(theme.sidebar)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(t(
-                            lang,
-                            "実行開始前のため、最新の実行計画タスクをプレビュー表示しています。",
-                            "Showing tasks from the latest plan (execution has not started yet).",
-                        )),
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(is_planned_only, |el| {
+                                    el.child(t(
+                                        lang,
+                                        "実行開始前のため、最新の実行計画タスクをプレビュー表示しています。",
+                                        "Showing tasks from the latest plan (execution has not started yet).",
+                                    ))
+                                }),
+                        )
+                        .child(density_toggle),
                 )
             })
             .when(tasks.is_empty(), |el| {
@@ -4492,7 +3739,7 @@ impl SameAppView {
                                         .text_sm()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme.foreground)
-                                        .child(t(lang, "Quest Definition（目的整理）", "Quest Definition")),
+                                        .child(t(lang, "クエスト定義", "Quest Definition")),
                                 )
                                 .when(mem_enabled, |el| {
                                     el.child(
@@ -4500,10 +3747,10 @@ impl SameAppView {
                                             .px_2()
                                             .py_0p5()
                                             .rounded_sm()
-                                            .bg(status_green().opacity(0.14))
+                                            .bg(status_surface(status_green()))
                                             .text_xs()
                                             .text_color(status_green())
-                                            .child("✓ Project Memory"),
+                                            .child(icon_label(IconName::Check, "Project Memory")),
                                     )
                                 }),
                         )
@@ -4794,11 +4041,173 @@ impl SameAppView {
                     el.child(strip)
                 },
             )
-            .when_some(selected_task, |el, task| {
-                el.child(self.render_selected_task_inspector(quest, task, theme, lang, cx))
-            })
     }
 
+    /// One Kanban card. Standard: `ID ● ⚠` / title (≤ 2 lines) / `@assignee · 📎n · ↻a/m`.
+    /// Compact: a single line. Long errors / blocker reasons only appear in the warning
+    /// icon tooltip and the Inspector.
+    fn render_kanban_card(
+        &self,
+        task: &BoardTaskItem,
+        density: CardDensity,
+        theme: &Theme,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_sel = self.quest_board_ui.selected_task_id.as_deref() == Some(task.planned_id.as_str());
+        let tid_click = task.planned_id.clone();
+        let s_color = task_status_color(task.status, theme);
+        let status_label: SharedString = task
+            .status
+            .map(|s| s.as_str())
+            .unwrap_or(t(lang, "計画中", "planned"))
+            .into();
+        let warning = kanban_card_warning(task, lang);
+        let warn_icon = warning.map(|(text, danger)| {
+            let tip = SharedString::from(text);
+            div()
+                .id(SharedString::from(format!("qb-card-warn-{}", task.planned_id)))
+                .flex_shrink_0()
+                .child(
+                    Icon::new(if danger {
+                        IconName::CircleX
+                    } else {
+                        IconName::TriangleAlert
+                    })
+                    .xsmall()
+                    .text_color(if danger { status_red() } else { status_amber() }),
+                )
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+        });
+        let status_dot = div()
+            .id(SharedString::from(format!("qb-card-dot-{}", task.planned_id)))
+            .flex_shrink_0()
+            .size(px(7.0))
+            .rounded_full()
+            .bg(s_color)
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(status_label.clone()).build(window, cx)
+            });
+
+        let card = div()
+            .id(SharedString::from(format!("qb-kanban-card-{}", task.planned_id)))
+            .v_flex()
+            .rounded(px(6.0))
+            .bg(theme.background)
+            .border_1()
+            .border_color(if is_sel {
+                Hsla::from(accent())
+            } else {
+                theme.border
+            })
+            .cursor_pointer()
+            .hover(|s| s.border_color(accent().opacity(0.6)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_board_task(&tid_click);
+                cx.notify();
+            }));
+
+        match density {
+            CardDensity::Compact => card
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_1()
+                .child(status_dot)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(task.planned_id.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(task.title.clone()),
+                )
+                .when_some(warn_icon, |el, w| el.child(w))
+                .into_any_element(),
+            CardDensity::Standard => {
+                let mut meta: Vec<AnyElement> = vec![div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("@{}", task.assignee_label))
+                    .into_any_element()];
+                if task.artifact_count > 0 {
+                    meta.push(
+                        icon_label(LucideIcon::Paperclip, task.artifact_count.to_string())
+                            .flex_shrink_0()
+                            .into_any_element(),
+                    );
+                }
+                if task.attempt_count > 0 {
+                    meta.push(
+                        icon_label(
+                            LucideIcon::RotateCw,
+                            format!("{}/{}", task.attempt_count, task.max_retries + 1),
+                        )
+                        .flex_shrink_0()
+                        .into_any_element(),
+                    );
+                }
+                card.gap_1()
+                    .p_2()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child(task.planned_id.clone()),
+                            )
+                            .child(status_dot)
+                            .child(div().flex_1())
+                            .when(task.can_run_parallel, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t(lang, "並列", "Parallel")),
+                                )
+                            })
+                            .when_some(warn_icon, |el, w| el.child(w)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .line_clamp(2)
+                            .child(task.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .children(meta),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+    /// Selected task inspector, stacked vertically for the right pane: title, chips,
+    /// actions, then full description / criteria / result / blocker / error / notes.
     fn render_selected_task_inspector(
         &self,
         quest: &Quest,
@@ -4829,205 +4238,219 @@ impl SameAppView {
             )
         });
         let is_quota_failure = task.failure_kind == Some(TaskFailureKind::QuotaExhausted);
+        let section = |label: &str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(label.to_string())
+        };
 
         div()
             .v_flex()
-            .gap_1p5()
-            .p_3()
-            .rounded(px(8.0))
-            .bg(theme.sidebar)
-            .border_1()
-            .border_color(accent().opacity(0.5))
+            .gap_2()
+            // Title + close
+            .child(
+                div()
+                    .h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child(format!("[{}] {}", task.planned_id, task.title)),
+                    )
+                    .child(
+                        Button::new("qb-inspector-close-btn")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip(t(lang, "選択を解除", "Clear selection"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quest_board_ui.selected_task_id = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Chips
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_1p5()
                     .child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(format!("[{}] {}", task.planned_id, task.title)),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(s_color.opacity(0.15))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(s_color)
-                                    .child(status_text),
-                            )
-                            .when_some(task.failure_kind, |el, fk| {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(status_red().opacity(0.14))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(status_red())
-                                        .child(fk.as_str()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("@{}", task.assignee_label)),
-                            ),
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(status_surface(s_color))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(s_color)
+                            .child(status_text),
                     )
+                    .when_some(task.failure_kind, |el, fk| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(status_surface(status_red()))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(status_red())
+                                .child(fk.as_str()),
+                        )
+                    })
                     .child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .when_some(
-                                dispatch_rid.filter(|_| task.can_dispatch_ready),
-                                |el, rid| {
-                                    el.child(
-                                        Button::new("qb-inspector-dispatch-btn")
-                                            .xsmall()
-                                            .primary()
-                                            .label(t(lang, "実行", "Dispatch"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dispatch_ready_quest_tasks(&rid, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when_some(
-                                retry_tid.filter(|_| task.can_retry_task),
-                                |el, tid| {
-                                    el.child(
-                                        Button::new("qb-inspector-retry-btn")
-                                            .xsmall()
-                                            .when(is_quota_failure, |b| b.primary())
-                                            .when(!is_quota_failure, |b| b.outline())
-                                            .label(if is_quota_failure {
-                                                t(lang, "復旧して再試行", "Recover & Retry")
-                                            } else {
-                                                t(lang, "再試行", "Retry")
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.retry_quest_task_execution(&tid, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when_some(
-                                cancel_tid.filter(|_| task.can_cancel_task),
-                                |el, tid| {
-                                    el.child(
-                                        Button::new("qb-inspector-cancel-task-btn")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(t(lang, "タスク中止", "Cancel Task"))
-                                            .tooltip(t(
-                                                lang,
-                                                "このタスクを中止し、実行中ならメンバーセッションを停止します",
-                                                "Cancel this task and stop its active member turn if running",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.cancel_quest_task_execution(&tid, None, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when_some(
-                                inst_member_id.filter(|_| run_can_instruct),
-                                |el, mid| {
-                                    el.child(
-                                        Button::new("qb-inspector-instruct-btn")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(t(lang, "担当へ指示", "Instruct"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.quest_board_ui.instruction_target =
-                                                    Some(Some(mid.clone()));
-                                                this.quest_board_ui.instruction_task_id =
-                                                    inst_task_id.clone();
-                                                this.quest_board_ui.instruction_input.update(
-                                                    cx,
-                                                    |s, cx| {
-                                                        s.set_value("", window, cx);
-                                                        s.focus(window, cx);
-                                                    },
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when_some(member_sid, |el, sid| {
-                                el.child(
-                                    Button::new("qb-inspector-open-session-btn")
-                                        .xsmall()
-                                        .outline()
-                                        .label(t(lang, "メンバーセッション", "Open Session"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_quest_session_from_board(
-                                                &pid_open,
-                                                &qid_open,
-                                                Some(sid.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("qb-inspector-close-btn")
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("@{}", task.assignee_label)),
+                    )
+                    .when(task.attempt_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "{} {}/{}",
+                                    t(lang, "試行", "Attempt"),
+                                    task.attempt_count,
+                                    task.max_retries + 1
+                                )),
+                        )
+                    })
+                    .when(task.can_run_parallel, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(t(lang, "並列可", "Parallel")),
+                        )
+                    }),
+            )
+            // Actions
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .when_some(
+                        dispatch_rid.filter(|_| task.can_dispatch_ready),
+                        |el, rid| {
+                            el.child(
+                                Button::new("qb-inspector-dispatch-btn")
                                     .xsmall()
-                                    .ghost()
-                                    .label("×")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.quest_board_ui.selected_task_id = None;
+                                    .primary()
+                                    .label(t(lang, "実行", "Dispatch"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch_ready_quest_tasks(&rid, cx);
+                                        this.refresh_quest_board_state();
                                         cx.notify();
                                     })),
-                            ),
-                    ),
+                            )
+                        },
+                    )
+                    .when_some(retry_tid.filter(|_| task.can_retry_task), |el, tid| {
+                        el.child(
+                            Button::new("qb-inspector-retry-btn")
+                                .xsmall()
+                                .when(is_quota_failure, |b| b.primary())
+                                .when(!is_quota_failure, |b| b.outline())
+                                .label(if is_quota_failure {
+                                    t(lang, "復旧して再試行", "Recover & Retry")
+                                } else {
+                                    t(lang, "再試行", "Retry")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.retry_quest_task_execution(&tid, cx);
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when_some(inst_member_id.filter(|_| run_can_instruct), |el, mid| {
+                        el.child(
+                            Button::new("qb-inspector-instruct-btn")
+                                .xsmall()
+                                .outline()
+                                .label(super::quest::label_instruct(lang))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_board_member_instruction(
+                                        mid.clone(),
+                                        inst_task_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when_some(member_sid, |el, sid| {
+                        el.child(
+                            Button::new("qb-inspector-open-session-btn")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ExternalLink)
+                                .label(t(lang, "セッション", "Session"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_quest_session_from_board(
+                                        &pid_open,
+                                        &qid_open,
+                                        Some(sid.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when_some(cancel_tid.filter(|_| task.can_cancel_task), |el, tid| {
+                        el.child(
+                            Button::new("qb-inspector-cancel-task-btn")
+                                .xsmall()
+                                .ghost()
+                                .label(t(lang, "タスク中止", "Cancel Task"))
+                                .tooltip(t(
+                                    lang,
+                                    "このタスクを中止し、実行中ならメンバーセッションを停止します",
+                                    "Cancel this task and stop its active member turn if running",
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_quest_task_execution(&tid, None, cx);
+                                    this.refresh_quest_board_state();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
-            .when(!task.description.is_empty(), |el| {
+            .when_some(task.error.as_ref(), |el, err| {
                 el.child(
                     div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(status_surface(status_red()))
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(task.description.clone()),
+                        .text_color(status_red())
+                        .child(icon_label(IconName::CircleX, err.clone())),
                 )
             })
-            .when(!task.acceptance_criteria.is_empty(), |el| {
+            .when_some(task.blocker_reason.as_ref(), |el, reason| {
                 el.child(
                     div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(status_surface(status_amber()))
                         .text_xs()
-                        .text_color(theme.foreground)
-                        .child(format!(
-                            "{}: {}",
-                            t(lang, "受入条件", "Acceptance Criteria"),
-                            task.acceptance_criteria.join(" / ")
-                        )),
+                        .text_color(status_amber())
+                        .child(icon_label(IconName::TriangleAlert, reason.clone())),
                 )
             })
             .when_some(task.result_summary.as_ref(), |el, res| {
@@ -5035,48 +4458,61 @@ impl SameAppView {
                     div()
                         .text_xs()
                         .text_color(status_green())
-                        .child(format!("✓ {res}")),
+                        .child(icon_label(IconName::Check, res.clone())),
                 )
             })
-            .when_some(task.blocker_reason.as_ref(), |el, reason| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(status_amber())
-                        .child(format!("⚠ {reason}")),
-                )
-            })
-            .when_some(task.error.as_ref(), |el, err| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(status_red())
-                        .child(format!("✖ {err}")),
-                )
-            })
-            .when(!task.progress_notes.is_empty(), |el| {
-                let recent: Vec<String> = task
-                    .progress_notes
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .cloned()
-                    .collect();
+            .when(!task.description.is_empty(), |el| {
                 el.child(
                     div()
                         .v_flex()
                         .gap_0p5()
+                        .child(section(t(lang, "説明", "Description")))
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "{} ({})",
-                                    t(lang, "進捗メモ", "Progress Notes"),
-                                    task.progress_notes.len()
-                                )),
-                        )
+                                .text_color(theme.foreground)
+                                .child(task.description.clone()),
+                        ),
+                )
+            })
+            .when(!task.acceptance_criteria.is_empty(), |el| {
+                el.child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(section(t(lang, "受入条件", "Acceptance Criteria")))
+                        .children(task.acceptance_criteria.iter().map(|c| {
+                            div()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(format!("• {c}"))
+                        })),
+                )
+            })
+            .when(!task.depends_on.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "{}: {}",
+                            t(lang, "前提", "Depends on"),
+                            task.depends_on.join(", ")
+                        )),
+                )
+            })
+            .when(!task.progress_notes.is_empty(), |el| {
+                let recent: Vec<String> =
+                    task.progress_notes.iter().rev().take(5).cloned().collect();
+                el.child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(section(&format!(
+                            "{} ({})",
+                            t(lang, "進捗メモ", "Progress Notes"),
+                            task.progress_notes.len()
+                        )))
                         .children(recent.into_iter().map(|note| {
                             div()
                                 .pl_2()
@@ -5088,334 +4524,8 @@ impl SameAppView {
             })
     }
 
-    /// 2. DAG Dependency Graph View (with shared Selected Task Inspector)
-    fn render_board_dag(
-        &self,
-        quest: &Quest,
-        layers: &[Vec<DagNode>],
-        tasks: &[BoardTaskItem],
-        theme: &Theme,
-        lang: Language,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let selected_id = self.quest_board_ui.selected_task_id.as_deref();
-        let selected_task =
-            selected_id.and_then(|pid| tasks.iter().find(|t| t.planned_id == pid));
-        let selected_node = selected_id.and_then(|sid| {
-            layers
-                .iter()
-                .flatten()
-                .find(|n| n.task.planned_id == sid)
-        });
-        let upstream_set: HashSet<&str> = selected_node
-            .map(|n| n.task.depends_on.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        let downstream_set: HashSet<&str> = selected_node
-            .map(|n| n.dependents.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-
-        let total_edges: usize = layers
-            .iter()
-            .flatten()
-            .map(|n| n.task.depends_on.len())
-            .sum();
-
-        // Reference Layout #5: Top-down layered DAG flow (centered stages with vertical connectors)
-        let graph = div()
-            .id("qb-dag-scroll")
-            .v_flex()
-            .flex_1()
-            .min_h_0()
-            .items_center()
-            .gap_2()
-            .py_2()
-            .overflow_y_scroll()
-            .children(layers.iter().enumerate().flat_map(|(stage_idx, nodes)| {
-                let mut elems: Vec<AnyElement> = Vec::new();
-                if stage_idx > 0 {
-                    elems.push(
-                        div()
-                            .v_flex()
-                            .items_center()
-                            .justify_center()
-                            .py_0p5()
-                            .child(div().w(px(2.0)).h(px(14.0)).bg(theme.border))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child("↓"),
-                            )
-                            .into_any_element(),
-                    );
-                }
-
-                let stage_col = div()
-                    .h_flex()
-                    .flex_wrap()
-                    .items_stretch()
-                    .justify_center()
-                    .gap_3()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(theme.sidebar.opacity(0.45))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .w_full()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .pb_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} {}",
-                                        t(lang, "ステージ", "Stage"),
-                                        stage_idx + 1
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} {}",
-                                        nodes.len(),
-                                        t(lang, "タスク", "task(s)")
-                                    )),
-                            ),
-                    )
-                    .children(nodes.iter().map(|node| {
-                        let pid = node.task.planned_id.as_str();
-                        let is_selected = selected_id == Some(pid);
-                        let is_upstream = upstream_set.contains(pid);
-                        let is_downstream = downstream_set.contains(pid);
-                        let s_color = task_status_color(node.task.status, theme);
-                        let border_color: Hsla = if is_selected {
-                            accent().into()
-                        } else if is_upstream {
-                            status_amber().into()
-                        } else if is_downstream {
-                            status_green().into()
-                        } else {
-                            s_color.opacity(0.45)
-                        };
-                        let relation_tag = if is_selected {
-                            Some((t(lang, "選択中", "Selected"), accent_text()))
-                        } else if is_upstream {
-                            Some((t(lang, "前提タスク", "Prerequisite"), status_amber()))
-                        } else if is_downstream {
-                            Some((t(lang, "後続タスク", "Downstream"), status_green()))
-                        } else {
-                            None
-                        };
-                        let click_pid = node.task.planned_id.clone();
-                        let pid_jump = quest.project_id.clone();
-                        let qid_jump = quest.id.clone();
-                        let sid_jump = node.task.assignee_session_id.clone();
-
-                        div()
-                            .id(SharedString::from(format!("qb-dag-node-{pid}")))
-                            .v_flex()
-                            .gap_1()
-                            .p_2p5()
-                            .rounded(px(6.0))
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(border_color)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.quest_board_ui.selected_task_id.as_deref()
-                                    == Some(click_pid.as_str())
-                                {
-                                    this.quest_board_ui.selected_task_id = None;
-                                } else {
-                                    this.quest_board_ui.selected_task_id = Some(click_pid.clone());
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .px_1()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(s_color.opacity(0.15))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(s_color)
-                                                    .child(node.task.planned_id.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(s_color)
-                                                    .child(
-                                                        node.task
-                                                            .status
-                                                            .map(|s| s.as_str())
-                                                            .unwrap_or("planned"),
-                                                    ),
-                                            ),
-                                    )
-                                    .when_some(relation_tag, |el, (lbl, col)| {
-                                        el.child(
-                                            div()
-                                                .px_1()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(col.opacity(0.14))
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(col)
-                                                .child(lbl),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(node.task.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(format!("@{}", node.task.assignee_label)),
-                                    )
-                                    .when_some(sid_jump, |el, sid| {
-                                        let node_pid = node.task.planned_id.clone();
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
-                                                "qb-dag-sess-{node_pid}"
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("↗")
-                                            .tooltip(t(
-                                                lang,
-                                                "担当メンバーのセッションを開く",
-                                                "Open assigned member session",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_quest_session_from_board(
-                                                    &pid_jump,
-                                                    &qid_jump,
-                                                    Some(sid.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            })),
-                                        )
-                                    }),
-                            )
-                            .when(!node.task.depends_on.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "{}: {}",
-                                            t(lang, "依存", "Depends on"),
-                                            node.task.depends_on.join(", ")
-                                        )),
-                                )
-                            })
-                            .when(!node.dependents.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "{}: {}",
-                                            t(lang, "後続", "Unlocks"),
-                                            node.dependents.join(", ")
-                                        )),
-                                )
-                            })
-                    }))
-                    .into_any_element();
-
-                elems.push(stage_col);
-                elems
-            }));
-
-        div()
-            .v_flex()
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .p_4()
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} {} · {} {} — {}",
-                                layers.len(),
-                                t(lang, "ステージ", "stage(s)"),
-                                total_edges,
-                                t(lang, "依存エッジ", "dependency edge(s)"),
-                                t(
-                                    lang,
-                                    "ノードをクリックすると前提・後続タスクを強調表示し詳細操作できます",
-                                    "Click a node to highlight prerequisites, downstream tasks, and actions",
-                                )
-                            )),
-                    ),
-            )
-            .when(layers.is_empty(), |el| {
-                el.child(board_empty_card(
-                    t(lang, "依存関係グラフがありません", "No dependency graph yet"),
-                    t(
-                        lang,
-                        "タスクを含む実行計画が作成されると、トポロジカル順のステージ別 DAG が表示されます。",
-                        "A stage-layered DAG will appear once a plan with tasks is available.",
-                    ),
-                    theme,
-                ))
-            })
-            .when(!layers.is_empty(), |el| el.child(graph))
-            .when_some(selected_task, |el, task| {
-                el.child(self.render_selected_task_inspector(quest, task, theme, lang, cx))
-            })
-    }
-
-    /// 3. Execution Timeline View (clickable attempt spans + filterable event/instruction stream + session jump)
+    /// 3. Execution Timeline: fixed-height Gantt band of attempt spans (top) + category
+    /// filtered event list (bottom). Clicking a span scrolls the list to its attempt event.
     fn render_board_timeline(
         &self,
         quest: &Quest,
@@ -5440,6 +4550,7 @@ impl SameAppView {
             .unwrap_or_default();
 
         let active_cat = self.quest_board_ui.timeline_category_filter;
+        let focus = self.quest_board_ui.timeline_focus_attempt.clone();
         let filtered_entries: Vec<&TimelineEntry> = entries
             .iter()
             .filter(|e| active_cat.is_none_or(|c| e.category == c))
@@ -5454,340 +4565,393 @@ impl SameAppView {
             Some(TimelineCategory::Question),
         ];
 
-        div()
-            .id("qb-timeline-scroll")
+        // ── Top pane: Gantt band ──
+        let gantt = div()
             .v_flex()
-            .flex_1()
-            .min_h_0()
-            .gap_4()
-            .p_4()
-            .overflow_y_scroll()
-            .when(!spans.is_empty(), |el| {
-                el.child(
-                    div()
-                        .v_flex()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .bg(theme.sidebar)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
+            .flex_shrink_0()
+            .h(px(TIMELINE_GANTT_HEIGHT))
+            .rounded(px(8.0))
+            .bg(theme.sidebar)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child(format!(
+                                "{} ({})",
+                                t(lang, "試行スパン", "Attempt Spans"),
+                                spans.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(t(
+                                lang,
+                                "帯をクリックすると下のイベントへ移動します",
+                                "Click a bar to jump to its event below",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("qb-tl-gantt")
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .px_3()
+                    .py_1p5()
+                    .overflow_y_scroll()
+                    .when(spans.is_empty(), |el| {
+                        el.child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.foreground)
+                                .text_color(theme.muted_foreground)
                                 .child(t(
                                     lang,
-                                    "並列実行スパン (Attempt タイムライン)",
-                                    "Parallel Execution Spans (Attempt Timeline)",
+                                    "まだタスクの試行はありません。",
+                                    "No task attempts yet.",
                                 )),
                         )
-                        .children(spans.into_iter().enumerate().map(|(s_idx, span)| {
-                            let bar_color = match span.status {
-                                TaskAttemptStatus::Completed => status_green(),
-                                TaskAttemptStatus::Running
-                                | TaskAttemptStatus::CompletionReported => accent(),
-                                TaskAttemptStatus::Blocked | TaskAttemptStatus::Interrupted => {
-                                    status_amber()
+                    })
+                    .children(spans.into_iter().enumerate().map(|(s_idx, span)| {
+                        let bar_color = match span.status {
+                            TaskAttemptStatus::Completed => status_green(),
+                            TaskAttemptStatus::Running | TaskAttemptStatus::CompletionReported => {
+                                accent()
+                            }
+                            TaskAttemptStatus::Blocked | TaskAttemptStatus::Interrupted => {
+                                status_amber()
+                            }
+                            TaskAttemptStatus::Failed | TaskAttemptStatus::Cancelled => status_red(),
+                        };
+                        let is_focus = focus.as_deref() == Some(span.attempt_id.as_str());
+                        let target = timeline_scroll_target(entries, active_cat, &span.attempt_id);
+                        let aid = span.attempt_id.clone();
+                        let pid_span = quest.project_id.clone();
+                        let qid_span = quest.id.clone();
+                        let sid_span = span.session_id.clone();
+                        div()
+                            .id(("qb-tl-span", s_idx))
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(is_focus, |el| el.bg(status_surface(accent())))
+                            .hover(|s| s.bg(theme.background))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let ui = &mut this.quest_board_ui;
+                                ui.timeline_focus_attempt = Some(aid.clone());
+                                if let Some((ix, reset_filter)) = target {
+                                    if reset_filter {
+                                        ui.timeline_category_filter = None;
+                                    }
+                                    ui.timeline_scroll.scroll_to_item(ix);
                                 }
-                                TaskAttemptStatus::Failed | TaskAttemptStatus::Cancelled => {
-                                    status_red()
-                                }
-                            };
-                            let pid_span = quest.project_id.clone();
-                            let qid_span = quest.id.clone();
-                            let sid_span = span.session_id.clone();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(if self.breakpoint().is_compact() { 120.0 } else { 200.0 }))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} #{} ({})",
+                                        span.task_label, span.attempt_number, span.member_label
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .h(px(12.0))
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(relative(span.start_ratio))
+                                            .w(relative(span.width_ratio))
+                                            .bg(bar_color.opacity(0.85)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(56.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(fmt_elapsed_duration(span.duration_secs, lang)),
+                            )
+                            .child(
+                                Button::new(("qb-span-open-sess", s_idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ExternalLink)
+                                    .tooltip(t(lang, "セッションを開く", "Open session"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_quest_session_from_board(
+                                            &pid_span,
+                                            &qid_span,
+                                            Some(sid_span.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                    })),
+            );
 
+        // ── Bottom pane: category chips + event list ──
+        let chips = div().h_flex().flex_wrap().gap_1().children(
+            cats.into_iter().enumerate().map(|(c_idx, cat)| {
+                let selected = active_cat == cat;
+                let count = entries
+                    .iter()
+                    .filter(|e| cat.is_none_or(|c| e.category == c))
+                    .count();
+                let name = match cat {
+                    None => t(lang, "すべて", "All"),
+                    Some(TimelineCategory::Attempt) => t(lang, "試行", "Attempts"),
+                    Some(TimelineCategory::LeaderEvent) => t(lang, "Leader 通知", "Leader"),
+                    Some(TimelineCategory::Instruction) => t(lang, "追加指示", "Instructions"),
+                    Some(TimelineCategory::Milestone) => t(lang, "節目", "Milestones"),
+                    Some(TimelineCategory::Question) => t(lang, "質問", "Questions"),
+                };
+                Button::new(("qb-tl-cat", c_idx))
+                    .xsmall()
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.ghost())
+                    .label(format!("{name} ({count})"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.quest_board_ui.timeline_category_filter = cat;
+                        cx.notify();
+                    }))
+            }),
+        );
+
+        let rows = filtered_entries.iter().enumerate().map(|(e_idx, entry)| {
+            let tone_color: Hsla = match entry.tone {
+                TimelineTone::Neutral => theme.muted_foreground,
+                TimelineTone::Accent => accent_text().into(),
+                TimelineTone::Success => status_green().into(),
+                TimelineTone::Warning => status_amber().into(),
+                TimelineTone::Danger => status_red().into(),
+            };
+            let cat_label = match entry.category {
+                TimelineCategory::Milestone => t(lang, "節目", "Milestone"),
+                TimelineCategory::Attempt => t(lang, "試行", "Attempt"),
+                TimelineCategory::LeaderEvent => t(lang, "Leader 通知", "Leader Event"),
+                TimelineCategory::Instruction => t(lang, "追加指示", "Instruction"),
+                TimelineCategory::Question => t(lang, "質問", "Question"),
+            };
+            let is_focus = entry.attempt_id.is_some() && entry.attempt_id == focus;
+            let pid_ev = quest.project_id.clone();
+            let qid_ev = quest.id.clone();
+            let sid_ev = entry.session_id.clone();
+
+            div()
+                .h_flex()
+                .items_start()
+                .gap_3()
+                .p_2()
+                .rounded(px(6.0))
+                .bg(if is_focus {
+                    status_surface(accent())
+                } else {
+                    theme.sidebar
+                })
+                .border_1()
+                .border_color(if is_focus {
+                    Hsla::from(accent())
+                } else {
+                    theme.border
+                })
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(local_time(entry.at)),
+                )
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .size(px(8.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(tone_color),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
                             div()
                                 .h_flex()
                                 .items_center()
-                                .gap_3()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .w(px(210.0))
                                         .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .truncate()
-                                        .child(format!(
-                                            "{} #{} ({})",
-                                            span.task_label,
-                                            span.attempt_number,
-                                            span.member_label
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex_1()
-                                        .h(px(14.0))
+                                        .px_1()
                                         .rounded_sm()
                                         .bg(theme.background)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .bottom_0()
-                                                .left(relative(span.start_ratio))
-                                                .w(relative(span.width_ratio))
-                                                .bg(bar_color.opacity(0.85)),
-                                        ),
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(cat_label),
                                 )
                                 .child(
                                     div()
-                                        .w(px(64.0))
-                                        .flex_shrink_0()
+                                        .min_w_0()
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(fmt_elapsed_duration(span.duration_secs, lang)),
-                                )
-                                .child(
-                                    Button::new(("qb-span-open-sess", s_idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(t(lang, "セッション", "Session"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_quest_session_from_board(
-                                                &pid_span,
-                                                &qid_span,
-                                                Some(sid_span.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                        })),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(entry.title.clone()),
+                                ),
+                        )
+                        .when_some(entry.detail.as_ref(), |el, detail| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .line_clamp(3)
+                                    .child(detail.clone()),
+                            )
+                        }),
                 )
-            })
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .when_some(entry.duration_secs, |el, secs| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(fmt_elapsed_duration(secs, lang)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(status_surface(tone_color))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tone_color)
+                                .child(entry.status_label.clone()),
+                        )
+                        .when_some(sid_ev, |el, sid| {
+                            el.child(
+                                Button::new(("qb-tl-open-sess", e_idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ExternalLink)
+                                    .tooltip(t(lang, "関連セッションを開く", "Open related session"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_quest_session_from_board(
+                                            &pid_ev,
+                                            &qid_ev,
+                                            Some(sid.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+        });
+
+        let events = div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
             .child(
                 div()
-                    .v_flex()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} ({})",
-                                        t(
-                                            lang,
-                                            "イベント履歴 (新しい順)",
-                                            "Event Stream (Newest First)",
-                                        ),
-                                        filtered_entries.len()
-                                    )),
-                            )
-                            .child(div().h_flex().flex_wrap().gap_1().children(
-                                cats.into_iter().enumerate().map(|(c_idx, cat)| {
-                                    let selected = active_cat == cat;
-                                    let count = entries
-                                        .iter()
-                                        .filter(|e| cat.is_none_or(|c| e.category == c))
-                                        .count();
-                                    let label = match cat {
-                                        None => format!("{} ({count})", t(lang, "すべて", "All")),
-                                        Some(TimelineCategory::Attempt) => {
-                                            format!("{} ({count})", t(lang, "試行", "Attempts"))
-                                        }
-                                        Some(TimelineCategory::LeaderEvent) => {
-                                            format!(
-                                                "{} ({count})",
-                                                t(lang, "Leader 通知", "Leader")
-                                            )
-                                        }
-                                        Some(TimelineCategory::Instruction) => {
-                                            format!(
-                                                "{} ({count})",
-                                                t(lang, "追加指示", "Instructions")
-                                            )
-                                        }
-                                        Some(TimelineCategory::Milestone) => {
-                                            format!(
-                                                "{} ({count})",
-                                                t(lang, "節目", "Milestones")
-                                            )
-                                        }
-                                        Some(TimelineCategory::Question) => {
-                                            format!("{} ({count})", t(lang, "質問", "Questions"))
-                                        }
-                                    };
-                                    Button::new(("qb-tl-cat", c_idx))
-                                        .xsmall()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.ghost())
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.quest_board_ui.timeline_category_filter = cat;
-                                            cx.notify();
-                                        }))
-                                }),
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{} ({})",
+                                t(lang, "イベント (新しい順)", "Events (newest first)"),
+                                filtered_entries.len()
                             )),
                     )
-                    .when(filtered_entries.is_empty(), |el| {
-                        el.child(board_empty_card(
-                            t(
-                                lang,
-                                "該当するタイムラインイベントはまだありません",
-                                "No matching timeline events yet",
-                            ),
-                            t(
-                                lang,
-                                "計画提案・承認・タスク実行・追加指示・Leader 通知の履歴が時系列で記録されます。",
-                                "Plan proposals, approvals, attempts, additional instructions, and leader events appear chronologically here.",
-                            ),
-                            theme,
-                        ))
-                    })
-                    .children(filtered_entries.into_iter().enumerate().map(|(e_idx, entry)| {
-                        let tone_color: Hsla = match entry.tone {
-                            TimelineTone::Neutral => theme.muted_foreground,
-                            TimelineTone::Accent => accent_text().into(),
-                            TimelineTone::Success => status_green().into(),
-                            TimelineTone::Warning => status_amber().into(),
-                            TimelineTone::Danger => status_red().into(),
-                        };
-                        let cat_label = match entry.category {
-                            TimelineCategory::Milestone => t(lang, "マイルストーン", "Milestone"),
-                            TimelineCategory::Attempt => t(lang, "タスク実行", "Attempt"),
-                            TimelineCategory::LeaderEvent => t(lang, "Leader 通知", "Leader Event"),
-                            TimelineCategory::Instruction => t(lang, "追加指示", "Instruction"),
-                            TimelineCategory::Question => t(lang, "質問", "Question"),
-                        };
-                        let pid_ev = quest.project_id.clone();
-                        let qid_ev = quest.id.clone();
-                        let sid_ev = entry.session_id.clone();
-
-                        div()
-                            .h_flex()
-                            .items_start()
-                            .gap_3()
-                            .p_2p5()
-                            .rounded(px(6.0))
-                            .bg(theme.sidebar)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .w(px(72.0))
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(local_time(entry.at)),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(4.0))
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(tone_color),
-                            )
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_0p5()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .px_1()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(theme.background)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(cat_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.foreground)
-                                                    .truncate()
-                                                    .child(entry.title.clone()),
-                                            ),
-                                    )
-                                    .when_some(entry.detail.as_ref(), |el, detail| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(detail.clone()),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .flex_shrink_0()
-                                    .when_some(entry.duration_secs, |el, secs| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(fmt_elapsed_duration(secs, lang)),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(tone_color.opacity(0.14))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tone_color)
-                                            .child(entry.status_label.clone()),
-                                    )
-                                    .when_some(sid_ev, |el, sid| {
-                                        el.child(
-                                            Button::new(("qb-tl-open-sess", e_idx))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("↗")
-                                                .tooltip(t(
-                                                    lang,
-                                                    "関連セッションを開く",
-                                                    "Open related session",
-                                                ))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_quest_session_from_board(
-                                                            &pid_ev,
-                                                            &qid_ev,
-                                                            Some(sid.clone()),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                    }),
-                            )
-                    })),
+                    .child(chips),
             )
+            .when(filtered_entries.is_empty(), |el| {
+                el.child(board_empty_card(
+                    t(lang, "該当するイベントはまだありません", "No matching events yet"),
+                    t(
+                        lang,
+                        "計画提案・承認・タスク実行・追加指示・Leader 通知の履歴が時系列で記録されます。",
+                        "Plan proposals, approvals, attempts, instructions and leader events appear here.",
+                    ),
+                    theme,
+                ))
+            })
+            .child(
+                // Rows are direct children of the tracked div so `scroll_to_item(ix)` maps
+                // to the filtered list index.
+                div()
+                    .id("qb-tl-events")
+                    .track_scroll(&self.quest_board_ui.timeline_scroll)
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1p5()
+                    .overflow_y_scroll()
+                    .children(rows),
+            );
+
+        div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .p_4()
+            .child(gantt)
+            .child(events)
     }
 
     /// 4. Artifacts View (with one-click session jump, reveal in file manager, and copy)
@@ -5918,7 +5082,7 @@ impl SameAppView {
                                                     .px_1p5()
                                                     .py_0p5()
                                                     .rounded_sm()
-                                                    .bg(accent().opacity(0.16))
+                                                    .bg(status_surface(accent()))
                                                     .text_xs()
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(accent_text())
@@ -6091,7 +5255,68 @@ impl SameAppView {
             .filter(|p| p.enabled)
             .collect();
 
+        // Party Leader row actions in one ⋯ menu.
+        let leader_menu = {
+            let view = cx.entity().downgrade();
+            let deliver = rid_deliver.filter(|_| pending_events > 0 && !leader_running);
+            let has_leader = quest.leader_session_id.is_some();
+            Button::new("qb-party-leader-menu")
+                .xsmall()
+                .ghost()
+                .icon(IconName::Ellipsis)
+                .tooltip(super::quest::label_more_actions(lang))
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    if has_leader {
+                        let v = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(super::quest::label_instruct(lang)).on_click(
+                                move |_, window, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.focus_board_leader_composer(window, cx);
+                                        cx.notify();
+                                    });
+                                },
+                            ),
+                        );
+                    }
+                    if let Some(rid) = deliver.clone() {
+                        let v = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(t(lang, "待機中イベントを配信", "Deliver queued events"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.deliver_pending_leader_events(&rid, cx);
+                                        this.refresh_quest_board_state();
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    if let Some(sid) = leader_sid.clone() {
+                        let v = view.clone();
+                        let (pid, qid) = (pid_leader.clone(), qid_leader.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(t(lang, "セッションを開く", "Open Session"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.open_quest_session_from_board(
+                                            &pid,
+                                            &qid,
+                                            Some(sid.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+        };
         let compact = self.quest_board_ui.party_compact_mode;
+        let quota_open = self.quest_board_ui.quota_section_open;
         let mut roster_section = div()
             .v_flex()
             .gap_2()
@@ -6136,7 +5361,7 @@ impl SameAppView {
                     .rounded(px(8.0))
                     .bg(theme.sidebar)
                     .border_1()
-                    .border_color(accent().opacity(0.4))
+                    .border_color(status_border(accent()))
                     .child(
                         div()
                             .h_flex()
@@ -6167,7 +5392,7 @@ impl SameAppView {
                                                     .py_0p5()
                                                     .rounded_sm()
                                                     .bg(if leader_running {
-                                                        Hsla::from(accent()).opacity(0.18)
+                                                        status_surface(accent())
                                                     } else {
                                                         theme.background
                                                     })
@@ -6191,7 +5416,7 @@ impl SameAppView {
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
-                                                .bg(status_amber().opacity(0.16))
+                                                .bg(status_surface(status_amber()))
                                                 .text_xs()
                                                 .text_color(status_amber())
                                                 .child(format!(
@@ -6206,7 +5431,7 @@ impl SameAppView {
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
-                                                .bg(accent().opacity(0.14))
+                                                .bg(status_surface(accent()))
                                                 .text_xs()
                                                 .text_color(accent_text())
                                                 .child(format!(
@@ -6228,67 +5453,7 @@ impl SameAppView {
                             ),
                             ),
                     )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .when_some(
-                                rid_deliver.filter(|_| pending_events > 0 && !leader_running),
-                                |el, rid| {
-                                    el.child(
-                                        Button::new("qb-party-deliver-leader-btn")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(t(lang, "イベント配信", "Deliver Events"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.deliver_pending_leader_events(&rid, cx);
-                                                this.refresh_quest_board_state();
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when(quest.leader_session_id.is_some(), |el| {
-                                el.child(
-                                    Button::new("qb-party-instruct-leader-btn")
-                                        .xsmall()
-                                        .outline()
-                                        .label(t(lang, "追加指示", "Instruct"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.quest_board_ui.instruction_target = Some(None);
-                                            this.quest_board_ui.instruction_task_id = None;
-                                            this.quest_board_ui.instruction_input.update(
-                                                cx,
-                                                |s, cx| {
-                                                    s.set_value("", window, cx);
-                                                    s.focus(window, cx);
-                                                },
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when_some(leader_sid, |el, sid| {
-                                el.child(
-                                    Button::new("qb-party-open-leader-btn")
-                                        .xsmall()
-                                        .outline()
-                                        .label(t(lang, "セッションを開く", "Open Session"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_quest_session_from_board(
-                                                &pid_leader,
-                                                &qid_leader,
-                                                Some(sid.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    ),
+                    .child(leader_menu),
             );
 
         if !self.quest_board_ui.run_members.is_empty() {
@@ -6370,6 +5535,108 @@ impl SameAppView {
                 let rid_merge = run_id_owned.clone();
                 let member_for_open = member.clone();
 
+                // Row actions are collected in one ⋯ menu.
+                let member_menu = {
+                    let view = cx.entity().downgrade();
+                    let can_intervene = run_can_intervene;
+                    let has_session = m_sid.clone();
+                    Button::new(("qb-party-member-menu", idx))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Ellipsis)
+                        .tooltip(super::quest::label_more_actions(lang))
+                        .dropdown_menu(move |menu, _, _| {
+                            let mut menu = menu;
+                            if can_intervene {
+                                let v = view.clone();
+                                let mid = mid_inst.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(super::quest::label_instruct(lang))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = v.update(cx, |this, cx| {
+                                                this.open_board_member_instruction(
+                                                    mid.clone(),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                                let v = view.clone();
+                                let mid = mid_model.clone();
+                                let init = cur_model_str.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(t(
+                                        lang,
+                                        "モデル変更（権限は維持）",
+                                        "Change model (keeps permissions)",
+                                    ))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = v.update(cx, |this, cx| {
+                                            this.quest_board_ui.editing_member_model_id =
+                                                Some(mid.clone());
+                                            let init = init.clone();
+                                            this.quest_board_ui.member_model_input.update(
+                                                cx,
+                                                |s, cx| {
+                                                    s.set_value(init, window, cx);
+                                                    s.focus(window, cx);
+                                                },
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                                );
+                            }
+                            if m_is_wt {
+                                let v = view.clone();
+                                let m = member_for_open.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(t(lang, "Worktree フォルダを開く", "Open worktree folder"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = v.update(cx, |this, cx| {
+                                                this.open_member_worktree_in_file_manager(&m);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                                let v = view.clone();
+                                let (rid, mid) = (rid_merge.clone(), mid_merge.clone());
+                                menu = menu.item(
+                                    PopupMenuItem::new(t(lang, "Worktree をマージ…", "Merge worktree…"))
+                                        .disabled(m_running)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = v.update(cx, |this, cx| {
+                                                this.request_merge_member_worktree(&rid, &mid, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            if let Some(sid) = has_session.clone() {
+                                let v = view.clone();
+                                let (pid, qid) = (pid_m.clone(), qid_m.clone());
+                                menu = menu.item(
+                                    PopupMenuItem::new(t(lang, "セッションを開く", "Open Session"))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = v.update(cx, |this, cx| {
+                                                this.open_quest_session_from_board(
+                                                    &pid,
+                                                    &qid,
+                                                    Some(sid.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                };
+
                 let mut member_card = div()
                     .v_flex()
                     .gap_1p5()
@@ -6408,7 +5675,7 @@ impl SameAppView {
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
-                                            .bg(m_color.opacity(0.15))
+                                            .bg(status_surface(m_color))
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(m_color)
@@ -6435,7 +5702,7 @@ impl SameAppView {
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
-                                                .bg(col.opacity(0.15))
+                                                .bg(status_surface(col))
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(col)
@@ -6448,7 +5715,7 @@ impl SameAppView {
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
-                                                .bg(status_amber().opacity(0.15))
+                                                .bg(status_surface(status_amber()))
                                                 .text_xs()
                                                 .text_color(status_amber())
                                                 .child(format!(
@@ -6458,121 +5725,7 @@ impl SameAppView {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .when(run_can_intervene, |el| {
-                                        el.child(
-                                            Button::new(("qb-party-member-model", idx))
-                                                .xsmall()
-                                                .outline()
-                                                .label(t(lang, "モデル変更", "Model"))
-                                                .tooltip(t(
-                                                    lang,
-                                                    "承認済み権限を維持したままプロバイダ/モデルを変更",
-                                                    "Switch provider/model while preserving approved permissions",
-                                                ))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        if this
-                                                            .quest_board_ui
-                                                            .editing_member_model_id
-                                                            .as_deref()
-                                                            == Some(mid_model.as_str())
-                                                        {
-                                                            this.quest_board_ui
-                                                                .editing_member_model_id = None;
-                                                        } else {
-                                                            this.quest_board_ui
-                                                                .editing_member_model_id =
-                                                                Some(mid_model.clone());
-                                                            let init_val = cur_model_str.clone();
-                                                            this.quest_board_ui
-                                                                .member_model_input
-                                                                .update(cx, |s, cx| {
-                                                                    s.set_value(
-                                                                        init_val, window, cx,
-                                                                    );
-                                                                    s.focus(window, cx);
-                                                                });
-                                                        }
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new(("qb-party-member-instruct", idx))
-                                                .xsmall()
-                                                .outline()
-                                                .label(t(lang, "追加指示", "Instruct"))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.quest_board_ui.instruction_target =
-                                                            Some(Some(mid_inst.clone()));
-                                                        this.quest_board_ui.instruction_task_id =
-                                                            None;
-                                                        this.quest_board_ui
-                                                            .instruction_input
-                                                            .update(cx, |s, cx| {
-                                                                s.set_value("", window, cx);
-                                                                s.focus(window, cx);
-                                                            });
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                    })
-                                    .when(m_is_wt, |el| {
-                                        el.child(
-                                            Button::new(("qb-party-member-wt-folder", idx))
-                                                .xsmall()
-                                                .ghost()
-                                                .label(t(lang, "フォルダ", "Folder"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_member_worktree_in_file_manager(
-                                                        &member_for_open,
-                                                    );
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(("qb-party-member-wt-merge", idx))
-                                                .xsmall()
-                                                .outline()
-                                                .disabled(m_running)
-                                                .label(t(lang, "マージ…", "Merge…"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.request_merge_member_worktree(
-                                                        &rid_merge, &mid_merge, cx,
-                                                    );
-                                                })),
-                                        )
-                                    })
-                                    .when_some(m_sid, |el, sid| {
-                                        el.child(
-                                            Button::new(("qb-party-member-open", idx))
-                                                .xsmall()
-                                                .ghost()
-                                                .label(t(lang, "セッションを開く", "Open Session"))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_quest_session_from_board(
-                                                            &pid_m,
-                                                            &qid_m,
-                                                            Some(sid.clone()),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                    }),
-                            ),
+                            .child(member_menu),
                     )
                     .child(
                         div()
@@ -6692,7 +5845,7 @@ impl SameAppView {
                                 Button::new(("qb-member-close-model", idx))
                                     .xsmall()
                                     .ghost()
-                                    .label(t(lang, "閉じる", "Close"))
+                                    .label(super::quest::label_close(lang))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quest_board_ui.editing_member_model_id = None;
                                         cx.notify();
@@ -6922,12 +6075,13 @@ impl SameAppView {
                             .v_flex()
                             .gap_1p5()
                             .w(px(260.0))
+                            .max_w_full()
                             .p_3()
                             .rounded(px(8.0))
                             .bg(theme.sidebar)
                             .border_1()
                             .border_color(if used_in_party {
-                                Hsla::from(accent()).opacity(0.45)
+                                status_border(accent())
                             } else {
                                 theme.border
                             })
@@ -6951,7 +6105,7 @@ impl SameAppView {
                                                 .px_1()
                                                 .py_0p5()
                                                 .rounded_sm()
-                                                .bg(accent().opacity(0.16))
+                                                .bg(status_surface(accent()))
                                                 .text_xs()
                                                 .text_color(accent_text())
                                                 .child(t(lang, "パーティ割当", "Assigned")),
@@ -7108,12 +6262,13 @@ impl SameAppView {
                             .v_flex()
                             .gap_1()
                             .w(px(260.0))
+                            .max_w_full()
                             .p_3()
                             .rounded(px(8.0))
                             .bg(theme.sidebar)
                             .border_1()
                             .border_color(if used_in_party {
-                                Hsla::from(accent()).opacity(0.45)
+                                status_border(accent())
                             } else {
                                 theme.border
                             })
@@ -7158,8 +6313,197 @@ impl SameAppView {
             .p_4()
             .overflow_y_scroll()
             .child(roster_section)
-            .child(quota_section)
-            .child(token_usage_section)
+            .child(
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(
+                                Button::new("qb-quota-section-toggle")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(if quota_open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .label(t(
+                                        lang,
+                                        "利用枠・トークン使用量",
+                                        "Quota & Token Usage",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let ui = &mut this.quest_board_ui;
+                                        ui.quota_section_open = !ui.quota_section_open;
+                                        if ui.quota_section_open {
+                                            this.refresh_quotas(QUOTA_REFRESH_SOON, None);
+                                            this.refresh_stats(QUOTA_REFRESH_SOON);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(quota_open, |el| {
+                        el.child(quota_section).child(token_usage_section)
+                    }),
+            )
+    }
+
+    /// Recomputes the Quest Clear pre-confirmation check (worktrees are inspected live).
+    fn clear_precheck_for(&self, quest: &Quest, criteria_checked: &[bool]) -> ClearPrecheck {
+        let base_ref = self
+            .quest_board_ui
+            .latest_run
+            .as_ref()
+            .and_then(|r| r.base_commit.as_deref());
+        let mut pre = self.clear_precheck_without_worktrees(quest, criteria_checked);
+        for m in &self.quest_board_ui.run_members {
+            if let Some(s) = inspect_member_worktree_summary(m, base_ref) {
+                if s.ahead_commits > 0 {
+                    pre.unmerged_worktrees += 1;
+                }
+                if s.is_dirty {
+                    pre.dirty_worktrees += 1;
+                }
+            }
+        }
+        pre
+    }
+
+    /// Criteria / question part of the pre-check (no git inspection).
+    fn clear_precheck_without_worktrees(
+        &self,
+        quest: &Quest,
+        criteria_checked: &[bool],
+    ) -> ClearPrecheck {
+        ClearPrecheck {
+            unmet_criteria: (0..quest.success_criteria.len())
+                .filter(|i| !criteria_checked.get(*i).copied().unwrap_or(false))
+                .count(),
+            open_questions: self
+                .quest_board_ui
+                .questions
+                .iter()
+                .filter(|q| q.quest_id == quest.id && q.status == QuestQuestionStatus::Open)
+                .count(),
+            ..ClearPrecheck::default()
+        }
+    }
+
+    /// "確定前チェック" card at the top of the Clear confirmation view.
+    fn render_clear_precheck(
+        &self,
+        pre: &ClearPrecheck,
+        acknowledged: bool,
+        theme: &Theme,
+        lang: Language,
+    ) -> Div {
+        let rows: [(usize, &str); 4] = [
+            (
+                pre.unmerged_worktrees,
+                t(lang, "未マージの Worktree", "Unmerged worktrees"),
+            ),
+            (
+                pre.dirty_worktrees,
+                t(lang, "未コミットの変更", "Uncommitted changes"),
+            ),
+            (
+                pre.unmet_criteria,
+                t(lang, "未達の受入条件（成功条件）", "Unmet acceptance (success) criteria"),
+            ),
+            (pre.open_questions, t(lang, "未回答の質問", "Unanswered questions")),
+        ];
+        let blockers = pre.has_blockers();
+        let tone: Hsla = if blockers {
+            status_amber().into()
+        } else {
+            status_green().into()
+        };
+        div()
+            .v_flex()
+            .gap_1()
+            .p_3()
+            .rounded(px(8.0))
+            .bg(status_surface(tone))
+            .border_1()
+            .border_color(status_border(tone))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(tone)
+                    .child(icon_label(
+                        if blockers {
+                            IconName::TriangleAlert
+                        } else {
+                            IconName::CircleCheck
+                        },
+                        if blockers {
+                            t(
+                                lang,
+                                "確定前チェック — 確認が必要な項目があります",
+                                "Pre-confirmation check — items need your attention",
+                            )
+                        } else {
+                            t(
+                                lang,
+                                "確定前チェック — 問題は見つかりませんでした",
+                                "Pre-confirmation check — no issues found",
+                            )
+                        },
+                    )),
+            )
+            .children(rows.into_iter().map(|(n, label)| {
+                let ok = n == 0;
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(if ok {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .child(
+                        Icon::new(if ok {
+                            IconName::Check
+                        } else {
+                            IconName::TriangleAlert
+                        })
+                        .xsmall()
+                        .text_color(if ok { status_green() } else { status_amber() }),
+                    )
+                    .child(if ok {
+                        format!("{label}: {}", t(lang, "なし", "none"))
+                    } else {
+                        format!("{label}: {n}")
+                    })
+            }))
+            .when(blockers, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(if acknowledged {
+                            t(
+                                lang,
+                                "警告を確認済みです。下の「警告を承知で完了を確定」で確定できます。",
+                                "Warnings acknowledged. Use “Confirm despite warnings” below to finish.",
+                            )
+                        } else {
+                            t(
+                                lang,
+                                "このまま完了にするには、まず「警告を確認して確定」で警告を確認してください（2 段階確認）。",
+                                "To finish anyway, first acknowledge the warnings with “Acknowledge warnings” (two-step confirmation).",
+                            )
+                        }),
+                )
+            })
     }
 
     /// Quest Clear Confirmation View:
@@ -7183,10 +6527,7 @@ impl SameAppView {
             quest.leader_session_id.as_deref(),
         );
         let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
-        let any_quest_session_running = self
-            .sessions
-            .iter()
-            .any(|s| s.quest_id.as_deref() == Some(quest.id.as_str()) && self.is_session_running(&s.id));
+        let any_quest_session_running = self.quest_has_running_session(&quest.id);
 
         // Check isolated worktrees for unmerged commits or uncommitted changes
         let base_ref = run.and_then(|r| r.base_commit.as_deref());
@@ -7203,6 +6544,15 @@ impl SameAppView {
 
         let checked_count = draft.criteria_checked.iter().filter(|&&c| c).count();
         let total_criteria = quest.success_criteria.len();
+        // Worktrees were inspected once above; submit re-inspects them live.
+        let precheck = ClearPrecheck {
+            unmerged_worktrees: worktree_warnings.iter().filter(|(_, w)| w.ahead_commits > 0).count(),
+            dirty_worktrees: worktree_warnings.iter().filter(|(_, w)| w.is_dirty).count(),
+            ..self.clear_precheck_without_worktrees(quest, &draft.criteria_checked)
+        };
+        let acknowledged = draft.acknowledged_blockers.as_ref() == Some(&precheck);
+        let needs_ack = precheck.has_blockers() && !acknowledged;
+        let precheck_card = self.render_clear_precheck(&precheck, acknowledged, theme, lang);
 
         div()
             .v_flex()
@@ -7231,7 +6581,8 @@ impl SameAppView {
                                 Button::new("qb-clear-back-btn")
                                     .xsmall()
                                     .ghost()
-                                    .label(t(lang, "← ボードに戻る", "← Back to Board"))
+                                    .icon(IconName::ArrowLeft)
+                                    .label(t(lang, "ボードに戻る", "Back to Board"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quest_board_ui.overlay = QuestBoardOverlay::None;
                                         cx.notify();
@@ -7242,10 +6593,13 @@ impl SameAppView {
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(status_green())
-                                    .child(format!(
-                                        "✓ {} — {}",
-                                        t(lang, "クエスト完了確認", "Quest Clear Confirmation"),
-                                        quest.title
+                                    .child(icon_label(
+                                        IconName::CircleCheck,
+                                        format!(
+                                            "{} — {}",
+                                            t(lang, "クエスト完了確認", "Quest Clear Confirmation"),
+                                            quest.title
+                                        ),
                                     )),
                             ),
                     )
@@ -7270,6 +6624,8 @@ impl SameAppView {
                     .gap_4()
                     .p_5()
                     .overflow_y_scroll()
+                    // 0. Pre-confirmation check (blockers force a two-step confirmation)
+                    .child(precheck_card)
                     // 1. Objective & Success Criteria Checklist
                     .child(
                         div()
@@ -7440,19 +6796,19 @@ impl SameAppView {
                                 .gap_1p5()
                                 .p_3()
                                 .rounded(px(8.0))
-                                .bg(status_amber().opacity(0.09))
+                                .bg(status_surface(status_amber()))
                                 .border_1()
-                                .border_color(status_amber().opacity(0.45))
+                                .border_color(status_border(status_amber()))
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(status_amber())
-                                        .child(t(
+                                        .child(icon_label(IconName::TriangleAlert, t(
                                             lang,
-                                            "⚠ 未マージ / 未コミットの Worktree があります",
-                                            "⚠ Unmerged / Dirty Isolated Worktrees Detected",
-                                        )),
+                                            "未マージ / 未コミットの Worktree があります",
+                                            "Unmerged / Dirty Isolated Worktrees Detected",
+                                        ))),
                                 )
                                 .children(worktree_warnings.into_iter().enumerate().map(
                                     |(w_idx, (m, wt))| {
@@ -7553,8 +6909,8 @@ impl SameAppView {
                                     Some(
                                         t(
                                             lang,
-                                            "抽出された候補はすべて「承認待ち (Proposed)」として保存され、設定 → メモリーで明示承認するまで有効化されません。",
-                                            "All extracted candidates are saved strictly as Pending / Proposed and never activated without your explicit approval in Settings → Memory.",
+                                            "抽出された候補はすべて「承認待ち」として保存され、設定 → メモリーで明示承認するまで有効化されません。",
+                                            "All extracted candidates are saved as Pending and never activated without your explicit approval in Settings → Memory.",
                                         )
                                         .to_string(),
                                     ),
@@ -7603,22 +6959,45 @@ impl SameAppView {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Button::new("qb-clear-confirm-btn")
-                            .small()
-                            .primary()
-                            .disabled(any_quest_session_running)
-                            .label(t(lang, "✓ クエスト完了を確定", "✓ Confirm Quest Clear"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_quest_clear_confirmation(window, cx);
-                            })),
-                    ),
+                    .when(needs_ack, |el| {
+                        let ack = precheck.clone();
+                        el.child(
+                            Button::new("qb-clear-ack-btn")
+                                .small()
+                                .warning()
+                                .disabled(any_quest_session_running)
+                                .icon(IconName::TriangleAlert)
+                                .label(t(lang, "警告を確認して確定", "Acknowledge warnings"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = this.quest_board_ui.clear_draft.as_mut() {
+                                        d.acknowledged_blockers = Some(ack.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(!needs_ack, |el| {
+                        let with_warnings = precheck.has_blockers();
+                        el.child(
+                            Button::new("qb-clear-confirm-btn")
+                                .small()
+                                .when(with_warnings, |b| b.danger())
+                                .when(!with_warnings, |b| b.primary())
+                                .disabled(any_quest_session_running)
+                                .icon(IconName::Check)
+                                .label(if with_warnings {
+                                    t(lang, "警告を承知で完了を確定", "Confirm despite warnings")
+                                } else {
+                                    t(lang, "クエスト完了を確定", "Confirm Quest Clear")
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_quest_clear_confirmation(window, cx);
+                                })),
+                        )
+                    }),
             )
     }
 
-    /// Selective Checkbox Quest Inheritance Creation View:
-    /// Lets the user inspect inheritable fields from an existing Quest and selectively opt in
-    /// (by category AND individual artifact/decision/unresolved items) to create a new `Clarifying` Quest.
     fn render_quest_inherit_overlay(
         &self,
         draft: &QuestInheritDraft,
@@ -7627,32 +7006,112 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let snap = &draft.snapshot;
-        let has_bg = !snap.background.trim().is_empty();
-        let has_ctx = !snap.context_summary.trim().is_empty() || !snap.context_sources.is_empty();
-        let has_cons = !snap.constraints.is_empty();
-        let has_art = !snap.artifacts.is_empty();
-        let has_dec = !snap.decisions.is_empty();
-        let has_unres = !snap.unresolved_items.is_empty();
+        let selected_total = inherit_selected_count(draft);
 
-        let selected_art_count = if draft.selection.include_artifacts {
-            draft.selected_artifact_flags.iter().filter(|&&f| f).count()
-        } else {
-            0
-        };
-        let selected_dec_count = if draft.selection.include_decisions {
-            draft.selected_decision_flags.iter().filter(|&&f| f).count()
-        } else {
-            0
-        };
-        let selected_unres_count = if draft.selection.include_unresolved_items {
-            draft
-                .selected_unresolved_flags
-                .iter()
-                .filter(|&&f| f)
-                .count()
-        } else {
-            0
-        };
+        // Category rows: data-bearing ones first; empty ones are disabled and moved last.
+        let mut fields: Vec<InheritField> = InheritField::ALL.to_vec();
+        fields.sort_by_key(|f| !f.has_data(snap));
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for field in fields {
+            let has = field.has_data(snap);
+            let included = field.included(draft);
+            let items = field.items(snap, lang);
+            let total_items = items.len();
+            let label = match field {
+                InheritField::Background => t(lang, "背景", "Background").to_string(),
+                InheritField::Context => {
+                    let base = t(lang, "引き継ぎコンテキスト・参照元", "Context Summary & Sources");
+                    if has {
+                        format!(
+                            "{base} ({} {})",
+                            snap.context_sources.len(),
+                            t(lang, "件参照", "source(s)")
+                        )
+                    } else {
+                        base.to_string()
+                    }
+                }
+                InheritField::Constraints => format!(
+                    "{} ({})",
+                    t(lang, "制約条件", "Constraints"),
+                    snap.constraints.len()
+                ),
+                InheritField::Artifacts | InheritField::Decisions | InheritField::Unresolved => {
+                    let name = match field {
+                        InheritField::Artifacts => t(lang, "成果物", "Artifacts"),
+                        InheritField::Decisions => t(lang, "決定事項", "Decisions"),
+                        _ => t(lang, "残課題・未解決事項", "Unresolved Items"),
+                    };
+                    let picked = if included {
+                        field.flags(draft).iter().filter(|&&f| f).count()
+                    } else {
+                        0
+                    };
+                    format!("{name} ({picked}/{total_items})")
+                }
+            };
+            let subtitle = if !has {
+                Some(t(lang, "データなし", "No data").to_string())
+            } else {
+                match field {
+                    InheritField::Background => Some(snap.background.clone()),
+                    InheritField::Context => Some(if !snap.context_summary.is_empty() {
+                        snap.context_summary.clone()
+                    } else {
+                        snap.context_sources.join(", ")
+                    }),
+                    InheritField::Constraints => Some(snap.constraints.join(" / ")),
+                    _ => None,
+                }
+            };
+            let category = checkbox_row_ex(
+                SharedString::from(format!("qb-inherit-{}", field.id())),
+                included && has,
+                !has,
+                label,
+                subtitle,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(d) = this.quest_board_ui.inherit_draft.as_mut() {
+                        field.toggle(d);
+                    }
+                    cx.notify();
+                }),
+            );
+            let mut per_item: Vec<AnyElement> = Vec::new();
+            if has && included && field.is_list() {
+                let flags = field.flags(draft);
+                for (i, text) in items.into_iter().enumerate() {
+                    let checked = flags.get(i).copied().unwrap_or(true);
+                    per_item.push(
+                        checkbox_row(
+                            SharedString::from(format!("qb-inherit-{}-{i}", field.id())),
+                            checked,
+                            text,
+                            None,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.quest_board_ui.inherit_draft.as_mut() {
+                                    field.toggle_item(d, i);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                }
+            }
+            rows.push(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(category)
+                    .when(!per_item.is_empty(), |el| {
+                        el.child(div().v_flex().gap_1().pl_5().children(per_item))
+                    })
+                    .into_any_element(),
+            );
+        }
 
         div()
             .v_flex()
@@ -7677,11 +7136,13 @@ impl SameAppView {
                             .h_flex()
                             .items_center()
                             .gap_2()
+                            .min_w_0()
                             .child(
                                 Button::new("qb-inherit-back-btn")
                                     .xsmall()
                                     .ghost()
-                                    .label(t(lang, "← ボードに戻る", "← Back to Board"))
+                                    .icon(IconName::ArrowLeft)
+                                    .label(t(lang, "ボードに戻る", "Back to Board"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quest_board_ui.overlay = QuestBoardOverlay::None;
                                         this.quest_board_ui.inherit_draft = None;
@@ -7690,12 +7151,14 @@ impl SameAppView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.foreground)
                                     .child(format!(
                                         "{} — {}",
-                                        t(lang, "クエストを継承して新規作成", "Create Inherited Quest"),
+                                        t(lang, "継承して新規作成", "Create Inherited Quest"),
                                         snap.parent_quest_title
                                     )),
                             ),
@@ -7746,9 +7209,9 @@ impl SameAppView {
                             div()
                                 .p_2p5()
                                 .rounded(px(6.0))
-                                .bg(status_red().opacity(0.12))
+                                .bg(status_surface(status_red()))
                                 .border_1()
-                                .border_color(status_red().opacity(0.45))
+                                .border_color(status_border(status_red()))
                                 .text_xs()
                                 .text_color(status_red())
                                 .child(err.clone()),
@@ -7800,7 +7263,7 @@ impl SameAppView {
                                     .child(Input::new(&self.quest_board_ui.inherit_request_input).small()),
                             ),
                     )
-                    // Selectable Inheritance Checkboxes
+                    // Selectable inheritance checkboxes
                     .child(
                         div()
                             .v_flex()
@@ -7836,302 +7299,10 @@ impl SameAppView {
                                             )),
                                     ),
                             )
-                            // 1. Background
-                            .child(checkbox_row(
-                                SharedString::from("qb-inherit-bg"),
-                                draft.selection.include_background,
-                                format!(
-                                    "{}{}",
-                                    t(lang, "背景 (Background)", "Background"),
-                                    if has_bg {
-                                        ""
-                                    } else {
-                                        t(lang, " — データなし", " — empty")
-                                    }
-                                ),
-                                has_bg.then(|| snap.background.clone()),
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    if has_bg {
-                                        if let Some(ref mut d) = this.quest_board_ui.inherit_draft {
-                                            d.selection.include_background =
-                                                !d.selection.include_background;
-                                        }
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            // 2. Context & Sources
-                            .child(checkbox_row(
-                                SharedString::from("qb-inherit-ctx"),
-                                draft.selection.include_context,
-                                format!(
-                                    "{}{}",
-                                    t(
-                                        lang,
-                                        "引き継ぎコンテキスト & 参照元 (Context)",
-                                        "Context Summary & Sources"
-                                    ),
-                                    if has_ctx {
-                                        format!(" ({} {})", snap.context_sources.len(), t(lang, "件参照", "source(s)"))
-                                    } else {
-                                        t(lang, " — データなし", " — empty").to_string()
-                                    }
-                                ),
-                                has_ctx.then(|| {
-                                    if !snap.context_summary.is_empty() {
-                                        snap.context_summary.clone()
-                                    } else {
-                                        snap.context_sources.join(", ")
-                                    }
-                                }),
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    if has_ctx {
-                                        if let Some(ref mut d) = this.quest_board_ui.inherit_draft {
-                                            d.selection.include_context =
-                                                !d.selection.include_context;
-                                        }
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            // 3. Constraints
-                            .child(checkbox_row(
-                                SharedString::from("qb-inherit-cons"),
-                                draft.selection.include_constraints,
-                                format!(
-                                    "{} ({})",
-                                    t(lang, "制約条件 (Constraints)", "Constraints"),
-                                    snap.constraints.len()
-                                ),
-                                has_cons.then(|| snap.constraints.join(" / ")),
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    if has_cons {
-                                        if let Some(ref mut d) = this.quest_board_ui.inherit_draft {
-                                            d.selection.include_constraints =
-                                                !d.selection.include_constraints;
-                                        }
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            // 4. Artifacts (Category + per-item checkboxes)
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .child(checkbox_row(
-                                        SharedString::from("qb-inherit-art-cat"),
-                                        draft.selection.include_artifacts,
-                                        format!(
-                                            "{} ({selected_art_count}/{})",
-                                            t(lang, "成果物 (Artifacts)", "Artifacts"),
-                                            snap.artifacts.len()
-                                        ),
-                                        (!has_art)
-                                            .then(|| t(lang, "データなし", "None").to_string()),
-                                        theme,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if has_art {
-                                                if let Some(ref mut d) =
-                                                    this.quest_board_ui.inherit_draft
-                                                {
-                                                    d.selection.include_artifacts =
-                                                        !d.selection.include_artifacts;
-                                                }
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                    .when(has_art && draft.selection.include_artifacts, |el| {
-                                        el.child(
-                                            div()
-                                                .v_flex()
-                                                .gap_1()
-                                                .pl_5()
-                                                .children(snap.artifacts.iter().enumerate().map(
-                                                    |(i, art)| {
-                                                        let checked = draft
-                                                            .selected_artifact_flags
-                                                            .get(i)
-                                                            .copied()
-                                                            .unwrap_or(true);
-                                                        checkbox_row(
-                                                            SharedString::from(format!(
-                                                                "qb-inherit-art-{i}"
-                                                            )),
-                                                            checked,
-                                                            format!(
-                                                                "[{}] {}: {}",
-                                                                artifact_kind_label(art.kind, lang),
-                                                                art.label,
-                                                                art.value
-                                                            ),
-                                                            None,
-                                                            theme,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                if let Some(ref mut d) =
-                                                                    this.quest_board_ui.inherit_draft
-                                                                {
-                                                                    if let Some(slot) = d
-                                                                        .selected_artifact_flags
-                                                                        .get_mut(i)
-                                                                    {
-                                                                        *slot = !*slot;
-                                                                    }
-                                                                }
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                    },
-                                                )),
-                                        )
-                                    }),
-                            )
-                            // 5. Decisions (Category + per-item checkboxes)
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .child(checkbox_row(
-                                        SharedString::from("qb-inherit-dec-cat"),
-                                        draft.selection.include_decisions,
-                                        format!(
-                                            "{} ({selected_dec_count}/{})",
-                                            t(lang, "決定事項 (Decisions)", "Decisions"),
-                                            snap.decisions.len()
-                                        ),
-                                        (!has_dec)
-                                            .then(|| t(lang, "データなし", "None").to_string()),
-                                        theme,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if has_dec {
-                                                if let Some(ref mut d) =
-                                                    this.quest_board_ui.inherit_draft
-                                                {
-                                                    d.selection.include_decisions =
-                                                        !d.selection.include_decisions;
-                                                }
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                    .when(has_dec && draft.selection.include_decisions, |el| {
-                                        el.child(
-                                            div()
-                                                .v_flex()
-                                                .gap_1()
-                                                .pl_5()
-                                                .children(snap.decisions.iter().enumerate().map(
-                                                    |(i, dec)| {
-                                                        let checked = draft
-                                                            .selected_decision_flags
-                                                            .get(i)
-                                                            .copied()
-                                                            .unwrap_or(true);
-                                                        checkbox_row(
-                                                            SharedString::from(format!(
-                                                                "qb-inherit-dec-{i}"
-                                                            )),
-                                                            checked,
-                                                            dec.clone(),
-                                                            None,
-                                                            theme,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                if let Some(ref mut d) =
-                                                                    this.quest_board_ui.inherit_draft
-                                                                {
-                                                                    if let Some(slot) = d
-                                                                        .selected_decision_flags
-                                                                        .get_mut(i)
-                                                                    {
-                                                                        *slot = !*slot;
-                                                                    }
-                                                                }
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                    },
-                                                )),
-                                        )
-                                    }),
-                            )
-                            // 6. Unresolved Items (Category + per-item checkboxes)
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .child(checkbox_row(
-                                        SharedString::from("qb-inherit-unres-cat"),
-                                        draft.selection.include_unresolved_items,
-                                        format!(
-                                            "{} ({selected_unres_count}/{})",
-                                            t(
-                                                lang,
-                                                "残課題・未解決事項 (Unresolved Items)",
-                                                "Unresolved Items"
-                                            ),
-                                            snap.unresolved_items.len()
-                                        ),
-                                        (!has_unres)
-                                            .then(|| t(lang, "データなし", "None").to_string()),
-                                        theme,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if has_unres {
-                                                if let Some(ref mut d) =
-                                                    this.quest_board_ui.inherit_draft
-                                                {
-                                                    d.selection.include_unresolved_items =
-                                                        !d.selection.include_unresolved_items;
-                                                }
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                    .when(
-                                        has_unres && draft.selection.include_unresolved_items,
-                                        |el| {
-                                            el.child(div().v_flex().gap_1().pl_5().children(
-                                                snap.unresolved_items.iter().enumerate().map(
-                                                    |(i, unres)| {
-                                                        let checked = draft
-                                                            .selected_unresolved_flags
-                                                            .get(i)
-                                                            .copied()
-                                                            .unwrap_or(true);
-                                                        checkbox_row(
-                                                            SharedString::from(format!(
-                                                                "qb-inherit-unres-{i}"
-                                                            )),
-                                                            checked,
-                                                            unres.clone(),
-                                                            None,
-                                                            theme,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                if let Some(ref mut d) =
-                                                                    this.quest_board_ui.inherit_draft
-                                                                {
-                                                                    if let Some(slot) = d
-                                                                        .selected_unresolved_flags
-                                                                        .get_mut(i)
-                                                                    {
-                                                                        *slot = !*slot;
-                                                                    }
-                                                                }
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                    },
-                                                ),
-                                            ))
-                                        },
-                                    ),
-                            ),
+                            .children(rows),
                     ),
             )
-            // Sticky Action Footer
+            // Sticky action footer
             .child(
                 div()
                     .h_flex()
@@ -8158,16 +7329,161 @@ impl SameAppView {
                         Button::new("qb-inherit-create-btn")
                             .small()
                             .primary()
-                            .label(t(
-                                lang,
-                                "継承クエストを作成して開始",
-                                "Create Inherited Quest",
-                            ))
+                            .label(inherit_create_label(selected_total, lang))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_inherited_quest(window, cx);
                             })),
                     ),
             )
+    }
+}
+
+/// One inheritable category of the inheritance modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InheritField {
+    Background,
+    Context,
+    Constraints,
+    Artifacts,
+    Decisions,
+    Unresolved,
+}
+
+impl InheritField {
+    const ALL: [InheritField; 6] = [
+        InheritField::Background,
+        InheritField::Context,
+        InheritField::Constraints,
+        InheritField::Artifacts,
+        InheritField::Decisions,
+        InheritField::Unresolved,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            InheritField::Background => "bg",
+            InheritField::Context => "ctx",
+            InheritField::Constraints => "cons",
+            InheritField::Artifacts => "art",
+            InheritField::Decisions => "dec",
+            InheritField::Unresolved => "unres",
+        }
+    }
+
+    fn is_list(self) -> bool {
+        matches!(
+            self,
+            InheritField::Artifacts | InheritField::Decisions | InheritField::Unresolved
+        )
+    }
+
+    fn has_data(self, snap: &QuestInheritableSnapshot) -> bool {
+        match self {
+            InheritField::Background => !snap.background.trim().is_empty(),
+            InheritField::Context => {
+                !snap.context_summary.trim().is_empty() || !snap.context_sources.is_empty()
+            }
+            InheritField::Constraints => !snap.constraints.is_empty(),
+            InheritField::Artifacts => !snap.artifacts.is_empty(),
+            InheritField::Decisions => !snap.decisions.is_empty(),
+            InheritField::Unresolved => !snap.unresolved_items.is_empty(),
+        }
+    }
+
+    fn included(self, d: &QuestInheritDraft) -> bool {
+        let s = &d.selection;
+        match self {
+            InheritField::Background => s.include_background,
+            InheritField::Context => s.include_context,
+            InheritField::Constraints => s.include_constraints,
+            InheritField::Artifacts => s.include_artifacts,
+            InheritField::Decisions => s.include_decisions,
+            InheritField::Unresolved => s.include_unresolved_items,
+        }
+    }
+
+    /// Toggles the category; a category without data can never be selected.
+    fn toggle(self, d: &mut QuestInheritDraft) {
+        if !self.has_data(&d.snapshot) {
+            return;
+        }
+        let s = &mut d.selection;
+        let slot = match self {
+            InheritField::Background => &mut s.include_background,
+            InheritField::Context => &mut s.include_context,
+            InheritField::Constraints => &mut s.include_constraints,
+            InheritField::Artifacts => &mut s.include_artifacts,
+            InheritField::Decisions => &mut s.include_decisions,
+            InheritField::Unresolved => &mut s.include_unresolved_items,
+        };
+        *slot = !*slot;
+    }
+
+    fn flags(self, d: &QuestInheritDraft) -> Vec<bool> {
+        match self {
+            InheritField::Artifacts => d.selected_artifact_flags.clone(),
+            InheritField::Decisions => d.selected_decision_flags.clone(),
+            InheritField::Unresolved => d.selected_unresolved_flags.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn toggle_item(self, d: &mut QuestInheritDraft, i: usize) {
+        let flags = match self {
+            InheritField::Artifacts => &mut d.selected_artifact_flags,
+            InheritField::Decisions => &mut d.selected_decision_flags,
+            InheritField::Unresolved => &mut d.selected_unresolved_flags,
+            _ => return,
+        };
+        if let Some(slot) = flags.get_mut(i) {
+            *slot = !*slot;
+        }
+    }
+
+    fn items(self, snap: &QuestInheritableSnapshot, lang: Language) -> Vec<String> {
+        match self {
+            InheritField::Artifacts => snap
+                .artifacts
+                .iter()
+                .map(|a| {
+                    format!(
+                        "[{}] {}: {}",
+                        artifact_kind_label(a.kind, lang),
+                        a.label,
+                        a.value
+                    )
+                })
+                .collect(),
+            InheritField::Decisions => snap.decisions.clone(),
+            InheritField::Unresolved => snap.unresolved_items.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Number of things that will be copied: each selected text category (background /
+/// context / constraints) counts 1, list categories count their checked items. Mirrors
+/// [`build_inheritance_request_from_draft`].
+fn inherit_selected_count(draft: &QuestInheritDraft) -> usize {
+    InheritField::ALL
+        .into_iter()
+        .filter(|f| f.has_data(&draft.snapshot) && f.included(draft))
+        .map(|f| {
+            if f.is_list() {
+                let n = f.items(&draft.snapshot, Language::En).len();
+                let flags = f.flags(draft);
+                (0..n).filter(|i| flags.get(*i).copied().unwrap_or(true)).count()
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn inherit_create_label(selected: usize, lang: Language) -> String {
+    match lang {
+        Language::Ja => format!("{selected} 件を継承して作成"),
+        Language::En => format!("Create with {selected} inherited item(s)"),
     }
 }
 
@@ -8179,8 +7495,22 @@ fn checkbox_row(
     theme: &Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    checkbox_row_ex(id, checked, false, label, subtitle, theme, on_click)
+}
+
+/// Checkbox row; `disabled` rows are dimmed and ignore clicks.
+fn checkbox_row_ex(
+    id: SharedString,
+    checked: bool,
+    disabled: bool,
+    label: String,
+    subtitle: Option<String>,
+    theme: &Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
         .id(id)
+        .when(disabled, |el| el.opacity(0.5))
         .h_flex()
         .items_start()
         .gap_2()
@@ -8189,13 +7519,15 @@ fn checkbox_row(
         .bg(theme.background)
         .border_1()
         .border_color(if checked {
-            Hsla::from(accent()).opacity(0.55)
+            status_border(accent())
         } else {
             theme.border
         })
-        .cursor_pointer()
-        .hover(|s| s.border_color(accent().opacity(0.6)))
-        .on_click(on_click)
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.border_color(accent().opacity(0.6)))
+                .on_click(on_click)
+        })
         .child(
             div()
                 .mt(px(1.0))
@@ -8220,7 +7552,7 @@ fn checkbox_row(
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme.background)
-                .child(if checked { "✓" } else { "" }),
+                .when(checked, |el| el.child(Icon::new(IconName::Check).xsmall())),
         )
         .child(
             div()
@@ -8306,7 +7638,7 @@ mod tests {
     use chrono::Duration as ChronoDuration;
     use same_core::{ApprovalMode, TaskArtifact, TaskArtifactKind};
 
-    fn make_task(id: &str, deps: &[&str], status: Option<QuestTaskStatus>) -> BoardTaskItem {
+    pub(super) fn make_task(id: &str, deps: &[&str], status: Option<QuestTaskStatus>) -> BoardTaskItem {
         BoardTaskItem {
             planned_id: id.into(),
             runtime_id: Some(format!("rt-{id}")),
@@ -8373,6 +7705,22 @@ mod tests {
             KanbanColumn::from_status(Some(QuestTaskStatus::Cancelled)),
             KanbanColumn::Done
         );
+    }
+
+    #[test]
+    fn kanban_column_titles_are_monolingual() {
+        for col in KanbanColumn::ALL {
+            let ja = col.title(Language::Ja);
+            let en = col.title(Language::En);
+            assert!(!ja.contains('（') && !ja.contains('('), "mixed title: {ja}");
+            assert!(
+                !ja.chars().any(|c| c.is_ascii_alphabetic()),
+                "Japanese title contains English: {ja}"
+            );
+            assert!(en.is_ascii(), "English title contains Japanese: {en}");
+        }
+        assert_eq!(KanbanColumn::Pending.title(Language::Ja), "待機");
+        assert_eq!(KanbanColumn::Pending.title(Language::En), "Pending");
     }
 
     #[test]
@@ -8793,7 +8141,7 @@ mod tests {
     }
 
     #[test]
-    fn proposed_member_diff_distinguishes_added_modified_and_unchanged() {
+    fn member_proposal_escalation_uses_run_members_as_baseline() {
         let now = Utc::now();
         let existing = PartyMemberRuntime {
             id: "pm1".into(),
@@ -8842,17 +8190,158 @@ mod tests {
             constraints: vec![],
         };
 
-        assert_eq!(
-            diff_proposed_member(&same, std::slice::from_ref(&existing)),
-            ProposedMemberDiff::Unchanged
+        // Without an approved plan, the live run's members are the approved baseline.
+        let baseline = super::super::plan_review::approved_mode_baseline(
+            None,
+            std::slice::from_ref(&existing),
         );
-        assert_eq!(
-            diff_proposed_member(&modified, std::slice::from_ref(&existing)),
-            ProposedMemberDiff::Modified
+        let esc = super::super::plan_review::compute_permission_escalations(
+            &baseline,
+            &[same, modified, added],
+            ApprovalMode::Ask,
         );
+        let ids: Vec<&str> = esc.iter().map(|e| e.member_id.as_str()).collect();
+        // Only the AcceptEdits -> FullAccess widening warns; Read Only "qa-1" does not.
+        assert_eq!(ids, vec!["dev-1"]);
+        assert_eq!(esc[0].from, ApprovalMode::AcceptEdits);
+        assert_eq!(esc[0].to, ApprovalMode::FullAccess);
+    }
+
+    fn timeline_entry(cat: TimelineCategory, attempt: Option<&str>) -> TimelineEntry {
+        TimelineEntry {
+            at: Utc::now(),
+            category: cat,
+            title: String::new(),
+            detail: None,
+            status_label: String::new(),
+            duration_secs: None,
+            session_id: None,
+            tone: TimelineTone::Neutral,
+            attempt_id: attempt.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn timeline_scroll_target_resolves_filtered_index_or_resets_filter() {
+        let entries = vec![
+            timeline_entry(TimelineCategory::Milestone, None),
+            timeline_entry(TimelineCategory::Attempt, Some("a1")),
+            timeline_entry(TimelineCategory::LeaderEvent, None),
+            timeline_entry(TimelineCategory::Attempt, Some("a2")),
+        ];
+        assert_eq!(timeline_scroll_target(&entries, None, "a2"), Some((3, false)));
         assert_eq!(
-            diff_proposed_member(&added, &[existing]),
-            ProposedMemberDiff::Added
+            timeline_scroll_target(&entries, Some(TimelineCategory::Attempt), "a2"),
+            Some((1, false))
         );
+        // Hidden by the active filter: jump into the unfiltered list.
+        assert_eq!(
+            timeline_scroll_target(&entries, Some(TimelineCategory::LeaderEvent), "a1"),
+            Some((1, true))
+        );
+        assert_eq!(timeline_scroll_target(&entries, None, "missing"), None);
+    }
+
+    #[test]
+    fn clear_two_step_requires_acknowledging_the_current_blockers() {
+        let clean = ClearPrecheck::default();
+        assert!(!clean.has_blockers());
+        assert!(clear_confirm_allowed(&clean, None));
+
+        let blockers = ClearPrecheck {
+            unmerged_worktrees: 1,
+            dirty_worktrees: 0,
+            unmet_criteria: 2,
+            open_questions: 0,
+        };
+        assert!(blockers.has_blockers());
+        assert!(!clear_confirm_allowed(&blockers, None));
+        assert!(clear_confirm_allowed(&blockers, Some(&blockers.clone())));
+        // A blocker set that changed after acknowledging needs a new acknowledgement.
+        let changed = ClearPrecheck {
+            open_questions: 1,
+            ..blockers.clone()
+        };
+        assert!(!clear_confirm_allowed(&changed, Some(&blockers)));
+        for field in [
+            ClearPrecheck { unmerged_worktrees: 1, ..Default::default() },
+            ClearPrecheck { dirty_worktrees: 1, ..Default::default() },
+            ClearPrecheck { unmet_criteria: 1, ..Default::default() },
+            ClearPrecheck { open_questions: 1, ..Default::default() },
+        ] {
+            assert!(field.has_blockers());
+        }
+    }
+
+    #[test]
+    fn inherit_modal_disables_empty_fields_and_counts_selection() {
+        let snapshot = QuestInheritableSnapshot {
+            parent_quest_id: "q".into(),
+            parent_quest_title: "P".into(),
+            background: String::new(),
+            context_summary: "ctx".into(),
+            context_sources: Vec::new(),
+            constraints: Vec::new(),
+            artifacts: Vec::new(),
+            decisions: vec!["d1".into(), "d2".into(), "d3".into()],
+            unresolved_items: vec!["u1".into()],
+        };
+        let mut draft = QuestInheritDraft::from_snapshot(snapshot);
+        // context (1) + decisions (3) + unresolved (1)
+        assert_eq!(inherit_selected_count(&draft), 5);
+        draft.selected_decision_flags[1] = false;
+        assert_eq!(inherit_selected_count(&draft), 4);
+        InheritField::Unresolved.toggle(&mut draft);
+        assert_eq!(inherit_selected_count(&draft), 3);
+        // Empty categories cannot be switched on.
+        InheritField::Background.toggle(&mut draft);
+        InheritField::Artifacts.toggle(&mut draft);
+        assert!(!draft.selection.include_background && !draft.selection.include_artifacts);
+        // The count matches what the request builder would copy.
+        let req = build_inheritance_request_from_draft(&draft, "t", "");
+        let copied = usize::from(req.selection.include_context)
+            + req.selected_decisions.as_ref().map_or(0, Vec::len)
+            + req.selected_unresolved_items.as_ref().map_or(0, Vec::len);
+        assert_eq!(copied, inherit_selected_count(&draft));
+        // Data-bearing fields sort before empty ones.
+        let mut fields = InheritField::ALL.to_vec();
+        fields.sort_by_key(|f| !f.has_data(&draft.snapshot));
+        assert_eq!(
+            fields,
+            [
+                InheritField::Context,
+                InheritField::Decisions,
+                InheritField::Unresolved,
+                InheritField::Background,
+                InheritField::Constraints,
+                InheritField::Artifacts,
+            ]
+        );
+        assert_eq!(inherit_create_label(4, Language::Ja), "4 件を継承して作成");
+        assert_eq!(inherit_create_label(4, Language::En), "Create with 4 inherited item(s)");
+    }
+
+    #[test]
+    fn kanban_card_warning_prefers_error_then_quota_then_blocker() {
+        let mut task = make_task("t", &[], Some(QuestTaskStatus::Blocked));
+        assert_eq!(kanban_card_warning(&task, Language::En), None);
+        task.blocker_reason = Some("waiting".into());
+        assert_eq!(kanban_card_warning(&task, Language::En), Some(("waiting".into(), false)));
+        task.failure_kind = Some(TaskFailureKind::QuotaExhausted);
+        assert!(kanban_card_warning(&task, Language::En).unwrap().1);
+        task.error = Some("boom".into());
+        assert_eq!(kanban_card_warning(&task, Language::En), Some(("boom".into(), true)));
+    }
+
+    #[test]
+    fn header_stage_and_right_pane_width_are_bounded() {
+        assert_eq!(quest_stage_index(QuestStatus::Clarifying), 0);
+        assert_eq!(quest_stage_index(QuestStatus::AwaitingApproval), 1);
+        assert_eq!(quest_stage_index(QuestStatus::Paused), 2);
+        assert_eq!(quest_stage_index(QuestStatus::Completed), 3);
+        assert_eq!(clamp_right_pane_width(10.0), RIGHT_PANE_MIN_WIDTH);
+        assert_eq!(clamp_right_pane_width(5000.0), RIGHT_PANE_MAX_WIDTH);
+        assert_eq!(clamp_right_pane_width(400.0), 400.0);
+        assert!(KANBAN_COLUMN_MIN_WIDTH == 200.0);
     }
 }

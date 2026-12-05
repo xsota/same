@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod assets;
 mod brand;
 mod i18n;
 mod theme;
@@ -10,7 +11,6 @@ mod workspace_fs;
 use app::SameAppView;
 use gpui::{px, size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use gpui_component::{Root, TitleBar};
-use gpui_kit_assets::Assets;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -46,7 +46,7 @@ fn main() {
     let initial_dir = first_arg.map(PathBuf::from);
 
     gpui_platform::application()
-        .with_assets(Assets)
+        .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_component::init(cx);
             app::bind_keys(cx);

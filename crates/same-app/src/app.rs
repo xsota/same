@@ -1,10 +1,16 @@
 mod approvals;
+mod chat_ui;
+mod command_palette;
+mod global_inbox;
 mod mcp;
 mod memory;
+mod nav;
 mod parallel;
+mod plan_review;
 mod provider_updates;
 mod quest;
 mod quest_board;
+mod responsive;
 mod runtime;
 mod skills;
 mod token_stats;
@@ -64,6 +70,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use approvals::{split_plan, PendingInput, PLAN_MARKER};
+use chat_ui::ChatDensity;
 use token_stats::StatsEntry;
 use usage::QuotaEntry;
 
@@ -93,7 +100,9 @@ actions!(
         FocusPrompt,
         ToggleRightPanel,
         OpenSettings,
-        SendPrompt
+        SendPrompt,
+        OpenCommandPalette,
+        ToggleInbox
     ]
 );
 
@@ -104,6 +113,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveFile, None),
         KeyBinding::new("ctrl-l", FocusPrompt, None),
         KeyBinding::new("ctrl-b", ToggleRightPanel, None),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-k"
+            } else {
+                "ctrl-k"
+            },
+            OpenCommandPalette,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-a"
+            } else {
+                "ctrl-shift-a"
+            },
+            ToggleInbox,
+            None,
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-,"
@@ -555,7 +582,7 @@ enum MainView {
 }
 
 /// A page of the settings screen.
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum SettingsSection {
     General,
     Appearance,
@@ -660,6 +687,24 @@ pub struct SameAppView {
     _prompt_sub: Subscription,
 
     active_view: MainView,
+    /// Window width captured at the top of `render` (see [`responsive`]).
+    viewport_width: f32,
+    /// Explicit chat sidebar open/closed choice; `None` follows the breakpoint.
+    sidebar_user_expanded: Option<bool>,
+    /// Explicit Quest Board rail open/closed choice; `None` follows the breakpoint.
+    board_rail_user_expanded: Option<bool>,
+    /// Whether the "Done" group of the Board rail / sidebar Quest list is expanded.
+    quest_done_group_open: bool,
+    /// Per-Quest summaries of every project (sidebar rows, Board rail, global inbox).
+    quest_digests: HashMap<String, global_inbox::QuestDigest>,
+    global_inbox: global_inbox::GlobalInboxState,
+    command_palette: command_palette::CommandPaletteState,
+    /// Quest whose deletion awaits the confirmation dialog.
+    pending_quest_delete: Option<String>,
+    /// Whether the Board right pane / chat Files panel were overlay drawers last frame,
+    /// so they auto-collapse once when the window becomes too narrow to dock them.
+    board_pane_was_overlay: bool,
+    chat_panel_was_overlay: bool,
     settings_section: SettingsSection,
     workspace: Workspace,
     projects: Vec<Project>,
@@ -1182,6 +1227,7 @@ impl SameAppView {
         ));
 
         let provider_version_cache = paths.data_dir.join("provider_version_cache.json");
+        let initial_submit_key = config.submit_key;
         let mut app = Self {
             rt,
             paths,
@@ -1193,6 +1239,16 @@ impl SameAppView {
             _subscriptions: subscriptions,
             _prompt_sub: prompt_sub,
             active_view: MainView::Chat,
+            viewport_width: 0.0,
+            sidebar_user_expanded: None,
+            board_rail_user_expanded: None,
+            quest_done_group_open: false,
+            quest_digests: HashMap::new(),
+            global_inbox: global_inbox::GlobalInboxState::new(cx),
+            command_palette: command_palette::CommandPaletteState::new(window, cx),
+            pending_quest_delete: None,
+            board_pane_was_overlay: false,
+            chat_panel_was_overlay: false,
             settings_section: SettingsSection::General,
             workspace,
             projects,
@@ -1315,7 +1371,7 @@ impl SameAppView {
             mcp_ui,
             memory_ui,
             quest_ui: quest::QuestUiState::new(window, cx),
-            quest_board_ui: quest_board::QuestBoardUiState::new(window, cx),
+            quest_board_ui: quest_board::QuestBoardUiState::new(initial_submit_key, window, cx),
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
             background_alerts: Vec::new(),
@@ -1454,25 +1510,47 @@ impl SameAppView {
             cx,
         );
         set_input(
-            &self.quest_ui.instruction_input,
-            t(
-                lang,
-                "追加指示を入力…",
-                "Type additional instruction…",
-            ),
+            &self.quest_ui.question_answer_input,
+            t(lang, "回答を入力（Enter で送信）…", "Type your answer (Enter to send)…"),
             window,
             cx,
         );
-        set_input(
-            &self.quest_ui.member_model_input,
-            t(
-                lang,
-                "モデル名 (空で既定)",
-                "Model (empty = default)",
+        let board = &self.quest_board_ui;
+        for (input, text) in [
+            (
+                &board.question_answer_input,
+                t(lang, "回答を入力（Enter で送信）…", "Type your answer (Enter to send)…"),
             ),
-            window,
-            cx,
-        );
+            (
+                &board.instruction_input,
+                t(lang, "追加指示を入力…", "Type additional instruction…"),
+            ),
+            (
+                &board.member_model_input,
+                t(lang, "モデル名 (空で既定)", "Model (empty = default)"),
+            ),
+            (
+                &board.clear_summary_input,
+                t(lang, "最終完了サマリーを入力・編集…", "Edit final completion summary…"),
+            ),
+            (
+                &board.inherit_title_input,
+                t(lang, "新しいクエスト名", "New Quest title"),
+            ),
+            (
+                &board.inherit_request_input,
+                t(lang, "今回の目的・初期依頼（任意）", "New goal or initial request (optional)"),
+            ),
+        ] {
+            set_input(input, text, window, cx);
+        }
+        self.quest_board_ui.leader_chat_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                t(lang, "Party Leader へメッセージ…", "Message Party Leader…"),
+                window,
+                cx,
+            )
+        });
         set_input(&self.edit_provider_cmd, "e.g. opencode", window, cx);
         set_input(&self.edit_provider_args, "e.g. acp", window, cx);
         set_input(
@@ -2735,7 +2813,7 @@ impl SameAppView {
                         .update(cx, |i, cx| i.set_value("", window, cx));
                     self.new_quest_goal
                         .update(cx, |i, cx| i.set_value("", window, cx));
-                    self.quest_ui.expanded = true;
+                    self.quest_ui.inbox_open = true;
                     let lang = self.config.language;
                     let kickoff = if goal.is_empty() {
                         format!(
@@ -5644,6 +5722,9 @@ impl SameAppView {
         self.prompt_input.update(cx, |ta, cx| {
             ta.set_submit_on_enter(key == SubmitKey::Enter, cx)
         });
+        self.quest_board_ui.leader_chat_input.update(cx, |ta, cx| {
+            ta.set_submit_on_enter(key == SubmitKey::Enter, cx)
+        });
         self.apply_placeholders(window, cx);
     }
 }
@@ -5852,7 +5933,7 @@ fn summarize_tool_calls(
 }
 
 impl SameAppView {
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
 
@@ -5880,9 +5961,12 @@ impl SameAppView {
                 cx.notify();
             }));
 
+        if !self.sidebar_expanded() {
+            return self.render_sidebar_collapsed(cx);
+        }
         div()
             .v_flex()
-            .w(px(272.0))
+            .w(px(responsive::SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
@@ -5906,7 +5990,14 @@ impl SameAppView {
                     .justify_between()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(settings_button)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(self.rail_toggle_button("sidebar-toggle", true, false, cx))
+                            .child(settings_button),
+                    )
                     .child(
                         div()
                             .h_flex()
@@ -5949,6 +6040,7 @@ impl SameAppView {
                             ),
                     ),
             )
+            .into_any_element()
     }
 
     fn delete_button(
@@ -6270,7 +6362,7 @@ impl SameAppView {
                 div()
                     .id("quests-scroll")
                     .v_flex()
-                    .max_h(px(150.0))
+                    .max_h(px(220.0))
                     .overflow_y_scroll()
                     .child(
                         list_row("quest-all", self.selected_quest_filter.is_none(), &theme)
@@ -6292,72 +6384,13 @@ impl SameAppView {
                                 cx.notify();
                             })),
                     )
-                    .children({
-                        let mut quest_counts: HashMap<&str, usize> =
-                            HashMap::with_capacity(self.quests.len());
-                        for s in &self.sessions {
-                            if let Some(qid) = s.quest_id.as_deref() {
-                                *quest_counts.entry(qid).or_insert(0) += 1;
-                            }
-                        }
-                        self.quests.iter().map(move |q| {
-                            let qid = q.id.clone();
-                            let qid_del = q.id.clone();
-                            let selected =
-                                self.selected_quest_filter.as_deref() == Some(q.id.as_str());
-                            let count = quest_counts.get(q.id.as_str()).copied().unwrap_or(0);
-                            list_row(
-                                SharedString::from(format!("quest-{}", q.id)),
-                                selected,
-                                &theme,
-                            )
-                            .group("row")
-                            .child(div().text_xs().child("🎯"))
-                            .child(div().flex_1().min_w_0().truncate().child(q.title.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(count.to_string()),
-                            )
-                            .child(self.delete_button(
-                                format!("del-quest-{}", q.id),
-                                format!("quest:{}", q.id),
-                                &theme,
-                                move |this, _, _| {
-                                    let _ = this.storage.delete_quest(&qid_del);
-                                    this.quests.retain(|q| q.id != qid_del);
-                                    for s in this.sessions.iter_mut() {
-                                        if s.quest_id.as_deref() == Some(qid_del.as_str()) {
-                                            s.quest_id = None;
-                                        }
-                                    }
-                                    if this.selected_quest_filter.as_deref()
-                                        == Some(qid_del.as_str())
-                                    {
-                                        this.selected_quest_filter = None;
-                                    }
-                                },
-                                cx,
-                            ))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.selected_quest_filter = Some(qid.clone());
-                                    this.active_view = MainView::Chat;
-                                    // Jump to the quest's most recent session.
-                                    let first = this
-                                        .sessions
-                                        .iter()
-                                        .find(|s| s.quest_id.as_deref() == Some(qid.as_str()))
-                                        .map(|s| s.id.clone());
-                                    if let Some(sid) = first {
-                                        this.select_session(sid, window, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            ))
-                        })
-                    }),
+                    .children(self.render_grouped_quest_rows(
+                        nav::QuestRowSurface::Sidebar,
+                        &self.project_digests(self.selected_project_id.as_deref()),
+                        self.selected_quest_filter.as_deref(),
+                        false,
+                        cx,
+                    )),
             )
     }
 
@@ -7405,23 +7438,32 @@ impl SameAppView {
                     .h_flex()
                     .w_full()
                     .items_center()
-                    .justify_start()
-                    .gap_2()
-                    .child(t(lang, "← チャットに戻る", "← Back to chat")),
+                    .when(self.settings_nav_compact(), |d| d.justify_center().child("←"))
+                    .when(!self.settings_nav_compact(), |d| {
+                        d.justify_start()
+                            .child(t(lang, "← チャットに戻る", "← Back to chat"))
+                    })
+                    .gap_2(),
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_settings(window, cx);
                 cx.notify();
             }));
 
+        let nav_compact = self.settings_nav_compact();
         let nav = div()
             .v_flex()
             .track_focus(&self.settings_nav_focus)
-            .w(px(220.0))
+            .w(px(if nav_compact {
+                responsive::RAIL_COLLAPSED_WIDTH
+            } else {
+                220.0
+            }))
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
-            .p_3()
+            .when(nav_compact, |d| d.p_1p5())
+            .when(!nav_compact, |d| d.p_3())
             .gap_3()
             .border_r_1()
             .border_color(theme.border)
@@ -7431,15 +7473,17 @@ impl SameAppView {
                 div()
                     .v_flex()
                     .gap_0p5()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child(group.title(lang)),
-                    )
+                    .when(!nav_compact, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .pb_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(group.title(lang)),
+                        )
+                    })
                     .children(group.sections().iter().copied().map(|section| {
                         let selected = section == current;
                         Button::new(SharedString::from(format!(
@@ -7453,15 +7497,19 @@ impl SameAppView {
                         .w_full()
                         .h(px(30.0))
                         .accessibility_label(section.title(lang))
+                        .when(nav_compact, |b| b.tooltip(section.title(lang)))
                         .child(
                             div()
                                 .h_flex()
                                 .w_full()
                                 .items_center()
-                                .justify_start()
+                                .when(nav_compact, |d| d.justify_center())
+                                .when(!nav_compact, |d| d.justify_start())
                                 .gap_2()
                                 .child(Icon::new(section.icon()).small().flex_shrink_0())
-                                .child(div().truncate().child(section.title(lang))),
+                                .when(!nav_compact, |d| {
+                                    d.child(div().truncate().child(section.title(lang)))
+                                }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_settings(section);
@@ -7500,7 +7548,7 @@ impl SameAppView {
                     .h_full()
                     .min_w_0()
                     .overflow_y_scroll()
-                    .child(div().p_6().max_w(px(880.0)).child(body))
+                    .child(div().p(self.page_padding()).max_w(px(880.0)).child(body))
                     .into_any_element()
             }
         };
@@ -8497,14 +8545,17 @@ impl SameAppView {
             .child(
                 div()
                     .h_flex()
+                    .flex_wrap()
                     .justify_between()
                     .items_center()
-                    .gap_4()
+                    .gap_x_4()
+                    .gap_y_2()
                     .child(
                         div()
                             .v_flex()
                             .gap_0p5()
-                            .min_w_0()
+                            .flex_1()
+                            .min_w(px(160.0))
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
                             .child(
                                 div()
@@ -8518,7 +8569,8 @@ impl SameAppView {
                             .h_flex()
                             .items_center()
                             .gap_2()
-                            .flex_shrink_0()
+                            .min_w_0()
+                            .max_w_full()
                             // Dropdown trigger: the current font, in itself.
                             .child(
                                 div()
@@ -8528,6 +8580,7 @@ impl SameAppView {
                                     .justify_between()
                                     .gap_2()
                                     .w(px(280.0))
+                                    .min_w_0()
                                     .px_3()
                                     .py_1p5()
                                     .rounded(px(6.0))
@@ -8716,10 +8769,67 @@ impl SameAppView {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let sid_title = session.id.clone();
+        // Auxiliary header actions in priority order; those that do not fit fold into ⋯.
+        let can_promote = session.quest_id.is_none();
+        let can_extract = !self.messages.is_empty()
+            && self.config.memory.is_project_enabled(&session.project_id);
+        let aux_count = usize::from(can_promote) + usize::from(can_extract);
+        let (aux_inline, aux_folded) = responsive::split_aux_actions(aux_count, self.breakpoint());
+        let promote_inline = can_promote && aux_inline >= 1;
+        let extract_inline = can_extract && aux_inline >= 1 + usize::from(can_promote);
+        let extracting = self.memory_ui.consolidating;
+        let aux_menu = (aux_folded > 0).then(|| {
+            let view = cx.entity().downgrade();
+            let pid = session.project_id.clone();
+            let sid = session.id.clone();
+            let fold_promote = can_promote && !promote_inline;
+            let fold_extract = can_extract && !extract_inline;
+            Button::new("session-header-more")
+                .xsmall()
+                .ghost()
+                .icon(IconName::Ellipsis)
+                .tooltip(t(lang, "その他の操作", "More actions"))
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    if fold_promote {
+                        let v = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(t(lang, "クエスト化", "Create Quest"))
+                                .disabled(running)
+                                .on_click(move |_, window, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.promote_current_session_to_quest(window, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    if fold_extract {
+                        let v = view.clone();
+                        let (pid, sid) = (pid.clone(), sid.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(t(lang, "メモリー抽出", "Extract Memory"))
+                                .disabled(extracting)
+                                .on_click(move |_, _, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.start_session_consolidation(
+                                            pid.clone(),
+                                            sid.clone(),
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+        });
 
         div()
             .v_flex()
-            .px_4()
+            .when(self.breakpoint().is_compact(), |d| d.px_3())
+            .when(!self.breakpoint().is_compact(), |d| d.px_4())
             .py_2()
             .gap_2()
             .border_b_1()
@@ -8753,13 +8863,14 @@ impl SameAppView {
                             .items_center()
                             .gap_1()
                             .flex_shrink_0()
-                            .when(session.quest_id.is_none(), |el| {
+                            .when(promote_inline, |el| {
                                 el.child(
                                     Button::new("session-promote-quest-btn")
                                         .xsmall()
                                         .ghost()
                                         .disabled(running)
-                                        .label(t(lang, "🎯 クエスト化", "🎯 Create Quest"))
+                                        .icon(Icon::new(gpui_kit_assets::IconName::Target))
+                                        .label(t(lang, "クエスト化", "Create Quest"))
                                         .tooltip(t(
                                             lang,
                                             "このセッションの文脈を引き継いで新しいクエストと Party Leader セッションを作成します",
@@ -8772,11 +8883,7 @@ impl SameAppView {
                                 )
                             })
                             .when(
-                                !self.messages.is_empty()
-                                    && self
-                                        .config
-                                        .memory
-                                        .is_project_enabled(&session.project_id),
+                                extract_inline,
                                 |el| {
                                     let pid = session.project_id.clone();
                                     let sid = session.id.clone();
@@ -8808,6 +8915,7 @@ impl SameAppView {
                                     )
                                 },
                             )
+                            .children(aux_menu)
                             .child(self.render_workdir_header_menu(session, running, cx))
                             // Where this project's agents run (Windows only: WSL or not).
                             .when(cfg!(windows), |el| {
@@ -8905,8 +9013,10 @@ impl SameAppView {
         &self,
         session: &Session,
         running: bool,
+        target: chat_ui::ComposerTarget,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        let compact = target.density().is_compact();
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let view = cx.entity().downgrade();
@@ -9229,42 +9339,63 @@ impl SameAppView {
                 menu
             });
 
-        let can_send = !self.prompt_empty
-            || !self.attachments.is_empty()
-            || !self.selected_prompt_skills.is_empty();
-        let submit_hint = match self.config.submit_key {
-            SubmitKey::Enter => "Enter",
-            SubmitKey::ModEnter => {
-                if cfg!(target_os = "macos") {
-                    "Cmd+Enter"
-                } else {
-                    "Ctrl+Enter"
-                }
+        let can_send = match &target {
+            chat_ui::ComposerTarget::Main => {
+                !self.prompt_empty
+                    || !self.attachments.is_empty()
+                    || !self.selected_prompt_skills.is_empty()
             }
+            chat_ui::ComposerTarget::BoardLeader { .. } => !self.quest_board_ui.leader_prompt_empty,
         };
+        let submit_hint = self.submit_key_hint();
+        let id_prefix = target.id_prefix();
         let action_button = if running {
-            Button::new("btn-cancel-prompt")
+            let stop_sid = session.id.clone();
+            Button::new(SharedString::from(format!("{id_prefix}btn-cancel-prompt")))
                 .small()
                 .icon(IconName::Square)
                 .rounded(ButtonRounded::Size(px(999.0)))
                 .tooltip(format!("{} (Esc)", t(lang, "停止", "Stop")))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.cancel_current();
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.cancel_session_by_id(stop_sid.clone());
                     cx.notify();
                 }))
         } else {
-            Button::new("btn-send-prompt")
+            let send_target = target.clone();
+            Button::new(SharedString::from(format!("{id_prefix}btn-send-prompt")))
                 .small()
                 .primary()
                 .icon(IconName::ArrowUp)
                 .rounded(ButtonRounded::Size(px(999.0)))
                 .disabled(!can_send)
                 .tooltip(format!("{} ({submit_hint})", t(lang, "送信", "Send")))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.send_current_prompt(window, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_composer(&send_target, window, cx);
                     cx.notify();
                 }))
         };
+
+        // The side chat shows the model read-only (pickers act on the
+        // selected session, which the Board does not change).
+        let model_chip = compact.then(|| {
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .px_1()
+                .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!(
+                            "{} · {}",
+                            self.provider_name(&session.provider_id),
+                            self.model_label(session)
+                        )),
+                )
+        });
 
         div()
             .h_flex()
@@ -9274,17 +9405,22 @@ impl SameAppView {
             .text_xs()
             .text_color(theme.muted_foreground)
             .child(
+                // Wraps onto a second line in narrow windows instead of clipping the
+                // controls (which would make them unclickable).
                 div()
                     .h_flex()
                     .flex_1()
+                    .flex_wrap()
                     .items_center()
                     .gap_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .child(attach_button)
-                    .child(provider_button)
-                    .child(model_button)
-                    .children(effort_button)
+                    .when(!compact, |el| {
+                        el.child(attach_button)
+                            .child(provider_button)
+                            .child(model_button)
+                            .children(effort_button)
+                    })
+                    .children(model_chip)
                     .child(self.render_mode_menu(session, cx)),
             )
             .child(
@@ -9293,9 +9429,41 @@ impl SameAppView {
                     .flex_shrink_0()
                     .items_center()
                     .gap_2()
-                    .when(running, |el| el.child(t(lang, "応答中…", "Responding…")))
+                    .when(running && !compact, |el| {
+                        el.child(t(lang, "応答中…", "Responding…"))
+                    })
                     .child(action_button),
             )
+            .into_any_element()
+    }
+
+    /// The submit shortcut shown in send tooltips.
+    fn submit_key_hint(&self) -> &'static str {
+        match self.config.submit_key {
+            SubmitKey::Enter => "Enter",
+            SubmitKey::ModEnter => {
+                if cfg!(target_os = "macos") {
+                    "Cmd+Enter"
+                } else {
+                    "Ctrl+Enter"
+                }
+            }
+        }
+    }
+
+    /// Sends what is typed in the composer of `target`.
+    fn submit_composer(
+        &mut self,
+        target: &chat_ui::ComposerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            chat_ui::ComposerTarget::Main => self.send_current_prompt(window, cx),
+            chat_ui::ComposerTarget::BoardLeader { quest_id } => {
+                self.send_board_leader_chat(quest_id, window, cx)
+            }
+        }
     }
 
     /// Chips for the skills and files attached to the next prompt, each removable.
@@ -9695,7 +9863,8 @@ impl SameAppView {
             .render_skill_picker_popover(cx)
             .or_else(|| self.render_command_suggestions(&session, &slash_cmds, cx))
             .or_else(|| self.render_skill_suggestions(cx));
-        let composer_bar = self.render_composer_bar(&session, running, cx);
+        let composer_bar =
+            self.render_composer_bar(&session, running, chat_ui::ComposerTarget::Main, cx);
         let attachment_chips = self.render_attachment_chips(cx);
         let paste_view = cx.entity();
 
@@ -9831,60 +10000,51 @@ impl SameAppView {
                         .gap_1()
                         .when_some(suggestions, |el, s| el.child(s))
                         .child(
-                            div()
-                                .id("composer-card")
-                                .v_flex()
-                                .w_full()
-                                .gap_1()
-                                .px_3()
-                                .pt_2()
-                                .pb_2()
-                                .rounded(px(20.0))
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.secondary)
-                                .shadow_md()
-                                .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                                    style.border_color(cx.theme().ring).bg(cx.theme().accent)
-                                })
-                                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                                    this.add_attachments(paths.paths().iter().cloned());
-                                    this.prompt_input.update(cx, |ta, cx| ta.focus(window, cx));
-                                    cx.notify();
-                                }))
-                                .when_some(attachment_chips, |el, chips| el.child(chips))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        // Up / Down recall earlier prompts.
-                                        .capture_action(cx.listener(
-                                            |this, _: &MoveUp, window, cx| {
-                                                if this.recall_prompt_history(true, window, cx) {
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .capture_action(cx.listener(
-                                            |this, _: &MoveDown, window, cx| {
-                                                if this.recall_prompt_history(false, window, cx) {
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .child(
-                                            Textarea::new(&self.prompt_input)
-                                                .appearance(false)
-                                                .on_paste(move |item, _window, cx| {
-                                                    paste_view.update(cx, |this, cx| {
-                                                        let consumed = this.handle_paste(item);
-                                                        cx.notify();
-                                                        consumed
-                                                    })
-                                                }),
-                                        ),
-                                )
-                                .child(composer_bar),
+                            self.render_composer_card(
+                                "composer-card",
+                                ChatDensity::Full,
+                                attachment_chips,
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    // Up / Down recall earlier prompts.
+                                    .capture_action(cx.listener(
+                                        |this, _: &MoveUp, window, cx| {
+                                            if this.recall_prompt_history(true, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        |this, _: &MoveDown, window, cx| {
+                                            if this.recall_prompt_history(false, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        Textarea::new(&self.prompt_input)
+                                            .appearance(false)
+                                            .on_paste(move |item, _window, cx| {
+                                                paste_view.update(cx, |this, cx| {
+                                                    let consumed = this.handle_paste(item);
+                                                    cx.notify();
+                                                    consumed
+                                                })
+                                            }),
+                                    )
+                                    .into_any_element(),
+                                composer_bar,
+                                cx,
+                            )
+                            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                                style.border_color(cx.theme().ring).bg(cx.theme().accent)
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                                this.add_attachments(paths.paths().iter().cloned());
+                                this.prompt_input.update(cx, |ta, cx| ta.focus(window, cx));
+                                cx.notify();
+                            })),
                         ),
                 ),
             )
@@ -9919,7 +10079,14 @@ impl SameAppView {
     ) -> AnyElement {
         if ix < self.messages.len() {
             let cached_md = self.ensure_session_markdown_state_for_stored_message(ix, cx);
-            let el = self.render_message(ix, &self.messages[ix], None, cached_md.as_ref(), cx);
+            let el = self.render_message(
+                ix,
+                &self.messages[ix],
+                None,
+                cached_md.as_ref(),
+                ChatDensity::Full,
+                cx,
+            );
             return self.feed_column(ix, el);
         }
         let Some(session) = self.current_session().cloned() else {
@@ -9927,42 +10094,7 @@ impl SameAppView {
         };
         let theme = cx.theme().clone();
         let lang = self.config.language;
-        let running = self.is_session_running(&session.id);
-        let live_msg = self.live_drafts.get(&session.id).map(|draft| {
-            (
-                Message {
-                    id: draft.id.clone(),
-                    session_id: session.id.clone(),
-                    role: MessageRole::Assistant,
-                    content: draft.content.clone(),
-                    thinking: if draft.thinking.is_empty() {
-                        None
-                    } else {
-                        Some(draft.thinking.clone())
-                    },
-                    tool_calls: draft.tool_calls.clone(),
-                    provider_id: Some(session.provider_id.clone()),
-                    model: session.model.clone(),
-                    created_at: Utc::now(),
-                },
-                draft.plan.clone(),
-            )
-        });
-        let has_live = live_msg.is_some();
-        let pending_perms: Vec<PermissionRequest> = self
-            .pending_permissions
-            .iter()
-            .filter(|r| r.session_id == session.id)
-            .cloned()
-            .collect();
-        let input_ixs: Vec<usize> = self
-            .pending_inputs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.request.session_id == session.id)
-            .map(|(i, _)| i)
-            .collect();
-        let waiting = !pending_perms.is_empty() || !input_ixs.is_empty();
+        let has_live = self.live_drafts.contains_key(&session.id);
 
         let tail = div()
             .v_flex()
@@ -10011,38 +10143,13 @@ impl SameAppView {
                         ),
                 )
             })
-            .when_some(live_msg, |el, (m, plan)| {
-                el.child(self.render_message(ix, &m, Some(waiting), None, cx))
-                    .when_some(plan, |el, plan| {
-                        el.child(self.render_plan_card(&m.id, &plan, false, cx))
-                    })
-            })
-            // Only the first card takes keyboard answers.
-            .children(
-                pending_perms
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, req)| self.render_permission(req, i == 0, cx)),
-            )
-            .children(input_ixs.iter().enumerate().map(|(n, &i)| {
-                let first = n == 0 && self.pending_permissions.iter().all(|p| p.session_id != session.id);
-                self.render_user_input(&self.pending_inputs[i], first, cx)
-            }))
-            .when(
-                !running
-                    && session.status == SessionStatus::Interrupted
-                    && self
-                        .messages
-                        .last()
-                        .is_some_and(|m| m.role == MessageRole::User),
-                |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).child(t(
-                        lang,
-                        "前回の応答はアプリ終了で中断されました。もう一度送信してください",
-                        "The last reply was interrupted when the app closed. Send again to retry",
-                    )))
-                },
-            );
+            .child(self.render_chat_tail(
+                ix,
+                &session,
+                self.messages.last(),
+                ChatDensity::Full,
+                cx,
+            ));
         let tail_el = if has_live {
             let live_height = self.feed_live_content_height.clone();
             tail.on_prepaint(move |bounds, _, _| {
@@ -10068,11 +10175,13 @@ impl SameAppView {
         msg: &Message,
         live: Option<bool>,
         cached_markdown: Option<&Entity<TextViewState>>,
+        density: ChatDensity,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let is_user = msg.role == MessageRole::User;
+        let compact = density.is_compact();
 
         if is_user {
             let copy_text = split_error(&msg.content).0.to_string();
@@ -10091,16 +10200,14 @@ impl SameAppView {
                 .child(
                     div()
                         .v_flex()
-                        .max_w(gpui::relative(0.85))
+                        .max_w(gpui::relative(density.user_bubble_max()))
                         .gap_1()
                         .items_end()
                         .child(
                             div()
-                                .px_3()
-                                .py_2()
+                                .map(|el| if compact { el.px_2p5().py_1p5().text_xs() } else { el.px_3().py_2().text_sm() })
                                 .rounded(px(10.0))
                                 .bg(theme.secondary)
-                                .text_sm()
                                 .child(text_view.selectable(true)),
                         )
                         .child(
@@ -10154,13 +10261,14 @@ impl SameAppView {
         let error = error.map(str::to_string);
         // Only the session's latest reply offers to implement its plan (never on ReadOnly Party Leaders).
         let plan_actionable = !is_live
+            && !compact
             && self.messages.last().is_some_and(|m| m.id == msg.id)
             && !self.is_session_running(&msg.session_id)
             && !self.is_party_leader_session_cached(&msg.session_id);
 
         div()
             .v_flex()
-            .gap_2()
+            .map(|el| if compact { el.gap_1p5() } else { el.gap_2() })
             .group("msg")
             // Header
             .child(
@@ -10256,7 +10364,11 @@ impl SameAppView {
                                         if !this.expanded_thinking.remove(&key) {
                                             this.expanded_thinking.insert(key.clone());
                                         }
-                                        this.remeasure_feed_item(ix);
+                                        if compact {
+                                            this.remeasure_leader_feed_item(ix);
+                                        } else {
+                                            this.remeasure_feed_item(ix);
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -10276,7 +10388,7 @@ impl SameAppView {
             )
             // Tool calls (compact 1-line summary; full details live in the right-pane Tools view)
             .when(!msg.tool_calls.is_empty(), |el| {
-                el.child(self.render_tool_calls_summary(msg, cx))
+                el.child(self.render_tool_calls_summary(msg, density, cx))
             })
             // Message content
             .when(!body.trim().is_empty(), |el| {
@@ -10290,7 +10402,11 @@ impl SameAppView {
                         body.to_string(),
                     )
                 };
-                el.child(div().text_sm().child(text_view.selectable(true)))
+                el.child(
+                    div()
+                        .map(|el| if compact { el.text_xs() } else { el.text_sm() })
+                        .child(text_view.selectable(true)),
+                )
             })
             .when_some(plan, |el, plan| {
                 el.child(self.render_plan_card(&msg.id, &plan, plan_actionable, cx))
@@ -10409,7 +10525,12 @@ impl SameAppView {
         persisted + live
     }
 
-    fn render_tool_calls_summary(&self, msg: &Message, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool_calls_summary(
+        &self,
+        msg: &Message,
+        density: ChatDensity,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let (badge, color, summary) = summarize_tool_calls(&msg.tool_calls, lang);
@@ -10418,6 +10539,8 @@ impl SameAppView {
                 || (self.right_split && self.right_bottom_tab == RightTab::Tools))
             && self.selected_tool_turn_id.as_deref() == Some(msg.id.as_str());
         let msg_id = msg.id.clone();
+        let msg_sid = msg.session_id.clone();
+        let compact = density.is_compact();
 
         div()
             .id(SharedString::from(format!("tc-summary-{}", msg.id)))
@@ -10456,8 +10579,13 @@ impl SameAppView {
                     .text_color(theme.muted_foreground)
                     .child(t(lang, "詳細 →", "Details →")),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_tools_for_turn(msg_id.clone());
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if compact {
+                    // The Board has no Tools pane: open the session's full chat.
+                    this.open_session_tools_from_board(&msg_sid, msg_id.clone(), window, cx);
+                } else {
+                    this.open_tools_for_turn(msg_id.clone());
+                }
                 cx.notify();
             }))
             .into_any_element()
@@ -10963,9 +11091,12 @@ impl SameAppView {
     fn render_right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
 
+        // Never wider than the window minus the collapsed sidebar rail and a margin.
+        let width = (self.viewport_width - responsive::RAIL_COLLAPSED_WIDTH - 16.0)
+            .clamp(280.0, 380.0);
         div()
             .v_flex()
-            .w(px(380.0))
+            .w(px(width))
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
@@ -11461,9 +11592,14 @@ fn title_icon_button(
 }
 
 impl SameAppView {
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(
+        &self,
+        inbox_items: &[global_inbox::InboxItem],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
+        let bp = self.breakpoint();
 
         // Breadcrumb: the current project (the session title is already the
         // chat header), or the current settings page.
@@ -11489,6 +11625,9 @@ impl SameAppView {
                 crumbs.push(t(lang, "設定", "Settings").into());
                 crumbs.push(self.settings_section.title(lang).into());
             }
+        }
+        if bp.is_compact() && crumbs.len() > 1 {
+            crumbs.drain(..crumbs.len() - 1);
         }
         let crumb_count = crumbs.len();
         let can_return_to_chat = self.active_view != MainView::Chat;
@@ -11535,12 +11674,14 @@ impl SameAppView {
                                     }))
                             })
                             .child(gpui::img(crate::brand::shark_egg()).size(px(22.0)))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("SAME"),
-                            ),
+                            .when(!bp.is_compact(), |el| {
+                                el.child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("SAME"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -11585,34 +11726,15 @@ impl SameAppView {
                     .gap_0p5()
                     .pr_2()
                     .flex_shrink_0()
-                    .when_some(self.render_quota_rings(cx), |el, rings| {
-                        el.child(rings)
-                            .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(theme.border))
+                    .when(!bp.is_compact(), |el| {
+                        el.when_some(self.render_quota_rings(cx), |el, rings| {
+                            el.child(rings)
+                                .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(theme.border))
+                        })
                     })
-                    .child(
-                        Button::new("tb-quest-board")
-                            .xsmall()
-                            .when(self.active_view == MainView::QuestBoard, |b| b.primary())
-                            .when(self.active_view != MainView::QuestBoard, |b| b.ghost())
-                            .label(t(lang, "クエストボード", "Quest Board"))
-                            .tooltip(t(
-                                lang,
-                                "専用クエストボード画面を開閉",
-                                "Toggle dedicated Quest Board view",
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.active_view == MainView::QuestBoard {
-                                    this.close_quest_board(window, cx);
-                                } else {
-                                    let qid = this
-                                        .current_session()
-                                        .and_then(|s| s.quest_id.clone())
-                                        .or_else(|| this.selected_quest_filter.clone());
-                                    this.open_quest_board(qid, None);
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    .child(self.render_inbox_indicator(inbox_items, cx))
+                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(theme.border))
+                    .child(self.render_view_segment(&theme, cx))
                     .when(self.active_view == MainView::Chat, |el| {
                         el.child(
                             title_icon_button(
@@ -11680,6 +11802,19 @@ impl SameAppView {
 
 impl Render for SameAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport_width = f32::from(window.viewport_size().width);
+        // Side panes that would float over (and hide) the content collapse once when the
+        // window gets narrow; explicit opens afterwards still show them as drawers.
+        let board_overlay = self.board_right_pane_layout().1;
+        if board_overlay && !self.board_pane_was_overlay {
+            self.quest_board_ui.right_pane_open = false;
+        }
+        self.board_pane_was_overlay = board_overlay;
+        let chat_overlay = self.breakpoint().is_compact();
+        if chat_overlay && !self.chat_panel_was_overlay {
+            self.show_right_panel = false;
+        }
+        self.chat_panel_was_overlay = chat_overlay;
         if std::mem::take(&mut self.reload_open_file_pending) {
             self.reload_open_file_from_disk(window, cx);
         }
@@ -11718,10 +11853,22 @@ impl Render for SameAppView {
         }
 
         let theme = cx.theme().clone();
+        let inbox_items = self.collect_inbox_items();
+        let bp = self.breakpoint();
+        let right_panel_overlay = bp.is_compact();
         div()
             .id("same-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .key_context("SameApp")
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInbox, window, cx| {
+                this.toggle_global_inbox(window, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
                 this.create_new_session(window, cx);
                 cx.notify();
@@ -11749,15 +11896,27 @@ impl Render for SameAppView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
+                let board_focused = this.active_view == MainView::QuestBoard
+                    && this
+                        .quest_board_ui
+                        .leader_chat_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
                 if this.config.submit_key == SubmitKey::ModEnter && focused {
                     this.send_current_prompt(window, cx);
+                    cx.notify();
+                } else if this.config.submit_key == SubmitKey::ModEnter && board_focused {
+                    if let Some(qid) = this.quest_board_ui.selected_quest_id.clone() {
+                        this.send_board_leader_chat(&qid, window, cx);
+                    }
                     cx.notify();
                 } else {
                     cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
-                this.show_right_panel = !this.show_right_panel;
+                this.toggle_right_pane();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
@@ -11780,13 +11939,27 @@ impl Render for SameAppView {
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window);
-                    if this.show_skill_picker {
+                    if this.command_palette.open {
+                        this.close_command_palette(window, cx);
+                        cx.notify();
+                    } else if this.global_inbox.open {
+                        this.close_global_inbox(window, cx);
+                        cx.notify();
+                    } else if this.pending_quest_delete.take().is_some() {
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    } else if this.show_skill_picker {
                         this.show_skill_picker = false;
                         this.prompt_input.update(cx, |ta, cx| ta.focus(window, cx));
                         cx.notify();
                     } else if this.renaming_session_id.take().is_some()
                         || this.font_menu_open.take().is_some()
                     {
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    } else if this.dismiss_quest_inline_editors() {
+                        // Esc cancels a free-text Quest answer or a pending
+                        // destructive-action confirmation before anything else.
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     } else if this.active_view == MainView::QuestBoard {
@@ -11830,7 +12003,7 @@ impl Render for SameAppView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(&inbox_items, cx))
             .when(self.active_view == MainView::QuestBoard, |el| {
                 el.when_some(self.render_worktree_confirm_banner(cx), |e, banner| {
                     e.child(banner)
@@ -11839,6 +12012,7 @@ impl Render for SameAppView {
             .child(
                 div()
                     .h_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -11853,10 +12027,33 @@ impl Render for SameAppView {
                         MainView::Settings => self.render_settings_view(cx).into_any_element(),
                     })
                     .when(
-                        self.active_view == MainView::Chat && self.show_right_panel,
+                        self.active_view == MainView::Chat
+                            && self.show_right_panel
+                            && !right_panel_overlay,
                         |el| el.child(self.render_right_panel(cx)),
+                    )
+                    // Compact: the Files / Git panel floats over the chat as a drawer.
+                    .when(
+                        self.active_view == MainView::Chat
+                            && self.show_right_panel
+                            && right_panel_overlay,
+                        |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .occlude()
+                                    .shadow_lg()
+                                    .child(self.render_right_panel(cx)),
+                            )
+                        },
                     ),
             )
+            .when_some(self.render_quest_delete_dialog(cx), |el, d| el.child(d))
+            .when_some(self.render_inbox_panel(inbox_items, cx), |el, p| el.child(p))
+            .when_some(self.render_command_palette(cx), |el, p| el.child(p))
     }
 }
 

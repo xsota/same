@@ -1,4 +1,4 @@
-use gpui::{px, rgb, App, Pixels, Rgba, SharedString, Window};
+use gpui::{px, rgb, App, FontWeight, Hsla, Pixels, Rgba, SharedString, Styled, Window};
 use gpui_component::theme::{Theme, ThemeConfig, ThemeMode as GpuiThemeMode, ThemeRegistry};
 use same_core::{AppConfig, ColorTheme, ThemeMode};
 use std::rc::Rc;
@@ -168,17 +168,57 @@ fn mix(from: u32, to: u32, amount: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
+const STATUS_GREEN_HEX: u32 = 0x3FB950;
+const STATUS_AMBER_HEX: u32 = 0xD29922;
+const STATUS_RED_HEX: u32 = 0xF85149;
+
 pub fn status_green() -> Rgba {
-    rgb(0x3FB950)
+    rgb(STATUS_GREEN_HEX)
 }
 
 pub fn status_amber() -> Rgba {
-    rgb(0xD29922)
+    rgb(STATUS_AMBER_HEX)
 }
 
 pub fn status_red() -> Rgba {
-    rgb(0xF85149)
+    rgb(STATUS_RED_HEX)
 }
+
+/// Opacity of a status colour used as a tinted card/badge/banner fill.
+pub const STATUS_SURFACE_ALPHA: f32 = 0.08;
+/// Opacity of a status colour used as the border around a tinted surface.
+pub const STATUS_BORDER_ALPHA: f32 = 0.4;
+
+/// Tinted fill for cards, badges and banners that carry a status colour
+/// (`status_green()`, `status_amber()`, `accent()`, …). Text on it keeps the
+/// regular foreground / muted colours, which stay WCAG AA legible.
+pub fn status_surface(color: impl Into<Hsla>) -> Hsla {
+    color.into().opacity(STATUS_SURFACE_ALPHA)
+}
+
+/// Border paired with [`status_surface`].
+pub fn status_border(color: impl Into<Hsla>) -> Hsla {
+    color.into().opacity(STATUS_BORDER_ALPHA)
+}
+
+/// Three-step text hierarchy for workspace panels: title (`text_sm`
+/// semibold), body (`text_xs`) and caption (`text_xs`, muted).
+pub trait TextScale: Styled + Sized {
+    /// Section / card title.
+    fn text_title(self) -> Self {
+        self.text_sm().font_weight(FontWeight::SEMIBOLD)
+    }
+    /// Regular body copy.
+    fn text_body(self) -> Self {
+        self.text_xs()
+    }
+    /// Supplementary caption in `muted` (pass `theme.muted_foreground`).
+    fn text_caption(self, muted: impl Into<Hsla>) -> Self {
+        self.text_xs().text_color(muted.into())
+    }
+}
+
+impl<T: Styled> TextScale for T {}
 
 /// WCAG 2.1 relative luminance for a 0xRRGGBB sRGB colour.
 fn relative_luminance(hex: u32) -> f32 {
@@ -538,6 +578,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Status-tinted cards/banners ([`status_surface`]) keep body and muted
+    /// text legible, and their [`status_border`] stays distinguishable.
+    #[test]
+    fn status_surfaces_keep_text_legible() {
+        for (theme, mode, pal) in every_palette() {
+            let d = pal.colors();
+            for status in [
+                STATUS_GREEN_HEX,
+                STATUS_AMBER_HEX,
+                STATUS_RED_HEX,
+                pal.primary,
+            ] {
+                for base in [pal.background, pal.surface] {
+                    let tinted = mix(base, status, STATUS_SURFACE_ALPHA);
+                    let what = format!("{theme:?} {mode:?} status #{status:06X} surface");
+                    assert_aa(&format!("{what} foreground"), pal.foreground, tinted);
+                    assert_aa(&format!("{what} muted"), d.muted_foreground, tinted);
+                    let border = mix(base, status, STATUS_BORDER_ALPHA);
+                    assert!(
+                        contrast_ratio(border, tinted) > 1.1,
+                        "{what}: border #{border:06X} indistinguishable from #{tinted:06X}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_alpha_tokens_match_spec() {
+        assert!((STATUS_SURFACE_ALPHA - 0.08).abs() < f32::EPSILON);
+        assert!((STATUS_BORDER_ALPHA - 0.4).abs() < f32::EPSILON);
+        let fill = status_surface(status_green());
+        let border = status_border(status_green());
+        assert!((fill.a - 0.08).abs() < 1e-6);
+        assert!((border.a - 0.4).abs() < 1e-6);
     }
 
     /// A misspelt key would be dropped silently when the JSON is parsed back

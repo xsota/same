@@ -232,9 +232,37 @@ impl SameAppView {
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                 })
-                .child(format!(
-                    "🔒 {}",
-                    super::quest::party_leader_read_only_badge_label(lang)
+                .child(super::quest::icon_label(
+                    gpui_kit_assets::IconName::Lock,
+                    super::quest::party_leader_read_only_badge_label(lang),
+                ))
+                .into_any_element();
+        }
+        if let Some(tip) = self.quest_mode_lock_tooltip(session) {
+            // Former Leaders and sessions of a Quest still being planned run Read Only
+            // (`resolve_chat_session_execution_policy`), so show a locked chip, not a picker.
+            let theme = cx.theme().clone();
+            let tip = tip.to_string();
+            return div()
+                .id("composer-mode-locked-quest")
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(crate::theme::status_border(theme.muted_foreground))
+                .bg(crate::theme::status_surface(theme.muted_foreground))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .child(super::quest::icon_label(
+                    gpui_kit_assets::IconName::Lock,
+                    t(lang, "読取専用", "Read Only"),
                 ))
                 .into_any_element();
         }
@@ -354,7 +382,9 @@ impl SameAppView {
                 .pending_inputs
                 .iter()
                 .any(|p| Some(&p.request.session_id) == sid.as_ref());
-        if more {
+        if self.active_view != super::MainView::Chat {
+            // Answered from the Board side chat: keep focus on the Board.
+        } else if more {
             self.focus_approval = true;
         } else {
             self.prompt_input.update(cx, |s, cx| s.focus(window, cx));

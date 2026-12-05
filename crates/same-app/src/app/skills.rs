@@ -1959,7 +1959,7 @@ impl SameAppView {
 
         div()
             .v_flex()
-            .w(px(340.0))
+            .w(self.list_pane_w(340.0))
             .flex_shrink_0()
             .h_full()
             .border_r_1()
@@ -2565,11 +2565,13 @@ impl SameAppView {
                         el.child(
                             div()
                                 .h_flex()
+                                .flex_wrap()
                                 .gap_1p5()
                                 .items_center()
                                 .child(
                                     div()
                                         .w(px(240.0))
+                                        .max_w_full()
                                         .child(Input::new(&self.skills_ui.rename_input).small()),
                                 )
                                 .child(

@@ -1392,30 +1392,9 @@ impl SameAppView {
     ) -> AnyElement {
         let lang = self.config.language;
         if self.is_party_leader_session_cached(&session.id) {
-            let theme = cx.theme().clone();
-            let tip = super::quest::party_leader_read_only_tooltip(lang).to_string();
-            return div()
-                .id("chat-header-leader-readonly")
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.info.opacity(0.45))
-                .bg(theme.info.opacity(0.14))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.info)
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
-                .child(format!(
-                    "🔒 {}",
-                    super::quest::party_leader_read_only_badge_label(lang)
-                ))
-                .into_any_element();
+            // The Leader's Read Only (delegation only) lock is shown once, as the
+            // mode chip inside the composer; the header stays free of it.
+            return div().into_any_element();
         }
         let sid = session.id.clone();
         let sw = self.session_workdir_record(&sid);

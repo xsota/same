@@ -311,7 +311,7 @@ impl SameAppView {
             .min_w_0()
             .bg(theme.background)
             .overflow_y_scroll()
-            .child(div().p_6().max_w(px(880.0)).child(body))
+            .child(div().p(self.page_padding()).max_w(px(880.0)).child(body))
     }
 
     fn render_quota_card(&self, provider: &ProviderConfig, lang: Language, theme: &Theme) -> Div {

@@ -631,7 +631,7 @@ impl SameAppView {
         // Left pane: filters + search + memory list
         let list_pane = div()
             .v_flex()
-            .w(px(340.0))
+            .w(self.list_pane_w(340.0))
             .h_full()
             .flex_shrink_0()
             .border_r_1()
