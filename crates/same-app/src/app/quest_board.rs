@@ -1823,6 +1823,7 @@ impl SameAppView {
     pub(super) fn refresh_quest_board_state(&mut self) {
         self.refresh_quest_board_state_inner();
         self.refresh_board_quest_digest();
+        self.refresh_clear_worktree_snapshot();
     }
 
     fn refresh_quest_board_state_inner(&mut self) {
