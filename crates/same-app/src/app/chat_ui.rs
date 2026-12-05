@@ -215,7 +215,20 @@ impl SameAppView {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.sessions.iter().find(|s| s.id == session_id).cloned() else {
+        let Some(session) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .cloned()
+            .or_else(|| {
+                self.quest_board_ui
+                    .leader_session
+                    .as_ref()
+                    .filter(|s| s.id == session_id)
+                    .cloned()
+            })
+            .or_else(|| self.storage.get_session(session_id).ok().flatten())
+        else {
             return;
         };
         let project_id = session.project_id.clone();
@@ -230,7 +243,7 @@ impl SameAppView {
                 );
             } else {
                 self.close_quest_board(window, cx);
-                self.select_session(session.id.clone(), window, cx);
+                self.jump_to_session(Some(project_id), session.id.clone(), window, cx);
             }
         }
         self.open_tools_for_turn(msg_id);

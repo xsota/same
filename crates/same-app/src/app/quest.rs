@@ -493,11 +493,17 @@ impl SameAppView {
                 .is_some()
     }
 
-    /// Refreshes project quests and the active quest's latest plan & structured questions from SQLite.
-    /// Called on session switch, `SameEvent::Quest*`, and MCP `quest_*` tool completion.
+    /// Refreshes project quests, the active quest's state, and cross-project digests from SQLite.
+    /// Called on project reload, `SameEvent::Quest*`, and MCP `quest_*` tool completion.
     pub(super) fn refresh_active_quest_state(&mut self) {
         self.refresh_active_quest_state_inner();
         self.refresh_quest_digests();
+    }
+
+    /// Refreshes only the active quest's state without rebuilding cross-project digests.
+    /// Used on session switches where Quest history across other projects has not changed.
+    pub(super) fn refresh_active_quest_state_for_selection(&mut self) {
+        self.refresh_active_quest_state_inner();
     }
 
     fn refresh_active_quest_state_inner(&mut self) {

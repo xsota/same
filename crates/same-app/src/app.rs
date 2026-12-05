@@ -2078,7 +2078,7 @@ impl SameAppView {
         if next_root != self.loaded_workspace_root {
             self.reload_workspace_files(cx);
         }
-        self.refresh_active_quest_state();
+        self.refresh_active_quest_state_for_selection();
         self.prompt_input.update(cx, |s, cx| s.focus(window, cx));
     }
 

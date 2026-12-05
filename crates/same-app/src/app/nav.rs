@@ -426,7 +426,16 @@ impl SameAppView {
 
     /// Deletes a Quest after the confirmation dialog.
     fn delete_quest_confirmed(&mut self, qid: &str) {
-        let _ = self.storage.delete_quest(qid);
+        if let Err(e) = self.storage.delete_quest(qid) {
+            self.note(
+                super::NoteKind::Error,
+                match self.config.language {
+                    Language::Ja => format!("クエストを削除できませんでした: {e:#}"),
+                    Language::En => format!("Could not delete Quest: {e:#}"),
+                },
+            );
+            return;
+        }
         self.quests.retain(|q| q.id != qid);
         self.quest_board_ui.quests.retain(|q| q.id != qid);
         self.quest_digests.remove(qid);

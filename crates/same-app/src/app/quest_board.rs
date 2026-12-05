@@ -233,6 +233,16 @@ impl QuestInheritDraft {
     }
 }
 
+/// Snapshot of the Leader side-chat feed window used to keep `gpui::ListState`
+/// item measurements synchronized even when the 60-message cap rolls over.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct LeaderFeedSync {
+    pub session_id: Option<String>,
+    pub item_count: usize,
+    pub first_msg_id: Option<String>,
+    pub last_msg_id: Option<String>,
+}
+
 pub(super) struct QuestBoardUiState {
     pub viewing_project_id: Option<String>,
     pub selected_quest_id: Option<String>,
@@ -269,8 +279,8 @@ pub(super) struct QuestBoardUiState {
     pub leader_session: Option<same_core::Session>,
     /// Virtualized, tail-following feed of the side chat (same renderer as the full chat).
     pub leader_feed: gpui::ListState,
-    /// `(leader session id, item count)` the feed was last synced to.
-    pub leader_feed_synced: std::cell::RefCell<(Option<String>, usize)>,
+    /// Snapshot of the feed window (`session_id`, `item_count`, boundary message IDs) last synced.
+    pub leader_feed_synced: std::cell::RefCell<LeaderFeedSync>,
 
     // 3-pane & view toggles
     /// Right pane (Inspector / Leader) visible. Its width survives collapse.
@@ -366,7 +376,7 @@ impl QuestBoardUiState {
             plan_review_show_unchanged: false,
             leader_session: None,
             leader_feed,
-            leader_feed_synced: std::cell::RefCell::new((None, 0)),
+            leader_feed_synced: std::cell::RefCell::new(LeaderFeedSync::default()),
             right_pane_open: true,
             right_tab: BoardRightTab::Leader,
             right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
@@ -1832,7 +1842,7 @@ impl SameAppView {
         if let Some(sid) = target_sid {
             self.select_session(sid, window, cx);
         } else {
-            self.refresh_active_quest_state();
+            self.refresh_active_quest_state_for_selection();
         }
     }
 
@@ -2419,25 +2429,44 @@ impl SameAppView {
 
         // Feed: stored messages + one trailing item (live reply, cards).
         let item_count = self.quest_board_ui.leader_messages.len() + 1;
+        let first_msg_id = self
+            .quest_board_ui
+            .leader_messages
+            .first()
+            .map(|m| m.id.clone());
+        let last_msg_id = self
+            .quest_board_ui
+            .leader_messages
+            .last()
+            .map(|m| m.id.clone());
         {
             let mut synced = self.quest_board_ui.leader_feed_synced.borrow_mut();
             let feed = &self.quest_board_ui.leader_feed;
-            if synced.0.as_deref() != Some(session.id.as_str()) {
+            if synced.session_id.as_deref() != Some(session.id.as_str()) {
                 feed.reset(item_count);
                 feed.set_follow_mode(gpui::FollowMode::Tail);
-            } else if synced.1 != item_count {
-                let old = synced.1;
-                if item_count > old && old > 0 {
+            } else if synced.item_count != item_count {
+                let old = synced.item_count;
+                if item_count > old && old > 0 && synced.first_msg_id == first_msg_id {
                     // New messages replace the old tail item and append.
                     feed.splice(old - 1..old, item_count - old + 1);
                 } else {
                     feed.reset(item_count);
                 }
+            } else if synced.first_msg_id != first_msg_id || synced.last_msg_id != last_msg_id {
+                // Retained history rolled over at the 60-message cap or was replaced:
+                // indices shifted, so remeasure all rows instead of only the live tail.
+                feed.remeasure_items(0..item_count);
             } else {
                 // The live reply grows in place.
                 feed.remeasure_items(item_count - 1..item_count);
             }
-            *synced = (Some(session.id.clone()), item_count);
+            *synced = LeaderFeedSync {
+                session_id: Some(session.id.clone()),
+                item_count,
+                first_msg_id,
+                last_msg_id,
+            };
         }
 
         let empty_hint = self.quest_board_ui.leader_messages.is_empty()
