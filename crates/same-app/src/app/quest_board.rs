@@ -6995,14 +6995,40 @@ impl SameAppView {
                                 .border_color(status_border(status_amber()))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(status_amber())
-                                        .child(icon_label(IconName::TriangleAlert, t(
-                                            lang,
-                                            "未マージ / 未コミットの Worktree があります",
-                                            "Unmerged / Dirty Isolated Worktrees Detected",
-                                        ))),
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(status_amber())
+                                                .child(icon_label(IconName::TriangleAlert, t(
+                                                    lang,
+                                                    "未マージ / 未コミットの Worktree があります",
+                                                    "Unmerged / Dirty Isolated Worktrees Detected",
+                                                ))),
+                                        )
+                                        .child({
+                                            let q_recheck = quest.clone();
+                                            Button::new("qb-clear-wt-recheck")
+                                                .xsmall()
+                                                .outline()
+                                                .label(t(lang, "再確認", "Recheck"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let (w, u, d) = this.inspect_clear_worktree_snapshot(&q_recheck);
+                                                    if let Some(draft) = this.quest_board_ui.clear_draft.as_mut() {
+                                                        if draft.quest_id == q_recheck.id {
+                                                            draft.cached_worktree_warnings = w;
+                                                            draft.cached_unmerged_worktrees = u;
+                                                            draft.cached_dirty_worktrees = d;
+                                                            draft.acknowledged_blockers = None;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                        }),
                                 )
                                 .children(worktree_warnings.into_iter().enumerate().map(
                                     |(w_idx, (m, wt))| {
