@@ -683,7 +683,7 @@ impl SameAppView {
             .unwrap_or_else(|| (self.config.default_provider_id.clone(), None, None));
         let is_planning_compatible = |id: &str| {
             self.config.find_provider(id).is_some_and(|p| {
-                p.enabled && same_agent::AgentManager::capabilities_for(p.kind).supports_read_only
+                p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only
             })
         };
         if !is_planning_compatible(&provider_id) {
@@ -692,7 +692,7 @@ impl SameAppView {
                 .config
                 .providers
                 .iter()
-                .find(|p| p.enabled && same_agent::AgentManager::capabilities_for(p.kind).supports_read_only)
+                .find(|p| p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only)
             {
                 provider_id = fallback.id.clone();
                 model = None;

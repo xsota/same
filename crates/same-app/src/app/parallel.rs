@@ -638,7 +638,7 @@ impl SameAppView {
                         let caps = self
                             .config
                             .find_provider(&sess.provider_id)
-                            .map(|p| AgentManager::capabilities_for(p.kind));
+                            .map(AgentManager::provider_capabilities);
                         if caps.is_some_and(|c| !c.supports_read_only) {
                             self.note(
                                 NoteKind::Warning,

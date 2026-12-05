@@ -6793,7 +6793,7 @@ impl SameAppView {
         let check = self.provider_checks.get(&p.id);
         let connect_res = self.connect_results.get(&p.id);
         let login_res = self.login_results.get(&p.id);
-        let caps = AgentManager::capabilities_for(p.kind);
+        let caps = AgentManager::provider_capabilities(p);
         let is_default = self.config.default_provider_id == p.id;
         let is_editing = self.editing_provider_id.as_deref() == Some(p.id.as_str());
         let is_builtin = matches!(

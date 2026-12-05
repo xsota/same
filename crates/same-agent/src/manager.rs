@@ -880,6 +880,15 @@ impl AgentManager {
         }
     }
 
+    pub fn provider_capabilities(provider: &ProviderConfig) -> ProviderCapabilities {
+        let mut caps = Self::capabilities_for(provider.kind);
+        if crate::grok::is_grok(provider) {
+            // Plan mode still allows writes and the CLI can fall back if its sandbox fails.
+            caps.supports_read_only = false;
+        }
+        caps
+    }
+
     /// Checks that the provider's command runs where the project at `cwd`
     /// would run it (natively, or inside WSL).
     pub async fn check_provider(
@@ -888,7 +897,7 @@ impl AgentManager {
         exec: ExecPreference,
         cwd: &Path,
     ) -> ProviderCheckResult {
-        let caps = Self::capabilities_for(provider.kind);
+        let caps = Self::provider_capabilities(provider);
         let target = resolve_target(exec, cwd).await;
         let mut cmd = build_command(
             &target,
@@ -1185,6 +1194,11 @@ impl AgentManager {
         ))
         .await?;
 
+        if crate::grok::is_grok(provider) && client.authenticated_with.is_none() {
+            client.shutdown().await;
+            anyhow::bail!("Grok authentication required. Run `grok login` or set XAI_API_KEY.");
+        }
+
         let info = client
             .init_result
             .agent_info
@@ -1475,6 +1489,12 @@ impl AgentManager {
     /// Starts a prompt turn on the given session, rejecting duplicate runs on
     /// the same session or runs exceeding `max_concurrent_sessions`.
     pub fn try_start_prompt(&self, req: PromptRequest) -> Result<()> {
+        if req.read_only && !Self::provider_capabilities(&req.provider).supports_read_only {
+            anyhow::bail!(
+                "Provider '{}' cannot enforce Read Only execution",
+                req.provider.name
+            );
+        }
         {
             let mut state = self.active_state.lock().unwrap();
             if state.updating_providers.contains(&req.provider.id) {

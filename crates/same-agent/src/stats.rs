@@ -101,7 +101,7 @@ pub async fn fetch_stats(
                     .join("sessions");
                 return tokio::task::spawn_blocking(move || {
                     let resolved = root.canonicalize().unwrap_or(root);
-                    let report = local_report(scan_grok(&resolved, first, today)?);
+                    let report = scan_grok(&resolved, first, today)?;
                     Ok((report, Some(resolved)))
                 })
                 .await?;
@@ -463,10 +463,10 @@ fn scan_claude(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option
 }
 
 // Same per-turn store the official `grok usage <session-id>` command reads.
-fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option<TokenStats>> {
+fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<StatsReport> {
     let projects = match std::fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(local_report(None)),
         Err(err) => return Err(err).with_context(|| format!("failed to read {}", root.display())),
     };
     let mut tally = Tally::default();
@@ -505,7 +505,9 @@ fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option<T
                     continue;
                 }
                 if turn["usageIsIncomplete"].as_bool() == Some(true) {
-                    return Ok(None);
+                    return Ok(StatsReport::Unavailable(
+                        "Grok usage records for this period are incomplete".into(),
+                    ));
                 }
                 let counts = grok_counts(turn);
                 tally.days.entry(day).or_default().add(&counts);
@@ -528,7 +530,9 @@ fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option<T
             }
         }
     }
-    Ok(has_history.then(|| tally.finish(first, today, None)))
+    Ok(local_report(
+        has_history.then(|| tally.finish(first, today, None)),
+    ))
 }
 
 fn grok_counts(usage: &Value) -> TokenCounts {
@@ -1033,7 +1037,9 @@ mod tests {
             fork["sessionId"] = serde_json::json!(cwd);
             std::fs::write(dir.join("usage.json"), fork.to_string()).unwrap();
         }
-        let stats = scan_grok(root.path(), d(5), d(6)).unwrap().unwrap();
+        let StatsReport::Available(stats) = scan_grok(root.path(), d(5), d(6)).unwrap() else {
+            panic!("expected token totals");
+        };
         assert_eq!(
             stats.total,
             TokenCounts {
@@ -1045,6 +1051,18 @@ mod tests {
         );
         assert_eq!(stats.models, vec![("grok".into(), stats.total)]);
         assert_eq!(stats.days[1].1, TokenCounts::default());
+
+        let mut incomplete = record;
+        incomplete["turns"][0]["usageIsIncomplete"] = serde_json::json!(true);
+        std::fs::write(
+            root.path().join("project-a/sess-1/usage.json"),
+            incomplete.to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            scan_grok(root.path(), d(5), d(6)).unwrap(),
+            StatsReport::Unavailable(reason) if reason.contains("incomplete")
+        ));
     }
 
     #[test]
