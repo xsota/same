@@ -581,6 +581,20 @@ impl SameAppView {
         self.quest_digests.insert(quest.id.clone(), digest);
     }
 
+    /// Updates a single Quest's cached [`QuestDigest`] from SQLite (or removes it if deleted
+    /// or its project no longer exists).
+    pub(super) fn refresh_quest_digest_by_id(&mut self, quest_id: &str) {
+        match self.storage.get_quest(quest_id).ok().flatten() {
+            Some(q) if self.projects.iter().any(|p| p.id == q.project_id) => {
+                let digest = self.load_quest_digest(&q);
+                self.quest_digests.insert(q.id.clone(), digest);
+            }
+            _ => {
+                self.quest_digests.remove(quest_id);
+            }
+        }
+    }
+
     /// Digests of the given project's Quests in list order. A Quest whose digest is not
     /// cached yet (created since the last refresh) gets a minimal one so it never vanishes.
     pub(super) fn project_digests(&self, project_id: Option<&str>) -> Vec<QuestDigest> {
@@ -675,7 +689,11 @@ impl SameAppView {
                 Language::En => format!("Remove worktree '{}'", path.display()),
             },
         });
-        let mut digests: Vec<&QuestDigest> = self.quest_digests.values().collect();
+        let mut digests: Vec<&QuestDigest> = self
+            .quest_digests
+            .values()
+            .filter(|d| self.projects.iter().any(|p| p.id == d.project_id))
+            .collect();
         // Stable order: current project first, then by project / title.
         let current = self.selected_project_id.as_deref();
         digests.sort_by(|a, b| {

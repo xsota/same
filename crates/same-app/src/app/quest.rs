@@ -493,11 +493,76 @@ impl SameAppView {
                 .is_some()
     }
 
-    /// Refreshes project quests, the active quest's state, and cross-project digests from SQLite.
-    /// Called on project reload, `SameEvent::Quest*`, and MCP `quest_*` tool completion.
+    /// Refreshes project quests, the active quest's state, and affected cached digests from SQLite.
+    /// Does a full cross-project digest rebuild only when the cache has not been populated yet.
     pub(super) fn refresh_active_quest_state(&mut self) {
         self.refresh_active_quest_state_inner();
-        self.refresh_quest_digests();
+        if self.quest_digests.is_empty() && !self.projects.is_empty() {
+            self.refresh_quest_digests();
+            return;
+        }
+        let active_qid = self.quest_ui.active_quest_id.clone();
+        let board_qid = self.quest_board_ui.selected_quest_id.clone();
+        if let Some(qid) = active_qid.as_deref() {
+            self.refresh_quest_digest_by_id(qid);
+        }
+        if let Some(qid) = board_qid.as_deref() {
+            if Some(qid) != active_qid.as_deref() {
+                self.refresh_quest_digest_by_id(qid);
+            }
+        }
+        // Ensure any newly created Quests in the current project get an initial digest.
+        let missing: Vec<String> = self
+            .quests
+            .iter()
+            .filter(|q| !self.quest_digests.contains_key(&q.id))
+            .map(|q| q.id.clone())
+            .collect();
+        for qid in missing {
+            self.refresh_quest_digest_by_id(&qid);
+        }
+    }
+
+    /// Refreshes active quest state and updates only the affected Quest's cached digest.
+    /// Used for live Quest events and completed Quest MCP tool calls so active runs do not
+    /// repeatedly reload unrelated Quest history across other projects.
+    pub(super) fn refresh_quest_state_for_quest(&mut self, quest_id: &str) {
+        self.refresh_active_quest_state_inner();
+        if self.quest_digests.is_empty() && !self.projects.is_empty() {
+            self.refresh_quest_digests();
+        } else {
+            self.refresh_quest_digest_by_id(quest_id);
+        }
+    }
+
+    /// Resolves the `quest_id` owning `session_id` from in-memory caches or SQLite.
+    pub(super) fn session_quest_id(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.quest_id.clone())
+            .or_else(|| {
+                self.active_session_meta
+                    .get(session_id)
+                    .and_then(|s| s.quest_id.clone())
+            })
+            .or_else(|| {
+                self.storage
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.quest_id)
+            })
+    }
+
+    /// Refreshes active quest state and updates only the digest of the Quest associated with
+    /// `session_id` (falling back to `refresh_active_quest_state` when unknown).
+    pub(super) fn refresh_quest_state_for_session(&mut self, session_id: &str) {
+        if let Some(qid) = self.session_quest_id(session_id) {
+            self.refresh_quest_state_for_quest(&qid);
+        } else {
+            self.refresh_active_quest_state();
+        }
     }
 
     /// Refreshes only the active quest's state without rebuilding cross-project digests.

@@ -4008,7 +4008,7 @@ impl SameAppView {
                         self.on_leader_dynamic_runtime_tool_completed(&session_id, &title, cx);
                         changed = true;
                     } else if incoming_completed_quest_tool {
-                        self.refresh_active_quest_state();
+                        self.refresh_quest_state_for_session(&session_id);
                         changed = true;
                     }
                     return (changed, false);
@@ -4058,7 +4058,7 @@ impl SameAppView {
                     self.on_leader_dynamic_runtime_tool_completed(&session_id, &title, cx);
                     changed = true;
                 } else if completed_quest_tool {
-                    self.refresh_active_quest_state();
+                    self.refresh_quest_state_for_session(&session_id);
                     changed = true;
                 }
                 if self.is_selected_session(&session_id) {
@@ -4200,13 +4200,8 @@ impl SameAppView {
                     same_core::TurnFinishOutcome::Succeeded,
                     cx,
                 );
-                if self
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == session_id)
-                    .is_some_and(|s| s.quest_id.is_some())
-                {
-                    self.refresh_active_quest_state();
+                if let Some(qid) = self.session_quest_id(&session_id) {
+                    self.refresh_quest_state_for_quest(&qid);
                 }
             }
             SameEvent::SessionCancelled { session_id } => {
@@ -4309,13 +4304,13 @@ impl SameAppView {
             | SameEvent::MemoryProposalCreated { .. } => {
                 self.refresh_memory_state(cx);
             }
-            SameEvent::QuestUpdated { .. }
-            | SameEvent::QuestPlanProposed { .. }
-            | SameEvent::QuestPlanApproved { .. }
-            | SameEvent::QuestQuestionAdded { .. }
-            | SameEvent::QuestRunUpdated { .. }
-            | SameEvent::QuestTaskUpdated { .. } => {
-                self.refresh_active_quest_state();
+            SameEvent::QuestUpdated { quest_id, .. }
+            | SameEvent::QuestPlanProposed { quest_id, .. }
+            | SameEvent::QuestPlanApproved { quest_id, .. }
+            | SameEvent::QuestQuestionAdded { quest_id, .. }
+            | SameEvent::QuestRunUpdated { quest_id, .. }
+            | SameEvent::QuestTaskUpdated { quest_id, .. } => {
+                self.refresh_quest_state_for_quest(&quest_id);
             }
         }
         (true, false)
@@ -6236,6 +6231,15 @@ impl SameAppView {
                             move |this, window, cx| {
                                 let _ = this.storage.delete_project(&pid_del);
                                 this.projects.retain(|p| p.id != pid_del);
+                                this.quest_digests
+                                    .retain(|_, d| d.project_id != pid_del);
+                                if this.quest_board_ui.viewing_project_id.as_deref()
+                                    == Some(pid_del.as_str())
+                                {
+                                    this.quest_board_ui.viewing_project_id = None;
+                                    this.quest_board_ui.selected_quest_id = None;
+                                    this.quest_board_ui.quests.clear();
+                                }
                                 if this.selected_project_id.as_deref() == Some(pid_del.as_str()) {
                                     match this.projects.first().map(|p| p.id.clone()) {
                                         Some(next) => this.select_project(next, window, cx),
@@ -11968,13 +11972,30 @@ impl Render for SameAppView {
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     } else if this.active_view == MainView::QuestBoard {
-                        if this.quest_board_ui.dismiss_active_overlay()
-                            || this.quest_board_ui.selected_task_id.take().is_some()
+                        if this.quest_board_ui.dismiss_active_overlay() {
+                            window.focus(&this.focus_handle, cx);
+                        } else if this.quest_board_ui.right_pane_open
+                            && this.quest_board_selected_quest().is_some()
+                            && this.board_right_pane_layout().1
                         {
+                            // Compact/narrow Board: dismiss the floating Inspector/Leader drawer
+                            // before clearing selection or leaving the Board.
+                            this.quest_board_ui.right_pane_open = false;
+                            window.focus(&this.focus_handle, cx);
+                        } else if this.quest_board_ui.selected_task_id.take().is_some() {
                             window.focus(&this.focus_handle, cx);
                         } else {
                             this.close_quest_board(window, cx);
                         }
+                        cx.notify();
+                    } else if this.active_view == MainView::Chat
+                        && this.show_right_panel
+                        && this.breakpoint().is_compact()
+                    {
+                        // Compact Chat: dismiss the floating Files/Tools drawer before cancelling
+                        // a running prompt.
+                        this.show_right_panel = false;
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     } else if this.active_view == MainView::Settings {
                         if this.settings_section == SettingsSection::Mcp
