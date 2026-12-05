@@ -1538,6 +1538,37 @@ impl SameAppView {
         cx.notify();
     }
 
+    /// Refreshes the cached Quest Clear worktree snapshot when an in-app merge or removal
+    /// changes worktree state while the confirmation overlay is open.
+    pub(super) fn refresh_clear_worktree_snapshot(&mut self) {
+        let Some(quest_id) = self
+            .quest_board_ui
+            .clear_draft
+            .as_ref()
+            .map(|d| d.quest_id.clone())
+        else {
+            return;
+        };
+        let Some(quest) = self
+            .quest_board_ui
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .cloned()
+        else {
+            return;
+        };
+        let (w, u, d) = self.inspect_clear_worktree_snapshot(&quest);
+        if let Some(draft) = self.quest_board_ui.clear_draft.as_mut() {
+            if draft.quest_id == quest.id {
+                draft.cached_worktree_warnings = w;
+                draft.cached_unmerged_worktrees = u;
+                draft.cached_dirty_worktrees = d;
+                draft.acknowledged_blockers = None;
+            }
+        }
+    }
+
     /// Confirms Quest Clear using the user-reviewed final report, checked success criteria,
     /// and Project Memory extraction toggle.
     pub(super) fn submit_quest_clear_confirmation(

@@ -702,6 +702,7 @@ impl SameAppView {
                         self.session_workdirs.insert(sid.to_string(), sw);
                         self.agent_manager.release_session(sid);
                         self.reload_workspace_files(cx);
+                        self.refresh_clear_worktree_snapshot();
                         self.note(
                             NoteKind::Success,
                             match lang {
@@ -839,6 +840,7 @@ impl SameAppView {
                             },
                         );
                         self.reload_workspace_files(cx);
+                        self.refresh_clear_worktree_snapshot();
                     }
                     Err(err) => self.note(NoteKind::Error, format!("{err:#}")),
                 }
@@ -931,6 +933,7 @@ impl SameAppView {
                         self.session_workdirs.remove(&session_id);
                         self.agent_manager.release_session(&session_id);
                         self.reload_workspace_files(cx);
+                        self.refresh_clear_worktree_snapshot();
                         self.note(
                             NoteKind::Success,
                             t(lang, "Worktree を削除しました", "Removed worktree"),
