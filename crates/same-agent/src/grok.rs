@@ -52,6 +52,21 @@ pub(crate) fn auth_methods(provider: &ProviderConfig) -> Vec<String> {
     }
 }
 
+/// Staged skills need the native shell route. The shared leader can ignore
+/// skills in pluginDirs and ignores changes to those directories on load.
+pub(crate) fn use_dedicated_agent(args: &mut Vec<String>) -> Result<()> {
+    let agent = args
+        .iter()
+        .position(|arg| arg == "agent")
+        .ok_or_else(|| anyhow!("Grok skill delivery requires the `grok agent stdio` command"))?;
+    if let Some(leader) = args[agent + 1..].iter().position(|arg| arg == "--leader") {
+        args[agent + 1 + leader] = "--no-leader".into();
+    } else if !args[agent + 1..].iter().any(|arg| arg == "--no-leader") {
+        args.insert(agent + 1, "--no-leader".into());
+    }
+    Ok(())
+}
+
 /// `_meta` for `session/new` / `session/load`. `plugin_dirs` are absolute
 /// paths as the agent sees them.
 pub(crate) fn session_meta(
@@ -261,6 +276,19 @@ mod tests {
             default_model: None,
             models: vec![],
             description: String::new(),
+        }
+    }
+
+    #[test]
+    fn staged_skills_use_a_dedicated_agent_even_if_leader_was_requested() {
+        for initial in [
+            vec!["--no-auto-update", "agent", "stdio"],
+            vec!["--no-auto-update", "agent", "--leader", "stdio"],
+            vec!["--no-auto-update", "agent", "--no-leader", "stdio"],
+        ] {
+            let mut args = initial.into_iter().map(str::to_string).collect();
+            use_dedicated_agent(&mut args).unwrap();
+            assert_eq!(args, ["--no-auto-update", "agent", "--no-leader", "stdio"]);
         }
     }
 

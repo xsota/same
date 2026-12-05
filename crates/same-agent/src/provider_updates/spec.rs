@@ -143,7 +143,7 @@ static BUILTIN_SPECS: &[ProviderUpdateSpec] = &[
         release_notes_url: Some("https://x.ai/cli/changelog"),
         npm_package: None,
         homebrew: None,
-        winget_id: None,
+        winget_id: Some("xAI.GrokBuild"),
         scoop_app: None,
         self_update_args: Some(SELF_UPDATE_UPDATE),
         min_compatible_version: None,

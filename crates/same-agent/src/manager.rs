@@ -333,6 +333,7 @@ struct AcpSessionHandle {
     /// the updated skill roots.
     skill_args: Vec<String>,
     skill_env: std::collections::BTreeMap<String, String>,
+    skill_plugins: Option<(Vec<String>, String)>,
     mcp_hash: String,
     client: Arc<AcpClient>,
     acp_session_id: String,
@@ -2059,6 +2060,16 @@ impl AgentManager {
             .as_ref()
             .map(|d| d.extra_env.clone())
             .unwrap_or_default();
+        let wanted_skill_plugins = req
+            .skill_delivery
+            .as_ref()
+            .filter(|delivery| !delivery.acp_plugin_dirs.is_empty())
+            .map(|delivery| {
+                (
+                    delivery.acp_plugin_dirs.clone(),
+                    delivery.deployment_hash.clone(),
+                )
+            });
         let wanted_mcp_hash = mcp_plan.mcp_hash.clone();
         {
             let existing = {
@@ -2075,6 +2086,7 @@ impl AgentManager {
                         && ext_ok
                         && handle.skill_args == wanted_skill_args
                         && handle.skill_env == wanted_skill_env
+                        && handle.skill_plugins == wanted_skill_plugins
                         && handle.mcp_hash == wanted_mcp_hash
                     {
                         Some((
@@ -2137,8 +2149,11 @@ impl AgentManager {
         if let Some(delivery) = &req.skill_delivery {
             acp_cfg.args.extend(delivery.extra_args.iter().cloned());
             acp_cfg.env.extend(delivery.extra_env.clone());
-            acp_cfg.session_meta =
-                crate::grok::session_meta(&req.provider, &delivery.acp_plugin_dirs);
+            if crate::grok::is_grok(&req.provider) && !delivery.acp_plugin_dirs.is_empty() {
+                crate::grok::use_dedicated_agent(&mut acp_cfg.args)?;
+                acp_cfg.session_meta =
+                    crate::grok::session_meta(&req.provider, &delivery.acp_plugin_dirs);
+            }
         }
         let (client, mut acp_rx) = if req.read_only {
             AcpClient::spawn_read_only(acp_cfg).await?
@@ -2495,6 +2510,7 @@ impl AgentManager {
                 read_only: req.read_only,
                 skill_args: wanted_skill_args,
                 skill_env: wanted_skill_env,
+                skill_plugins: wanted_skill_plugins,
                 mcp_hash: wanted_mcp_hash,
                 client: client.clone(),
                 acp_session_id: acp_session_id.clone(),
