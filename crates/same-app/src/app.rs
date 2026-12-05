@@ -11839,8 +11839,14 @@ impl Render for SameAppView {
             self.commit_rename(cx);
             window.focus(&self.focus_handle, cx);
         }
-        // Take keyboard answers on a new card, unless the user is typing.
-        if std::mem::take(&mut self.focus_approval) && self.active_view == MainView::Chat {
+        // Take keyboard answers on a new card, unless the user is typing or a modal overlay is open.
+        let overlay_open = self.global_inbox.open
+            || self.command_palette.open
+            || self.pending_quest_delete.is_some();
+        if !overlay_open
+            && self.active_view == MainView::Chat
+            && std::mem::take(&mut self.focus_approval)
+        {
             let typing = !self.prompt_input.read(cx).value().is_empty()
                 && self
                     .prompt_input
@@ -12030,11 +12036,15 @@ impl Render for SameAppView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.render_title_bar(&inbox_items, cx))
-            .when(self.active_view == MainView::QuestBoard, |el| {
-                el.when_some(self.render_worktree_confirm_banner(cx), |e, banner| {
-                    e.child(banner)
-                })
-            })
+            .when(
+                self.active_view == MainView::QuestBoard
+                    || (self.active_view == MainView::Chat && self.current_session().is_none()),
+                |el| {
+                    el.when_some(self.render_worktree_confirm_banner(cx), |e, banner| {
+                        e.child(banner)
+                    })
+                },
+            )
             .child(
                 div()
                     .h_flex()

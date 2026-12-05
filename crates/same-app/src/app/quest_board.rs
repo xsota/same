@@ -136,6 +136,33 @@ impl ClearPrecheck {
     }
 }
 
+/// Snapshot key for an unmerged worktree blocker: binds the member ID to its current HEAD
+/// commit and ahead-count so new commits invalidate any prior Quest Clear acknowledgement.
+fn worktree_unmerged_key(
+    member_id: &str,
+    summary: &super::runtime::MemberWorktreeSummary,
+) -> String {
+    let head = same_core::current_head_commit(&summary.path).unwrap_or_default();
+    format!("{member_id}:{head}:{}", summary.ahead_commits)
+}
+
+/// Snapshot key for a dirty worktree blocker: binds the member ID to its `git status --porcelain`
+/// output so newly modified or untracked files invalidate any prior Quest Clear acknowledgement.
+fn worktree_dirty_key(
+    member_id: &str,
+    summary: &super::runtime::MemberWorktreeSummary,
+) -> String {
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&summary.path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    format!("{member_id}:{status}")
+}
+
 /// Resolves the current merge-target commit for checking whether isolated member worktrees
 /// still have unmerged commits, falling back to the run's starting commit when unavailable.
 fn resolve_merge_target_ref(
@@ -6431,10 +6458,11 @@ impl SameAppView {
         for m in &self.quest_board_ui.run_members {
             if let Some(s) = inspect_member_worktree_summary(m, target_ref.as_deref()) {
                 if s.ahead_commits > 0 {
-                    pre.unmerged_worktrees.push(m.id.clone());
+                    pre.unmerged_worktrees
+                        .push(worktree_unmerged_key(&m.id, &s));
                 }
                 if s.is_dirty {
-                    pre.dirty_worktrees.push(m.id.clone());
+                    pre.dirty_worktrees.push(worktree_dirty_key(&m.id, &s));
                 }
             }
         }
@@ -6623,13 +6651,13 @@ impl SameAppView {
         let mut unmerged_worktrees: Vec<String> = worktree_warnings
             .iter()
             .filter(|(_, w)| w.ahead_commits > 0)
-            .map(|(m, _)| m.id.clone())
+            .map(|(m, w)| worktree_unmerged_key(&m.id, w))
             .collect();
         unmerged_worktrees.sort();
         let mut dirty_worktrees: Vec<String> = worktree_warnings
             .iter()
             .filter(|(_, w)| w.is_dirty)
-            .map(|(m, _)| m.id.clone())
+            .map(|(m, w)| worktree_dirty_key(&m.id, w))
             .collect();
         dirty_worktrees.sort();
         let precheck = ClearPrecheck {
@@ -8435,6 +8463,16 @@ mod tests {
         let before_ref = resolve_merge_target_ref(repo.to_str(), Some(&base_sha));
         let before = inspect_member_worktree_summary(&member, before_ref.as_deref()).unwrap();
         assert_eq!(before.ahead_commits, 1);
+        let key_commit_1 = worktree_unmerged_key(&member.id, &before);
+
+        // Adding another commit to an already-unmerged worktree must change the blocker key.
+        std::fs::write(wt.join("feature2.txt"), "more\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "second member commit"]);
+        let before_2 = inspect_member_worktree_summary(&member, before_ref.as_deref()).unwrap();
+        assert_eq!(before_2.ahead_commits, 2);
+        let key_commit_2 = worktree_unmerged_key(&member.id, &before_2);
+        assert_ne!(key_commit_1, key_commit_2);
 
         // Merge member branch into main while leaving the worktree directory in place.
         git(&repo, &["merge", "--no-ff", "member-1", "-m", "merge member-1"]);

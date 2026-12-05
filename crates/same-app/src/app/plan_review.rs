@@ -502,8 +502,21 @@ impl SameAppView {
                 continue;
             }
             let escalated = escalations.iter().any(|e| e.member_id == m.id);
+            let prev_skills = self
+                .quest_board_ui
+                .previous_plan
+                .as_ref()
+                .and_then(|p| p.party_members.iter().find(|pm| pm.id == m.id))
+                .map(|pm| pm.skills.as_slice());
             body = body.child(self.render_review_member_row(
-                plan, m_idx, m, change, escalated, is_proposed, cx,
+                plan,
+                m_idx,
+                m,
+                prev_skills,
+                change,
+                escalated,
+                is_proposed,
+                cx,
             ));
         }
         for removed in &diff.removed_members {
@@ -692,6 +705,7 @@ impl SameAppView {
         plan: &QuestPlan,
         m_idx: usize,
         m: &PlannedPartyMember,
+        prev_skills: Option<&[String]>,
         change: ItemChange,
         escalated: bool,
         editable: bool,
@@ -699,6 +713,27 @@ impl SameAppView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
+        let skills_changed = prev_skills.is_some_and(|prev| prev != m.skills.as_slice());
+        let skills_line = if !m.skills.is_empty() || skills_changed {
+            let current = if m.skills.is_empty() {
+                t(lang, "なし", "none").to_string()
+            } else {
+                m.skills.join(", ")
+            };
+            let text = if let Some(prev) = prev_skills.filter(|_| skills_changed) {
+                let before = if prev.is_empty() {
+                    t(lang, "なし", "none").to_string()
+                } else {
+                    prev.join(", ")
+                };
+                format!("{}: {} → {}", t(lang, "スキル", "Skills"), before, current)
+            } else {
+                format!("{}: {}", t(lang, "スキル", "Skills"), current)
+            };
+            Some((text, skills_changed))
+        } else {
+            None
+        };
         let prov_label = format!(
             "{}{}",
             m.provider_id.as_deref().unwrap_or("default"),
@@ -743,6 +778,14 @@ impl SameAppView {
                                         .text_caption(theme.muted_foreground)
                                         .child(m.description.clone()),
                                 )
+                            })
+                            .when_some(skills_line, |el, (line, changed)| {
+                                let color: Hsla = if changed {
+                                    status_amber().into()
+                                } else {
+                                    theme.muted_foreground
+                                };
+                                el.child(div().text_caption(color).child(line))
                             })
                             .when(!m.constraints.is_empty(), |el| {
                                 el.child(div().text_caption(theme.muted_foreground).child(format!(
