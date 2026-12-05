@@ -83,6 +83,13 @@ pub async fn discover_external_skills(
             scan_system_subdir: false,
         });
         roots.push(DiscoveryRoot {
+            dir: cwd.join(".grok").join("skills"),
+            origin: SkillOrigin::External,
+            provider_id: "grok",
+            source_label: ".grok/skills".to_string(),
+            scan_system_subdir: false,
+        });
+        roots.push(DiscoveryRoot {
             dir: cwd.join(".claude").join("skills"),
             origin: SkillOrigin::External,
             provider_id: "claude",
@@ -111,6 +118,13 @@ pub async fn discover_external_skills(
             origin: SkillOrigin::External,
             provider_id: "shared",
             source_label: "~/.agents/skills".to_string(),
+            scan_system_subdir: false,
+        });
+        roots.push(DiscoveryRoot {
+            dir: home.join(".grok").join("skills"),
+            origin: SkillOrigin::External,
+            provider_id: "grok",
+            source_label: "~/.grok/skills".to_string(),
             scan_system_subdir: false,
         });
         roots.push(DiscoveryRoot {

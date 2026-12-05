@@ -475,7 +475,8 @@ pub fn classify_install_method(
     let is_native_self_managed = contains("/.local/bin/")
         || contains("/.opencode/bin/")
         || contains("/.claude/local/")
-        || contains("/.antigravity/");
+        || contains("/.antigravity/")
+        || (spec.is_some_and(|spec| spec.canonical_id == "grok") && contains("/.grok/bin/"));
     if is_native_self_managed && spec.and_then(|s| s.self_update_args).is_some() {
         return (InstallMethod::CliSelfUpdater, None);
     }

@@ -38,6 +38,7 @@ pub fn reports_quota(provider: &ProviderConfig) -> bool {
         provider.kind,
         ProviderKind::ClaudeCli | ProviderKind::CodexCli
     ) || is_antigravity(provider)
+        || crate::grok::is_grok(provider)
 }
 
 /// Returns `provider`'s quota when run in `target`. An `Err` is a failure to
@@ -50,6 +51,9 @@ pub async fn fetch_quota(
 ) -> Result<QuotaReport> {
     let fut = async {
         match provider.kind {
+            ProviderKind::Acp if crate::grok::is_grok(provider) => {
+                crate::grok::fetch_quota(provider, target, cwd).await
+            }
             ProviderKind::Acp if is_antigravity(provider) => {
                 fetch_antigravity(provider, target, cwd).await
             }

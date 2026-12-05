@@ -6582,7 +6582,7 @@ impl SameAppView {
 
 impl SameAppView {
     /// Settings → Providers: connect, authenticate and test Antigravity,
-    /// Claude Code, Codex, OpenCode and custom ACP agents.
+    /// Claude Code, Codex, OpenCode, Grok Build and custom ACP agents.
     fn render_providers_settings(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let lang = self.config.language;
@@ -6594,8 +6594,8 @@ impl SameAppView {
                 SettingsSection::Providers.title(lang),
                 t(
                     lang,
-                    "Antigravity / Claude Code / Codex / OpenCode / カスタム ACP エージェントの接続・認証・テストを行います",
-                    "Connect, authenticate, and test Antigravity, Claude Code, Codex, OpenCode, and custom ACP agents",
+                    "Antigravity / Claude Code / Codex / OpenCode / Grok Build / カスタム ACP エージェントの接続・認証・テストを行います",
+                    "Connect, authenticate, and test Antigravity, Claude Code, Codex, OpenCode, Grok Build, and custom ACP agents",
                 ),
                 &theme,
                 Some(
@@ -6798,7 +6798,7 @@ impl SameAppView {
         let is_editing = self.editing_provider_id.as_deref() == Some(p.id.as_str());
         let is_builtin = matches!(
             p.id.as_str(),
-            "opencode" | "claude" | "codex" | "antigravity"
+            "opencode" | "claude" | "codex" | "antigravity" | "grok"
         );
 
         let (status_color, status_text) = if let Some((ok, msg)) = connect_res {

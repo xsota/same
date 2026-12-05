@@ -143,6 +143,28 @@ impl ProviderVersionChecker {
         fallback_notes_url: Option<&str>,
     ) -> Result<LatestVersionInfo> {
         match source {
+            UpstreamVersionSource::PlainText { url } => {
+                let body = self
+                    .client
+                    .get(*url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                let parsed = SemVer::parse(body.trim())
+                    .ok_or_else(|| anyhow!("Invalid version from {url}"))?;
+                if channel == ReleaseChannel::Stable && parsed.is_prerelease() {
+                    bail!("Upstream version from {url} is a prerelease");
+                }
+                Ok(LatestVersionInfo {
+                    version: parsed.to_string(),
+                    release_notes_url: fallback_notes_url.map(str::to_string),
+                    source: url.to_string(),
+                    published_at: None,
+                    is_prerelease: parsed.is_prerelease(),
+                })
+            }
             UpstreamVersionSource::NpmRegistry { package } => {
                 self.fetch_npm_latest(package, channel, fallback_notes_url)
                     .await

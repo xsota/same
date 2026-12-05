@@ -322,7 +322,23 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             models: vec![],
             description: "Google Antigravity via Agent Client Protocol (agy acp)".to_string(),
         },
+        default_grok_provider(),
     ]
+}
+
+fn default_grok_provider() -> ProviderConfig {
+    ProviderConfig {
+        id: "grok".into(),
+        name: "Grok Build (ACP)".into(),
+        kind: ProviderKind::Acp,
+        enabled: true,
+        command: "grok".into(),
+        args: vec!["agent".into(), "stdio".into()],
+        env: BTreeMap::new(),
+        default_model: None,
+        models: vec![],
+        description: "Grok Build via Agent Client Protocol (grok agent stdio)".into(),
+    }
 }
 
 impl Default for AppConfig {
@@ -363,6 +379,9 @@ impl AppConfig {
         let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("Failed to parse {}", paths.config_file.display()))?;
         cfg.migrate_auto_approve(&raw);
+        if !cfg.providers.iter().any(|provider| provider.id == "grok") {
+            cfg.providers.push(default_grok_provider());
+        }
         Ok(cfg)
     }
 

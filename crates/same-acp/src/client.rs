@@ -26,7 +26,30 @@ pub struct AcpClientConfig {
     pub auto_approve: bool,
     /// Where the agent runs (the host, or a WSL distribution).
     pub target: ExecTarget,
+    /// Non-interactive auth method ids SAME may select on the agent's behalf.
+    /// After `initialize`, when the agent names one of these as its default
+    /// (`_meta.defaultAuthMethodId`), `authenticate` is called with it so the
+    /// agent loads the credentials its own CLI login stored. Empty: never
+    /// authenticate (the ACP baseline).
+    pub auth_methods: Vec<String>,
+    /// Sent as `_meta` on `session/new` and `session/load` (agent-specific
+    /// session options, e.g. per-session plugin directories).
+    pub session_meta: Option<serde_json::Map<String, Value>>,
+    /// Maps an agent extension request onto SAME's explicit approval flow.
+    pub extension_approval: Option<fn(&str, &Value) -> Option<ExtensionApproval>>,
 }
+
+pub struct ExtensionApproval {
+    /// Parameters in the same format as session/request_permission.
+    pub permission_params: Value,
+    /// Converts the chosen option into the extension's wire response.
+    pub response: fn(Option<&str>) -> Value,
+}
+
+/// How long `authenticate` may take before SAME gives up. A non-interactive
+/// method should answer quickly; a stall usually means the agent fell back to
+/// an interactive (browser) sign-in.
+const AUTHENTICATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum PermissionDecision {
@@ -66,6 +89,7 @@ pub enum AcpEvent {
         /// The request's raw `toolCall` (its `kind`, and any diff content).
         tool_call: Value,
         responder: PermissionResponder,
+        allow_automatic: bool,
     },
     StderrLine(String),
     ProcessExited(Option<i32>),
@@ -88,7 +112,10 @@ pub struct AcpClient {
     loading_sessions: Arc<std::sync::Mutex<HashMap<u64, String>>>,
     child: Arc<Mutex<Option<Child>>>,
     target: ExecTarget,
+    session_meta: Option<serde_json::Map<String, Value>>,
     pub init_result: InitializeResult,
+    /// The auth method SAME authenticated with after `initialize`, if any.
+    pub authenticated_with: Option<String>,
 }
 
 fn is_transcript_update(update: &SessionUpdate) -> bool {
@@ -220,6 +247,7 @@ impl AcpClient {
             let base_cwd = config.cwd.clone();
             let target = config.target.clone();
             let auto_approve = auto_approve_flag.clone();
+            let extension_approval = config.extension_approval;
             let loading_sessions = loading_sessions.clone();
 
             tokio::spawn(async move {
@@ -303,18 +331,45 @@ impl AcpClient {
 
                         let auto_approve = auto_approve.load(Ordering::Relaxed);
                         tokio::spawn(async move {
-                            let response = handle_agent_request(
-                                id,
-                                &method,
-                                params,
-                                &base_cwd,
-                                &target,
-                                auto_approve,
-                                tool_policy,
-                                terminals,
-                                event_tx,
-                            )
-                            .await;
+                            let response = if let Some(approval) =
+                                extension_approval.and_then(|parse| parse(&method, &params))
+                            {
+                                let decision = if tool_policy == ClientToolPolicy::Full {
+                                    handle_permission_request(
+                                        approval.permission_params,
+                                        false,
+                                        false,
+                                        event_tx,
+                                    )
+                                    .await
+                                    .ok()
+                                } else {
+                                    None
+                                };
+                                let selected = decision
+                                    .as_ref()
+                                    .and_then(|value| value.pointer("/outcome/optionId"))
+                                    .and_then(Value::as_str);
+                                JsonRpcResponse {
+                                    jsonrpc: "2.0".into(),
+                                    id,
+                                    result: Some((approval.response)(selected)),
+                                    error: None,
+                                }
+                            } else {
+                                handle_agent_request(
+                                    id,
+                                    &method,
+                                    params,
+                                    &base_cwd,
+                                    &target,
+                                    auto_approve,
+                                    tool_policy,
+                                    terminals,
+                                    event_tx,
+                                )
+                                .await
+                            };
                             if let Err(err) = write_json_line(&stdin, &response).await {
                                 warn!("Failed to send ACP response: {err}");
                             }
@@ -346,12 +401,15 @@ impl AcpClient {
             loading_sessions,
             child: child_arc,
             target: config.target.clone(),
+            session_meta: config.session_meta.clone(),
             init_result: InitializeResult {
                 protocol_version: json!(1),
                 agent_capabilities: Value::Null,
                 agent_info: None,
                 auth_methods: vec![],
+                meta: Value::Null,
             },
+            authenticated_with: None,
         };
 
         let allow_read_file = tool_policy != ClientToolPolicy::NoTools;
@@ -400,7 +458,42 @@ impl AcpClient {
             agent_capabilities: Value::Null,
             agent_info: None,
             auth_methods: vec![],
+            meta: Value::Null,
         });
+
+        let auth_timeout = init_timeout
+            .map_or(AUTHENTICATE_TIMEOUT, |limit| limit.min(AUTHENTICATE_TIMEOUT));
+        if let Some(method_id) = client
+            .init_result
+            .default_auth_method_id()
+            .filter(|id| config.auth_methods.iter().any(|m| m == id))
+            .map(str::to_string)
+        {
+            let auth = tokio::time::timeout(
+                auth_timeout,
+                client.request(
+                    "authenticate",
+                    json!({ "methodId": method_id, "_meta": { "headless": true } }),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow!(
+                    "timed out after {}s",
+                    auth_timeout.as_secs()
+                ))
+            });
+            if let Err(err) = auth {
+                client.shutdown().await;
+                return Err(err).with_context(|| {
+                    format!(
+                        "ACP authenticate ('{method_id}') failed; sign in with '{} login'",
+                        config.command
+                    )
+                });
+            }
+            client.authenticated_with = Some(method_id);
+        }
 
         Ok((client, event_rx))
     }
@@ -480,10 +573,10 @@ impl AcpClient {
         let val = self
             .request(
                 "session/new",
-                json!({
+                self.session_params(json!({
                     "cwd": self.target.to_target_path(cwd),
                     "mcpServers": mcp_servers
-                }),
+                })),
             )
             .await?;
         let mut res: NewSessionResult =
@@ -515,15 +608,30 @@ impl AcpClient {
             .request_with_id(
                 id,
                 "session/load",
-                json!({
+                self.session_params(json!({
                     "sessionId": session_id,
                     "cwd": self.target.to_target_path(cwd),
                     "mcpServers": mcp_servers
-                }),
+                })),
                 Some(session_id.to_string()),
             )
             .await?;
         Ok((parse_model_state(&val), val.get("modes").cloned()))
+    }
+
+    /// Adds the configured session `_meta` to `session/new` / `session/load`
+    /// parameters.
+    fn session_params(&self, mut params: Value) -> Value {
+        if let (Some(meta), Some(obj)) = (&self.session_meta, params.as_object_mut()) {
+            obj.insert("_meta".to_string(), Value::Object(meta.clone()));
+        }
+        params
+    }
+
+    /// Calls an agent extension method (`_<name>`, per the ACP extensibility
+    /// rules) and returns its result.
+    pub async fn ext_request(&self, name: &str, params: Value) -> Result<Value> {
+        self.request(&format!("_{name}"), params).await
     }
 
     /// Switches the session's mode (`session/set_mode`).
@@ -696,7 +804,7 @@ async fn handle_agent_request(
             handle_read_only_permission_request(params, event_tx).await
         }
         "session/request_permission" => {
-            handle_permission_request(params, auto_approve, event_tx).await
+            handle_permission_request(params, auto_approve, true, event_tx).await
         }
         "fs/read_text_file" if no_tools => Err((
             -32601,
@@ -843,7 +951,7 @@ async fn handle_read_only_permission_request(
         }
         ReadOnlyPermissionDecision::AskUser => {
             let sanitized = strip_persistent_allow_options(params);
-            handle_permission_request(sanitized, false, event_tx).await
+            handle_permission_request(sanitized, false, false, event_tx).await
         }
         ReadOnlyPermissionDecision::AutoDeny => Ok(json!({
             "outcome": { "outcome": "cancelled" }
@@ -854,6 +962,7 @@ async fn handle_read_only_permission_request(
 async fn handle_permission_request(
     params: Value,
     auto_approve: bool,
+    allow_automatic: bool,
     event_tx: mpsc::UnboundedSender<AcpEvent>,
 ) -> std::result::Result<Value, (i64, String)> {
     let session_id = params
@@ -893,7 +1002,11 @@ async fn handle_permission_request(
         .to_string();
     let description = tool_call
         .and_then(|t| t.get("rawInput"))
-        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default())
+        })
         .unwrap_or_default();
 
     let (tx, rx) = oneshot::channel();
@@ -906,6 +1019,7 @@ async fn handle_permission_request(
         options,
         tool_call: tool_call.cloned().unwrap_or(Value::Null),
         responder: PermissionResponder { tx },
+        allow_automatic,
     });
 
     match rx.await {
@@ -1218,6 +1332,9 @@ rl.on('line', (line) => {
             cwd: std::env::temp_dir(),
             auto_approve: true,
             target: ExecTarget::Host,
+            auth_methods: vec![],
+            session_meta: None,
+            extension_approval: None,
         })
         .await?;
 
@@ -1348,6 +1465,9 @@ rl.on('line', (line) => {
             cwd: std::env::temp_dir(),
             auto_approve: true,
             target: ExecTarget::Host,
+            auth_methods: vec![],
+            session_meta: None,
+            extension_approval: None,
         })
         .await?;
 
@@ -1737,5 +1857,116 @@ mod file_uri_tests {
             .await;
             assert_eq!(resp.error.as_ref().map(|e| e.code), Some(-32601));
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    /// A Grok-style agent: names a default auth method in `initialize._meta`,
+    /// requires `authenticate` before `session/new`, reads session `_meta`,
+    /// and answers an `_x.ai/...` extension request.
+    const AUTH_AGENT: &str = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+let authed = null;
+const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    reply(msg.id, {
+      protocolVersion: 1,
+      authMethods: [{ id: 'xai.api_key', name: 'xai.api_key' }, { id: 'cached_token', name: 'cached_token' }, { id: 'grok.com', name: 'Grok' }],
+      _meta: { defaultAuthMethodId: process.env.DEFAULT_AUTH || null }
+    });
+  } else if (msg.method === 'authenticate') {
+    authed = msg.params.methodId;
+    reply(msg.id, {});
+  } else if (msg.method === 'session/new') {
+    if (!authed) {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }));
+    } else {
+      reply(msg.id, { sessionId: 'auth=' + authed + ';meta=' + JSON.stringify(msg.params._meta || null) });
+    }
+  } else if (msg.method === '_x.ai/billing') {
+    reply(msg.id, { config: { creditUsagePercent: 12.5 } });
+  } else if (msg.id !== undefined) {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }));
+  }
+});
+"#;
+
+    async fn spawn_auth_agent(
+        default_auth: &str,
+        auth_methods: &[&str],
+        session_meta: Option<serde_json::Map<String, Value>>,
+    ) -> Result<AcpClient> {
+        let mut env = BTreeMap::new();
+        env.insert("DEFAULT_AUTH".to_string(), default_auth.to_string());
+        let (client, _rx) = AcpClient::spawn(AcpClientConfig {
+            command: "node".to_string(),
+            args: vec!["-e".to_string(), AUTH_AGENT.to_string()],
+            env,
+            cwd: std::env::temp_dir(),
+            auto_approve: false,
+            target: ExecTarget::Host,
+            auth_methods: auth_methods.iter().map(|s| s.to_string()).collect(),
+            session_meta,
+            extension_approval: None,
+        })
+        .await?;
+        Ok(client)
+    }
+
+    #[tokio::test]
+    async fn authenticates_with_allowed_default_method_and_sends_session_meta() -> Result<()> {
+        if which_node().is_none() {
+            return Ok(());
+        }
+        let mut meta = serde_json::Map::new();
+        meta.insert("askUserQuestion".to_string(), json!(false));
+        let client =
+            spawn_auth_agent("cached_token", &["cached_token", "xai.api_key"], Some(meta)).await?;
+        assert_eq!(client.authenticated_with.as_deref(), Some("cached_token"));
+        assert_eq!(
+            client.init_result.default_auth_method_id(),
+            Some("cached_token")
+        );
+        let res = client.new_session(&std::env::temp_dir()).await?;
+        assert_eq!(
+            res.session_id,
+            r#"auth=cached_token;meta={"askUserQuestion":false}"#
+        );
+        let billing = client.ext_request("x.ai/billing", json!({})).await?;
+        assert_eq!(billing["config"]["creditUsagePercent"], json!(12.5));
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn never_authenticates_without_allowlist_or_with_interactive_default() -> Result<()> {
+        if which_node().is_none() {
+            return Ok(());
+        }
+        // Baseline (other ACP agents): no allowlist, no authenticate call.
+        let client = spawn_auth_agent("cached_token", &[], None).await?;
+        assert!(client.authenticated_with.is_none());
+        assert!(client.new_session(&std::env::temp_dir()).await.is_err());
+        client.shutdown().await;
+        // An interactive default is never selected on the user's behalf.
+        let client = spawn_auth_agent("grok.com", &["cached_token", "xai.api_key"], None).await?;
+        assert!(client.authenticated_with.is_none());
+        client.shutdown().await;
+        Ok(())
+    }
+
+    fn which_node() -> Option<()> {
+        std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| ())
     }
 }

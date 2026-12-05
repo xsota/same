@@ -46,6 +46,18 @@ pub struct InitializeResult {
     pub agent_info: Option<AgentInfo>,
     #[serde(default)]
     pub auth_methods: Vec<AuthMethod>,
+    /// The agent's `_meta` extension object (agent-specific; may be null).
+    #[serde(default, rename = "_meta")]
+    pub meta: Value,
+}
+
+impl InitializeResult {
+    /// The auth method the agent asks clients to use without prompting
+    /// (`_meta.defaultAuthMethodId`), if it is one the agent advertises.
+    pub fn default_auth_method_id(&self) -> Option<&str> {
+        let id = self.meta.get("defaultAuthMethodId")?.as_str()?;
+        self.auth_methods.iter().any(|m| m.id == id).then_some(id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

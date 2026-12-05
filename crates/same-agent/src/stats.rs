@@ -9,6 +9,7 @@
 //!   `token_usage_record` lines (deduplicated by response id), or, in older
 //!   files without them, the growth of `token_count` totals.
 //! - Antigravity: per-step usage from saved CLI transcripts.
+//! - Grok Build: persisted per-turn records exposed by `grok usage`.
 //! - OpenCode: its own `opencode stats --json`, which also reports a cost.
 //!
 //! Everything else is unavailable. Only files are read; no service is asked.
@@ -34,6 +35,7 @@ pub enum StatsSource {
     Codex,
     OpenCode,
     Antigravity,
+    Grok,
 }
 
 /// The history `provider` keeps, if SAME can read it.
@@ -41,6 +43,7 @@ pub fn stats_source(provider: &ProviderConfig) -> Option<StatsSource> {
     match provider.kind {
         ProviderKind::ClaudeCli => Some(StatsSource::Claude),
         ProviderKind::CodexCli => Some(StatsSource::Codex),
+        ProviderKind::Acp if crate::grok::is_grok(provider) => Some(StatsSource::Grok),
         ProviderKind::Acp if is_antigravity(provider) => Some(StatsSource::Antigravity),
         ProviderKind::Acp => {
             let name = Path::new(&provider.command)
@@ -91,6 +94,17 @@ pub async fn fetch_stats(
             StatsSource::Codex => {
                 let root = data_dir(provider, target, cwd, "CODEX_HOME", ".codex").await?;
                 scan_blocking(move || scan_codex(&root, first, today)).await
+            }
+            StatsSource::Grok => {
+                let root = data_dir(provider, target, cwd, "GROK_HOME", ".grok")
+                    .await?
+                    .join("sessions");
+                return tokio::task::spawn_blocking(move || {
+                    let resolved = root.canonicalize().unwrap_or(root);
+                    let report = local_report(scan_grok(&resolved, first, today)?);
+                    Ok((report, Some(resolved)))
+                })
+                .await?;
             }
             StatsSource::Antigravity => {
                 let root = antigravity_brain_dir(provider, target, cwd).await?;
@@ -446,6 +460,88 @@ fn scan_claude(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option
         }
     }
     Ok(Some(tally.finish(first, today, None)))
+}
+
+// Same per-turn store the official `grok usage <session-id>` command reads.
+fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option<TokenStats>> {
+    let projects = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", root.display())),
+    };
+    let mut tally = Tally::default();
+    let mut seen = HashSet::new();
+    let mut has_history = false;
+    for project in projects {
+        let project = project?;
+        if !project.file_type()?.is_dir() {
+            continue;
+        }
+        for session in std::fs::read_dir(project.path())? {
+            let session = session?;
+            if !session.file_type()?.is_dir() {
+                continue;
+            }
+            let path = session.path().join("usage.json");
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("failed to open {}", path.display()))
+                }
+            };
+            let record: Value = serde_json::from_reader(BufReader::new(file))
+                .with_context(|| format!("failed to parse {}", path.display()))?;
+            let Some(turns) = record["turns"].as_array() else {
+                continue;
+            };
+            has_history |= !turns.is_empty();
+            for turn in turns {
+                let Some(day) = day_of(turn, "endedAt", first, today) else {
+                    continue;
+                };
+                // Grok copies historical turn rows verbatim when forking a session.
+                if !seen.insert(turn.to_string()) {
+                    continue;
+                }
+                if turn["usageIsIncomplete"].as_bool() == Some(true) {
+                    return Ok(None);
+                }
+                let counts = grok_counts(turn);
+                tally.days.entry(day).or_default().add(&counts);
+                let mut attributed = TokenCounts::default();
+                if let Some(models) = turn["modelUsage"].as_object() {
+                    for (model, usage) in models {
+                        let usage = grok_counts(usage);
+                        attributed.add(&usage);
+                        tally.models.entry(model.clone()).or_default().add(&usage);
+                    }
+                }
+                let unknown = counts.saturating_sub(&attributed);
+                if !unknown.is_zero() {
+                    tally
+                        .models
+                        .entry("unknown".into())
+                        .or_default()
+                        .add(&unknown);
+                }
+            }
+        }
+    }
+    Ok(has_history.then(|| tally.finish(first, today, None)))
+}
+
+fn grok_counts(usage: &Value) -> TokenCounts {
+    let cache_read = u(usage, "cachedReadTokens");
+    let cache_write = u(usage, "cacheCreationTokens");
+    TokenCounts {
+        input: u(usage, "inputTokens")
+            .saturating_sub(cache_read)
+            .saturating_sub(cache_write),
+        output: u(usage, "outputTokens"),
+        cache_read,
+        cache_write,
+    }
 }
 
 fn scan_antigravity(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<Option<TokenStats>> {
@@ -908,6 +1004,47 @@ mod tests {
                 cache_write: 1
             }
         );
+    }
+
+    #[test]
+    fn grok_counts_persisted_turns_once_and_breaks_down_cached_input() {
+        let root = tempfile::tempdir().unwrap();
+        let record = serde_json::json!({
+            "sessionId": "sess-1",
+            "session": { "inputTokens": 999 },
+            "turns": [{
+                "turnNumber": 1,
+                "endedAt": Local.from_local_datetime(&d(5).and_hms_opt(12, 0, 0).unwrap())
+                    .single().unwrap().to_rfc3339(),
+                "inputTokens": 100,
+                "cachedReadTokens": 30,
+                "cacheCreationTokens": 10,
+                "outputTokens": 20,
+                "modelUsage": {
+                    "grok": { "inputTokens": 100, "cachedReadTokens": 30,
+                        "cacheCreationTokens": 10, "outputTokens": 20 }
+                }
+            }]
+        });
+        for cwd in ["project-a", "project-b"] {
+            let dir = root.path().join(cwd).join("sess-1");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut fork = record.clone();
+            fork["sessionId"] = serde_json::json!(cwd);
+            std::fs::write(dir.join("usage.json"), fork.to_string()).unwrap();
+        }
+        let stats = scan_grok(root.path(), d(5), d(6)).unwrap().unwrap();
+        assert_eq!(
+            stats.total,
+            TokenCounts {
+                input: 60,
+                output: 20,
+                cache_read: 30,
+                cache_write: 10
+            }
+        );
+        assert_eq!(stats.models, vec![("grok".into(), stats.total)]);
+        assert_eq!(stats.days[1].1, TokenCounts::default());
     }
 
     #[test]

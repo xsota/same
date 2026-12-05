@@ -54,6 +54,8 @@ pub struct SkillDeliveryPlan {
     pub extra_env: BTreeMap<String, String>,
     /// Extra skill root directories to register on Codex app-server via `skills/extraRoots/set`.
     pub codex_extra_roots: Vec<String>,
+    /// Plugin roots supplied to the ACP session in agent-native paths.
+    pub acp_plugin_dirs: Vec<String>,
     /// Host path to the staging root, if any.
     pub staging_dir: Option<PathBuf>,
     /// Combined hash of all synced skills (used for process pooling / restart detection).
@@ -77,7 +79,9 @@ pub fn provider_skill_method(provider: &ProviderConfig) -> SkillDeploymentMethod
         ProviderKind::CodexCli => SkillDeploymentMethod::CodexExtraRoots,
         ProviderKind::Acp => {
             let cmd = command_basename(&provider.command);
-            if provider.id == "opencode" || cmd == "opencode" {
+            if crate::grok::is_grok(provider) {
+                SkillDeploymentMethod::AcpPluginDirs
+            } else if provider.id == "opencode" || cmd == "opencode" {
                 SkillDeploymentMethod::OpenCodeConfigEnv
             } else if provider.id == "antigravity" || cmd == "agy" {
                 SkillDeploymentMethod::AntigravityAddDir
@@ -175,7 +179,8 @@ impl SkillSynchronizer {
         let skills_root = match method {
             SkillDeploymentMethod::ClaudePluginDir => staging_root.join("skills"),
             SkillDeploymentMethod::AntigravityAddDir => staging_root.join(".agents").join("skills"),
-            SkillDeploymentMethod::CodexExtraRoots
+            SkillDeploymentMethod::AcpPluginDirs
+            | SkillDeploymentMethod::CodexExtraRoots
             | SkillDeploymentMethod::OpenCodeConfigEnv
             | SkillDeploymentMethod::StagingCopy => staging_root.join("skills"),
             SkillDeploymentMethod::Unsupported => unreachable!(),
@@ -455,6 +460,7 @@ impl SkillSynchronizer {
         let mut extra_args = Vec::new();
         let mut extra_env = BTreeMap::new();
         let mut codex_extra_roots = Vec::new();
+        let mut acp_plugin_dirs = Vec::new();
 
         if !has_conflict && !resolution.active_skills.is_empty() {
             match method {
@@ -483,6 +489,9 @@ impl SkillSynchronizer {
                     extra_args.push("--add-dir".to_string());
                     extra_args.push(target_staging_root);
                 }
+                SkillDeploymentMethod::AcpPluginDirs => {
+                    acp_plugin_dirs.push(target_staging_root);
+                }
                 SkillDeploymentMethod::StagingCopy | SkillDeploymentMethod::Unsupported => {}
             }
         }
@@ -493,6 +502,7 @@ impl SkillSynchronizer {
             extra_args,
             extra_env,
             codex_extra_roots,
+            acp_plugin_dirs,
             staging_dir: Some(staging_root.to_path_buf()),
             deployment_hash,
             status: if has_conflict {

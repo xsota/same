@@ -48,6 +48,8 @@ fn series_color(source: StatsSource, mode: ThemeMode) -> Hsla {
         (StatsSource::Claude, ThemeMode::Light) => 0x257de0,
         (StatsSource::Codex, ThemeMode::Light) => 0xf47230,
         (StatsSource::OpenCode, ThemeMode::Light) => 0x00b894,
+        (StatsSource::Grok, ThemeMode::Dark) => 0x67e8f9,
+        (StatsSource::Grok, ThemeMode::Light) => 0x0e7490,
         (StatsSource::Antigravity, ThemeMode::Dark) => 0xa78bfa,
         (StatsSource::Antigravity, ThemeMode::Light) => 0x7c3aed,
     };
@@ -764,7 +766,7 @@ fn stats_store_key(p: &ProviderConfig, source: StatsSource) -> Option<(u8, Strin
         StatsSource::Codex => (1u8, "CODEX_HOME"),
         StatsSource::OpenCode => (2u8, "XDG_DATA_HOME"),
         // Render Antigravity totals once per resolved path.
-        StatsSource::Antigravity => return None,
+        StatsSource::Antigravity | StatsSource::Grok => return None,
     };
     let dir = p
         .env

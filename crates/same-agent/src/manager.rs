@@ -13,8 +13,7 @@ use same_acp::exec::{
     ExecTarget,
 };
 use same_acp::{
-    AcpClient, AcpClientConfig, AcpEvent, AcpModelState, PermissionDecision, PermissionResponder,
-    SessionUpdate,
+    AcpClient, AcpEvent, AcpModelState, PermissionDecision, PermissionResponder, SessionUpdate,
 };
 use same_core::{
     ApprovalMode, EventBus, ModelInfo, PermissionOption, PermissionRequest, ProviderCapabilities,
@@ -961,6 +960,9 @@ impl AgentManager {
         target: &ExecTarget,
         cwd: &Path,
     ) -> ProviderAuthStatus {
+        if crate::grok::is_grok(provider) {
+            return crate::grok::check_auth_status(provider, target, cwd).await;
+        }
         let base = command_name(&provider.command);
         if base == "claude" && has_claude_credential_arg_override(&provider.args) {
             // `claude auth status` does not accept prompt-time credential flags
@@ -1177,14 +1179,9 @@ impl AgentManager {
         cwd: PathBuf,
     ) -> Result<String> {
         let target = resolve_target(exec, &cwd).await;
-        let (client, _rx) = AcpClient::spawn(AcpClientConfig {
-            command: provider.command.clone(),
-            args: provider.args.clone(),
-            env: provider.env.clone(),
-            cwd,
-            auto_approve: true,
-            target,
-        })
+        let (client, _rx) = AcpClient::spawn(crate::acp_profile::client_config(
+            provider, &cwd, &target, true,
+        ))
         .await?;
 
         let info = client
@@ -1219,8 +1216,13 @@ impl AgentManager {
     }
 
     /// The official installer for a provider's CLI, when SAME knows one.
-    /// Only Antigravity is offered: its CLI is separate from the desktop app.
     pub fn install_script(provider: &ProviderConfig) -> Option<ConsoleScript> {
+        if crate::grok::is_grok(provider) {
+            return Some(ConsoleScript {
+                unix: "curl -fsSL https://x.ai/cli/install.sh | bash".to_string(),
+                windows: "irm https://x.ai/cli/install.ps1 | iex".to_string(),
+            });
+        }
         let is_antigravity =
             provider.id == "antigravity" || command_name(&provider.command) == "agy";
         is_antigravity.then(|| ConsoleScript {
@@ -1451,7 +1453,11 @@ impl AgentManager {
             // On Windows the new directory isn't on this process's PATH until
             // restart; point the provider at the installed binary instead.
             if target == ExecTarget::Host && cfg!(windows) {
-                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                if crate::grok::is_grok(provider) {
+                    installed_command = crate::grok::windows_install_path(provider)
+                        .filter(|path| path.is_file())
+                        .map(|path| path.to_string_lossy().into_owned());
+                } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
                     let exe = PathBuf::from(local).join(r"agy\bin\agy.exe");
                     if exe.exists() {
                         installed_command = Some(exe.to_string_lossy().to_string());
@@ -2123,24 +2129,17 @@ impl AgentManager {
             }
         }
 
-        let mut spawn_args = req.provider.args.clone();
-        let mut spawn_env = req.provider.env.clone();
-        if let Some(delivery) = &req.skill_delivery {
-            spawn_args.extend(delivery.extra_args.iter().cloned());
-            for (k, v) in &delivery.extra_env {
-                spawn_env.insert(k.clone(), v.clone());
-            }
+        let mut acp_cfg =
+            crate::acp_profile::client_config(&req.provider, &req.cwd, &target, false);
+        if crate::grok::is_grok(&req.provider) {
+            acp_cfg.extension_approval = Some(crate::grok::extension_approval);
         }
-
-        let acp_cfg = AcpClientConfig {
-            command: req.provider.command.clone(),
-            args: spawn_args,
-            env: spawn_env,
-            cwd: req.cwd.clone(),
-            // The approval mode is applied below, per prompt.
-            auto_approve: false,
-            target: target.clone(),
-        };
+        if let Some(delivery) = &req.skill_delivery {
+            acp_cfg.args.extend(delivery.extra_args.iter().cloned());
+            acp_cfg.env.extend(delivery.extra_env.clone());
+            acp_cfg.session_meta =
+                crate::grok::session_meta(&req.provider, &delivery.acp_plugin_dirs);
+        }
         let (client, mut acp_rx) = if req.read_only {
             AcpClient::spawn_read_only(acp_cfg).await?
         } else {
@@ -2267,6 +2266,7 @@ impl AgentManager {
                             mut options,
                             tool_call,
                             responder,
+                            allow_automatic,
                             ..
                         } => {
                             if session_read_only {
@@ -2282,6 +2282,7 @@ impl AgentManager {
                                 AutoAllow::InFullAccess
                             };
                             if !session_read_only
+                                && allow_automatic
                                 && auto.allows(mode_of(&modes, &same_session_id))
                             {
                                 if let Some(opt) = options.iter().find(|o| o.kind == "allow_once") {
@@ -3055,14 +3056,9 @@ mod tests {
             return;
         }
         let target = resolve_target(ExecPreference::Auto, &cwd).await;
-        let (client, _rx) = AcpClient::spawn(AcpClientConfig {
-            command: opencode.command.clone(),
-            args: opencode.args.clone(),
-            env: opencode.env.clone(),
-            cwd: cwd.clone(),
-            auto_approve: false,
-            target,
-        })
+        let (client, _rx) = AcpClient::spawn(crate::acp_profile::client_config(
+            &opencode, &cwd, &target, false,
+        ))
         .await
         .unwrap();
         let res = client.new_session(&cwd).await.unwrap();

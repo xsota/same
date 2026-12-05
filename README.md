@@ -17,11 +17,12 @@ A lightweight, local-first, multi-provider AI agent desktop workspace written in
 - **ACP First, Not ACP Only**: Built-in Agent Client Protocol (ACP) v1 client over stdio, plus native CLI adapters for agents without a standalone ACP wrapper installed.
 - **Multi-Provider Support**:
   - OpenCode (`opencode acp`)
+  - Grok Build (`grok agent stdio`, using the existing `grok login`)
   - Claude Code (`claude-agent-acp` or native `claude` CLI adapter over bidirectional `stream-json`)
   - Codex (`codex-acp` or native `codex app-server` adapter)
   - Antigravity (`agy acp`)
   - Custom ACP agents (configurable command, args, env, cwd)
-- **Provider CLI Management**: Check installed paths and versions for Codex, Claude Code, Antigravity, and OpenCode in the current project’s execution environment. Get update notifications when a release feed is available, run supported updates individually or in bulk, and inspect update logs. SAME blocks updates while affected sessions are running and shows manual update guidance for unsupported installations.
+- **Provider CLI Management**: Check installed paths and versions for Codex, Claude Code, Antigravity, OpenCode, and Grok Build in the current project’s execution environment. Get update notifications when a release feed is available, run supported updates individually or in bulk, and inspect update logs. SAME blocks updates while affected sessions are running and shows manual update guidance for unsupported installations.
 - **Parallel Sessions**: Run multiple sessions concurrently across the same or different providers and projects, with independent per-session UI state (draft prompts, attachments, selected skills, scroll position), cross-project active session list and stop controls, and clickable background notifications.
 - **Context Handoff & Provider Session Reuse**: Switch providers or models inside the same SAME session while preserving conversation history and continuity. Native provider sessions are stored per `(provider, exec_mode, workdir)` and reused with delta sync when returning to a previous provider; when native resume is unavailable, `Smart`, `Full`, or `Fresh` context handoff restores work seamlessly.
 - **Working Environment Isolation**: Choose `Shared`, `Isolated (Git Worktree)`, or `Read Only` per session (with configurable default in Settings). Create or attach Git worktrees, inspect branch/diff status, and merge or remove worktrees with explicit confirmation and uncommitted-change protection. Non-Git projects continue to work normally.
@@ -72,6 +73,7 @@ Below the limits, **Token usage** totals the tokens each CLI used today, over 7 
 
 - Claude Code: `~/.claude/projects/**/*.jsonl` (or `$CLAUDE_CONFIG_DIR`), deduplicated by message and request id.
 - Codex: `~/.codex/sessions/**/*.jsonl` (or `$CODEX_HOME`), deduplicated by response id.
+- Grok Build: Per-turn usage records from the local store used by `grok usage`. Subscription credit usage comes from the CLI’s ACP billing extension when available.
 - OpenCode: `opencode stats --json`, which also reports a cost (shown as is; SAME estimates no cost).
 - Antigravity: saved CLI transcripts at `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` by default. SAME follows the ACP provider's `--gemini-dir` and `--app-data-dir` settings and deduplicates steps within each conversation. Totals cover conversations with saved transcripts.
 

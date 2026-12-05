@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use same_acp::exec::{build_command, ExecTarget};
-use same_acp::{AcpClient, AcpClientConfig, AcpEvent, SessionUpdate};
+use same_acp::{AcpClient, AcpEvent, SessionUpdate};
 use same_core::skills::validator::{parse_skill_md, slugify_skill_name, validate_skill_name};
 use same_core::{ProviderConfig, ProviderKind, SkillScope};
 use std::path::Path;
@@ -195,14 +195,9 @@ async fn run_acp_oneshot(
     cwd: &Path,
     prompt: &str,
 ) -> Result<String> {
-    let (client, mut rx) = AcpClient::spawn_read_only(AcpClientConfig {
-        command: provider.command.clone(),
-        args: provider.args.clone(),
-        env: provider.env.clone(),
-        cwd: cwd.to_path_buf(),
-        auto_approve: false,
-        target: target.clone(),
-    })
+    let (client, mut rx) = AcpClient::spawn_read_only(crate::acp_profile::client_config(
+        provider, cwd, target, false,
+    ))
     .await?;
 
     let session = match client.new_session(cwd).await {

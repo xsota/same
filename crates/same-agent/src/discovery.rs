@@ -8,7 +8,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use same_acp::exec::{build_command, ExecTarget};
-use same_acp::{AcpClient, AcpClientConfig, AcpModelState};
+use same_acp::{AcpClient, AcpModelState};
 use same_core::{ModelInfo, ProviderConfig, ProviderKind};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -52,14 +52,9 @@ async fn discover_acp(
     target: &ExecTarget,
     cwd: &Path,
 ) -> Result<Discovered> {
-    let (client, _rx) = AcpClient::spawn(AcpClientConfig {
-        command: provider.command.clone(),
-        args: provider.args.clone(),
-        env: provider.env.clone(),
-        cwd: cwd.to_path_buf(),
-        auto_approve: false,
-        target: target.clone(),
-    })
+    let (client, _rx) = AcpClient::spawn(crate::acp_profile::client_config(
+        provider, cwd, target, false,
+    ))
     .await?;
     let res = client.new_session(cwd).await;
     client.shutdown().await;

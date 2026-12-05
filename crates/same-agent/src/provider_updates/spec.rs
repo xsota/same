@@ -5,6 +5,9 @@ use same_core::{InstallMethod, ProviderConfig};
 /// Official upstream source for checking the latest release of a provider CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamVersionSource {
+    PlainText {
+        url: &'static str,
+    },
     /// npm registry dist-tag endpoint (`https://registry.npmjs.org/<pkg>/latest`).
     NpmRegistry { package: &'static str },
     /// GitHub Releases API (`https://api.github.com/repos/<owner>/<repo>/releases/latest`).
@@ -132,6 +135,19 @@ static BUILTIN_SPECS: &[ProviderUpdateSpec] = &[
         self_update_args: Some(SELF_UPDATE_UPGRADE),
         min_compatible_version: Some("0.1.0"),
         manual_update_hint: "Run `opencode upgrade` or update via your package manager (e.g. `brew upgrade opencode`).",
+    },
+    ProviderUpdateSpec {
+        canonical_id: "grok",
+        command_names: &["grok"],
+        version_sources: &[UpstreamVersionSource::PlainText { url: "https://x.ai/cli/stable" }],
+        release_notes_url: Some("https://x.ai/cli/changelog"),
+        npm_package: None,
+        homebrew: None,
+        winget_id: None,
+        scoop_app: None,
+        self_update_args: Some(SELF_UPDATE_UPDATE),
+        min_compatible_version: None,
+        manual_update_hint: "Run `grok update` for a native installation, or update using your installation method.",
     },
     ProviderUpdateSpec {
         canonical_id: "antigravity",

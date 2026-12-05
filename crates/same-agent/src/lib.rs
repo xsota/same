@@ -34,3 +34,6 @@ pub use skills::{
     discover_external_skills, generate_skill_draft, provider_skill_method, GeneratedSkillDraft,
     SkillDeliveryPlan, SkillSynchronizer,
 };
+
+mod acp_profile;
+pub mod grok;

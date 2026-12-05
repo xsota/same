@@ -7,7 +7,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use same_acp::exec::{build_command, ExecTarget};
-use same_acp::{AcpClient, AcpClientConfig, AcpEvent, SessionUpdate};
+use same_acp::{AcpClient, AcpEvent, SessionUpdate};
 use same_core::{
     apply_consolidation_plan, apply_quest_consolidation_plan, build_project_consolidation_prompt,
     build_quest_consolidation_prompt, build_session_consolidation_prompt,
@@ -682,14 +682,7 @@ async fn run_acp_oneshot(
 ) -> Result<String> {
     let deadline = tokio::time::Instant::now() + CONSOLIDATION_TIMEOUT;
     let (client, mut rx) = AcpClient::spawn_no_tools_with_timeout(
-        AcpClientConfig {
-            command: provider.command.clone(),
-            args: provider.args.clone(),
-            env: provider.env.clone(),
-            cwd: cwd.to_path_buf(),
-            auto_approve: false,
-            target: target.clone(),
-        },
+        crate::acp_profile::client_config(provider, cwd, target, false),
         CONSOLIDATION_TIMEOUT,
     )
     .await?;

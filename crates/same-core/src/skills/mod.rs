@@ -133,6 +133,7 @@ pub enum SkillDeploymentMethod {
     CodexExtraRoots,
     OpenCodeConfigEnv,
     AntigravityAddDir,
+    AcpPluginDirs,
     StagingCopy,
     #[default]
     Unsupported,
@@ -145,6 +146,7 @@ impl SkillDeploymentMethod {
             Self::CodexExtraRoots => "codex_extra_roots",
             Self::OpenCodeConfigEnv => "opencode_config_env",
             Self::AntigravityAddDir => "antigravity_add_dir",
+            Self::AcpPluginDirs => "acp_plugin_dirs",
             Self::StagingCopy => "staging_copy",
             Self::Unsupported => "unsupported",
         }
@@ -156,6 +158,7 @@ impl SkillDeploymentMethod {
             "codex_extra_roots" => Self::CodexExtraRoots,
             "opencode_config_env" => Self::OpenCodeConfigEnv,
             "antigravity_add_dir" => Self::AntigravityAddDir,
+            "acp_plugin_dirs" => Self::AcpPluginDirs,
             "staging_copy" => Self::StagingCopy,
             _ => Self::Unsupported,
         }
@@ -167,6 +170,7 @@ impl SkillDeploymentMethod {
             Self::CodexExtraRoots => "Codex extraRoots",
             Self::OpenCodeConfigEnv => "OpenCode config env",
             Self::AntigravityAddDir => "Antigravity --add-dir",
+            Self::AcpPluginDirs => "ACP pluginDirs",
             Self::StagingCopy => "Staging copy",
             Self::Unsupported => "Unsupported",
         }
