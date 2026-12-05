@@ -104,6 +104,13 @@ pub(super) struct QuestClearDraft {
     /// Blocker set the user acknowledged with "警告を確認して確定" (first step of the
     /// two-step confirmation). Reset whenever the current blocker set differs.
     pub acknowledged_blockers: Option<ClearPrecheck>,
+    /// Cached isolated worktree warnings `(member_id, summary)` captured when opening or
+    /// refreshing Quest Clear so `render()` does not run Git or hash files on every frame.
+    pub cached_worktree_warnings: Vec<(String, super::runtime::MemberWorktreeSummary)>,
+    /// Cached unmerged-worktree blocker keys matching `cached_worktree_warnings`.
+    pub cached_unmerged_worktrees: Vec<String>,
+    /// Cached dirty-worktree blocker keys matching `cached_worktree_warnings`.
+    pub cached_dirty_worktrees: Vec<String>,
 }
 
 /// Pre-confirmation check for Quest Clear: anything here forces a two-step confirmation.
@@ -187,12 +194,30 @@ fn worktree_dirty_key(
 
     let untracked = git_out(&["ls-files", "--others", "--exclude-standard", "-z"]);
     fnv1a_update(&mut hash, b"\0untracked:");
+    let mut buf = [0u8; 16 * 1024];
     for rel in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         fnv1a_update(&mut hash, rel);
         fnv1a_update(&mut hash, b"=");
         if let Ok(rel_str) = std::str::from_utf8(rel) {
-            if let Ok(bytes) = std::fs::read(summary.path.join(rel_str)) {
-                fnv1a_update(&mut hash, &bytes);
+            let full_path = summary.path.join(rel_str);
+            if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
+                if meta.file_type().is_symlink() {
+                    fnv1a_update(&mut hash, b"symlink:");
+                    if let Ok(target) = std::fs::read_link(&full_path) {
+                        fnv1a_update(&mut hash, target.as_os_str().as_encoded_bytes());
+                    }
+                } else if meta.is_file() {
+                    fnv1a_update(&mut hash, b"file:");
+                    if let Ok(mut file) = std::fs::File::open(&full_path) {
+                        use std::io::Read as _;
+                        while let Ok(n) = file.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            fnv1a_update(&mut hash, &buf[..n]);
+                        }
+                    }
+                }
             }
         }
         fnv1a_update(&mut hash, b"\0");
@@ -1493,11 +1518,16 @@ impl SameAppView {
             .collect();
 
         let extract_memory = self.config.memory.is_project_enabled(&quest.project_id);
+        let (cached_worktree_warnings, cached_unmerged_worktrees, cached_dirty_worktrees) =
+            self.inspect_clear_worktree_snapshot(&quest);
         self.quest_board_ui.clear_draft = Some(QuestClearDraft {
             quest_id: quest.id.clone(),
             criteria_checked,
             extract_memory,
             acknowledged_blockers: None,
+            cached_worktree_warnings,
+            cached_unmerged_worktrees,
+            cached_dirty_worktrees,
         });
         self.quest_board_ui
             .clear_summary_input
@@ -1527,11 +1557,19 @@ impl SameAppView {
         else {
             return;
         };
-        // Two-step gate: blockers must have been acknowledged exactly as they are now.
-        let precheck = self.clear_precheck_for(&quest, &draft.criteria_checked);
+        // Two-step gate: re-inspect worktrees live and verify blockers match acknowledgement.
+        let (wt_warnings, wt_unmerged, wt_dirty) = self.inspect_clear_worktree_snapshot(&quest);
+        let precheck = ClearPrecheck {
+            unmerged_worktrees: wt_unmerged.clone(),
+            dirty_worktrees: wt_dirty.clone(),
+            ..self.clear_precheck_without_worktrees(&quest, &draft.criteria_checked)
+        };
         if !clear_confirm_allowed(&precheck, draft.acknowledged_blockers.as_ref()) {
             if let Some(d) = self.quest_board_ui.clear_draft.as_mut() {
                 d.acknowledged_blockers = None;
+                d.cached_worktree_warnings = wt_warnings;
+                d.cached_unmerged_worktrees = wt_unmerged;
+                d.cached_dirty_worktrees = wt_dirty;
             }
             cx.notify();
             return;
@@ -6492,24 +6530,35 @@ impl SameAppView {
         resolve_merge_target_ref(project_workdir, fallback_base)
     }
 
-    /// Recomputes the Quest Clear pre-confirmation check (worktrees are inspected live).
-    fn clear_precheck_for(&self, quest: &Quest, criteria_checked: &[bool]) -> ClearPrecheck {
+    /// Inspects isolated member worktrees for Quest Clear (warnings + sorted blocker keys).
+    fn inspect_clear_worktree_snapshot(
+        &self,
+        quest: &Quest,
+    ) -> (
+        Vec<(String, super::runtime::MemberWorktreeSummary)>,
+        Vec<String>,
+        Vec<String>,
+    ) {
         let target_ref = self.quest_merge_target_ref(quest);
-        let mut pre = self.clear_precheck_without_worktrees(quest, criteria_checked);
+        let mut warnings = Vec::new();
+        let mut unmerged = Vec::new();
+        let mut dirty = Vec::new();
         for m in &self.quest_board_ui.run_members {
             if let Some(s) = inspect_member_worktree_summary(m, target_ref.as_deref()) {
                 if s.ahead_commits > 0 {
-                    pre.unmerged_worktrees
-                        .push(worktree_unmerged_key(&m.id, &s));
+                    unmerged.push(worktree_unmerged_key(&m.id, &s));
                 }
                 if s.is_dirty {
-                    pre.dirty_worktrees.push(worktree_dirty_key(&m.id, &s));
+                    dirty.push(worktree_dirty_key(&m.id, &s));
+                }
+                if s.ahead_commits > 0 || s.is_dirty {
+                    warnings.push((m.id.clone(), s));
                 }
             }
         }
-        pre.unmerged_worktrees.sort();
-        pre.dirty_worktrees.sort();
-        pre
+        unmerged.sort();
+        dirty.sort();
+        (warnings, unmerged, dirty)
     }
 
     /// Criteria / question part of the pre-check (no git inspection).
@@ -6673,37 +6722,26 @@ impl SameAppView {
         let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
         let any_quest_session_running = self.quest_has_running_session(&quest.id);
 
-        // Check isolated worktrees for commits not yet in the merge target or uncommitted changes
-        let target_ref = self.quest_merge_target_ref(quest);
+        // Use the cached worktree snapshot captured when opening/refreshing Quest Clear so
+        // render() never invokes Git or hashes untracked files per frame; submit re-inspects live.
         let worktree_warnings: Vec<(&PartyMemberRuntime, super::runtime::MemberWorktreeSummary)> =
-            self.quest_board_ui
-                .run_members
+            draft
+                .cached_worktree_warnings
                 .iter()
-                .filter_map(|m| {
-                    inspect_member_worktree_summary(m, target_ref.as_deref())
-                        .filter(|s| s.ahead_commits > 0 || s.is_dirty)
-                        .map(|s| (m, s))
+                .filter_map(|(mid, s)| {
+                    self.quest_board_ui
+                        .run_members
+                        .iter()
+                        .find(|m| &m.id == mid)
+                        .map(|m| (m, s.clone()))
                 })
                 .collect();
 
         let checked_count = draft.criteria_checked.iter().filter(|&&c| c).count();
         let total_criteria = quest.success_criteria.len();
-        // Worktrees were inspected once above; submit re-inspects them live.
-        let mut unmerged_worktrees: Vec<String> = worktree_warnings
-            .iter()
-            .filter(|(_, w)| w.ahead_commits > 0)
-            .map(|(m, w)| worktree_unmerged_key(&m.id, w))
-            .collect();
-        unmerged_worktrees.sort();
-        let mut dirty_worktrees: Vec<String> = worktree_warnings
-            .iter()
-            .filter(|(_, w)| w.is_dirty)
-            .map(|(m, w)| worktree_dirty_key(&m.id, w))
-            .collect();
-        dirty_worktrees.sort();
         let precheck = ClearPrecheck {
-            unmerged_worktrees,
-            dirty_worktrees,
+            unmerged_worktrees: draft.cached_unmerged_worktrees.clone(),
+            dirty_worktrees: draft.cached_dirty_worktrees.clone(),
             ..self.clear_precheck_without_worktrees(quest, &draft.criteria_checked)
         };
         let acknowledged = draft.acknowledged_blockers.as_ref() == Some(&precheck);
@@ -8539,6 +8577,17 @@ mod tests {
         std::fs::write(wt.join("scratch.txt"), "untracked v2\n").unwrap();
         let dkey_u2 = worktree_dirty_key(&member.id, &dirty_2);
         assert_ne!(dkey_u1, dkey_u2);
+
+        #[cfg(unix)]
+        {
+            let link = wt.join("dangling-link");
+            std::os::unix::fs::symlink("/nonexistent/target-a", &link).unwrap();
+            let dkey_s1 = worktree_dirty_key(&member.id, &dirty_2);
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("/nonexistent/target-b", &link).unwrap();
+            let dkey_s2 = worktree_dirty_key(&member.id, &dirty_2);
+            assert_ne!(dkey_s1, dkey_s2);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
