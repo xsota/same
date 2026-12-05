@@ -107,16 +107,18 @@ pub(super) struct QuestClearDraft {
 }
 
 /// Pre-confirmation check for Quest Clear: anything here forces a two-step confirmation.
+/// Stores sorted blocker identities (not just counts) so replacing one blocker with another
+/// invalidates any prior acknowledgement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ClearPrecheck {
-    /// Members whose isolated worktree has commits not merged into the base.
-    pub unmerged_worktrees: usize,
-    /// Members whose isolated worktree has uncommitted changes.
-    pub dirty_worktrees: usize,
-    /// Quest success criteria (acceptance conditions) not checked as met.
-    pub unmet_criteria: usize,
-    /// Leader questions still open.
-    pub open_questions: usize,
+    /// Member IDs whose isolated worktree has commits not merged into the merge target.
+    pub unmerged_worktrees: Vec<String>,
+    /// Member IDs whose isolated worktree has uncommitted changes.
+    pub dirty_worktrees: Vec<String>,
+    /// Indices of Quest success criteria (acceptance conditions) not checked as met.
+    pub unmet_criteria: Vec<usize>,
+    /// IDs of Leader questions still open.
+    pub open_questions: Vec<String>,
 }
 
 /// Quest Clear may be submitted when there are no blockers, or when the user acknowledged
@@ -127,9 +129,33 @@ pub(super) fn clear_confirm_allowed(pre: &ClearPrecheck, acknowledged: Option<&C
 
 impl ClearPrecheck {
     pub(super) fn has_blockers(&self) -> bool {
-        self.unmerged_worktrees + self.dirty_worktrees + self.unmet_criteria + self.open_questions
-            > 0
+        !self.unmerged_worktrees.is_empty()
+            || !self.dirty_worktrees.is_empty()
+            || !self.unmet_criteria.is_empty()
+            || !self.open_questions.is_empty()
     }
+}
+
+/// Resolves the current merge-target commit for checking whether isolated member worktrees
+/// still have unmerged commits, falling back to the run's starting commit when unavailable.
+fn resolve_merge_target_ref(
+    project_workdir: Option<&str>,
+    fallback_base_commit: Option<&str>,
+) -> Option<String> {
+    if let Some(workdir) = project_workdir {
+        let project_path = std::path::PathBuf::from(workdir);
+        let target_dir = same_core::list_worktrees(&project_path)
+            .ok()
+            .and_then(|wts| wts.into_iter().find(|w| w.is_main))
+            .map(|w| w.path)
+            .unwrap_or(project_path);
+        if let Some(head) = same_core::current_head_commit(&target_dir) {
+            return Some(head);
+        }
+    }
+    fallback_base_commit
+        .filter(|b| !b.trim().is_empty())
+        .map(str::to_string)
 }
 
 /// Right-hand pane tab of the Quest Board.
@@ -6353,24 +6379,38 @@ impl SameAppView {
             )
     }
 
-    /// Recomputes the Quest Clear pre-confirmation check (worktrees are inspected live).
-    fn clear_precheck_for(&self, quest: &Quest, criteria_checked: &[bool]) -> ClearPrecheck {
-        let base_ref = self
+    /// Resolves the current merge target ref for `quest` (the main worktree's current HEAD
+    /// commit, falling back to the run's starting commit).
+    fn quest_merge_target_ref(&self, quest: &Quest) -> Option<String> {
+        let project_workdir = self
+            .projects
+            .iter()
+            .find(|p| p.id == quest.project_id)
+            .map(|p| p.workdir.as_str());
+        let fallback_base = self
             .quest_board_ui
             .latest_run
             .as_ref()
             .and_then(|r| r.base_commit.as_deref());
+        resolve_merge_target_ref(project_workdir, fallback_base)
+    }
+
+    /// Recomputes the Quest Clear pre-confirmation check (worktrees are inspected live).
+    fn clear_precheck_for(&self, quest: &Quest, criteria_checked: &[bool]) -> ClearPrecheck {
+        let target_ref = self.quest_merge_target_ref(quest);
         let mut pre = self.clear_precheck_without_worktrees(quest, criteria_checked);
         for m in &self.quest_board_ui.run_members {
-            if let Some(s) = inspect_member_worktree_summary(m, base_ref) {
+            if let Some(s) = inspect_member_worktree_summary(m, target_ref.as_deref()) {
                 if s.ahead_commits > 0 {
-                    pre.unmerged_worktrees += 1;
+                    pre.unmerged_worktrees.push(m.id.clone());
                 }
                 if s.is_dirty {
-                    pre.dirty_worktrees += 1;
+                    pre.dirty_worktrees.push(m.id.clone());
                 }
             }
         }
+        pre.unmerged_worktrees.sort();
+        pre.dirty_worktrees.sort();
         pre
     }
 
@@ -6380,16 +6420,19 @@ impl SameAppView {
         quest: &Quest,
         criteria_checked: &[bool],
     ) -> ClearPrecheck {
+        let mut open_questions: Vec<String> = self
+            .quest_board_ui
+            .questions
+            .iter()
+            .filter(|q| q.quest_id == quest.id && q.status == QuestQuestionStatus::Open)
+            .map(|q| q.id.clone())
+            .collect();
+        open_questions.sort();
         ClearPrecheck {
             unmet_criteria: (0..quest.success_criteria.len())
                 .filter(|i| !criteria_checked.get(*i).copied().unwrap_or(false))
-                .count(),
-            open_questions: self
-                .quest_board_ui
-                .questions
-                .iter()
-                .filter(|q| q.quest_id == quest.id && q.status == QuestQuestionStatus::Open)
-                .count(),
+                .collect(),
+            open_questions,
             ..ClearPrecheck::default()
         }
     }
@@ -6404,18 +6447,21 @@ impl SameAppView {
     ) -> Div {
         let rows: [(usize, &str); 4] = [
             (
-                pre.unmerged_worktrees,
+                pre.unmerged_worktrees.len(),
                 t(lang, "未マージの Worktree", "Unmerged worktrees"),
             ),
             (
-                pre.dirty_worktrees,
+                pre.dirty_worktrees.len(),
                 t(lang, "未コミットの変更", "Uncommitted changes"),
             ),
             (
-                pre.unmet_criteria,
+                pre.unmet_criteria.len(),
                 t(lang, "未達の受入条件（成功条件）", "Unmet acceptance (success) criteria"),
             ),
-            (pre.open_questions, t(lang, "未回答の質問", "Unanswered questions")),
+            (
+                pre.open_questions.len(),
+                t(lang, "未回答の質問", "Unanswered questions"),
+            ),
         ];
         let blockers = pre.has_blockers();
         let tone: Hsla = if blockers {
@@ -6529,14 +6575,14 @@ impl SameAppView {
         let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
         let any_quest_session_running = self.quest_has_running_session(&quest.id);
 
-        // Check isolated worktrees for unmerged commits or uncommitted changes
-        let base_ref = run.and_then(|r| r.base_commit.as_deref());
+        // Check isolated worktrees for commits not yet in the merge target or uncommitted changes
+        let target_ref = self.quest_merge_target_ref(quest);
         let worktree_warnings: Vec<(&PartyMemberRuntime, super::runtime::MemberWorktreeSummary)> =
             self.quest_board_ui
                 .run_members
                 .iter()
                 .filter_map(|m| {
-                    inspect_member_worktree_summary(m, base_ref)
+                    inspect_member_worktree_summary(m, target_ref.as_deref())
                         .filter(|s| s.ahead_commits > 0 || s.is_dirty)
                         .map(|s| (m, s))
                 })
@@ -6545,9 +6591,21 @@ impl SameAppView {
         let checked_count = draft.criteria_checked.iter().filter(|&&c| c).count();
         let total_criteria = quest.success_criteria.len();
         // Worktrees were inspected once above; submit re-inspects them live.
+        let mut unmerged_worktrees: Vec<String> = worktree_warnings
+            .iter()
+            .filter(|(_, w)| w.ahead_commits > 0)
+            .map(|(m, _)| m.id.clone())
+            .collect();
+        unmerged_worktrees.sort();
+        let mut dirty_worktrees: Vec<String> = worktree_warnings
+            .iter()
+            .filter(|(_, w)| w.is_dirty)
+            .map(|(m, _)| m.id.clone())
+            .collect();
+        dirty_worktrees.sort();
         let precheck = ClearPrecheck {
-            unmerged_worktrees: worktree_warnings.iter().filter(|(_, w)| w.ahead_commits > 0).count(),
-            dirty_worktrees: worktree_warnings.iter().filter(|(_, w)| w.is_dirty).count(),
+            unmerged_worktrees,
+            dirty_worktrees,
             ..self.clear_precheck_without_worktrees(quest, &draft.criteria_checked)
         };
         let acknowledged = draft.acknowledged_blockers.as_ref() == Some(&precheck);
@@ -8249,28 +8307,114 @@ mod tests {
         assert!(clear_confirm_allowed(&clean, None));
 
         let blockers = ClearPrecheck {
-            unmerged_worktrees: 1,
-            dirty_worktrees: 0,
-            unmet_criteria: 2,
-            open_questions: 0,
+            unmerged_worktrees: vec!["m1".into()],
+            dirty_worktrees: Vec::new(),
+            unmet_criteria: vec![0, 2],
+            open_questions: vec!["q1".into()],
         };
         assert!(blockers.has_blockers());
         assert!(!clear_confirm_allowed(&blockers, None));
         assert!(clear_confirm_allowed(&blockers, Some(&blockers.clone())));
-        // A blocker set that changed after acknowledging needs a new acknowledgement.
-        let changed = ClearPrecheck {
-            open_questions: 1,
+        // Replacing a blocker with a different one of the same count must invalidate acknowledgement.
+        let swapped_question = ClearPrecheck {
+            open_questions: vec!["q2".into()],
             ..blockers.clone()
         };
-        assert!(!clear_confirm_allowed(&changed, Some(&blockers)));
+        assert!(!clear_confirm_allowed(&swapped_question, Some(&blockers)));
+        let swapped_criterion = ClearPrecheck {
+            unmet_criteria: vec![0, 1],
+            ..blockers.clone()
+        };
+        assert!(!clear_confirm_allowed(&swapped_criterion, Some(&blockers)));
+        let swapped_worktree = ClearPrecheck {
+            unmerged_worktrees: vec!["m2".into()],
+            ..blockers.clone()
+        };
+        assert!(!clear_confirm_allowed(&swapped_worktree, Some(&blockers)));
         for field in [
-            ClearPrecheck { unmerged_worktrees: 1, ..Default::default() },
-            ClearPrecheck { dirty_worktrees: 1, ..Default::default() },
-            ClearPrecheck { unmet_criteria: 1, ..Default::default() },
-            ClearPrecheck { open_questions: 1, ..Default::default() },
+            ClearPrecheck { unmerged_worktrees: vec!["m1".into()], ..Default::default() },
+            ClearPrecheck { dirty_worktrees: vec!["m1".into()], ..Default::default() },
+            ClearPrecheck { unmet_criteria: vec![0], ..Default::default() },
+            ClearPrecheck { open_questions: vec!["q1".into()], ..Default::default() },
         ] {
             assert!(field.has_blockers());
         }
+    }
+
+    #[test]
+    fn merge_target_ref_reports_zero_unmerged_after_worktree_merge() {
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "same-clear-precheck-merge-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = tmp.join("repo");
+        let wt = tmp.join("wt-member");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+        let base_sha = same_core::current_head_commit(&repo).unwrap();
+
+        git(&repo, &["worktree", "add", "-b", "member-1", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("feature.txt"), "done\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "member work"]);
+
+        let member = PartyMemberRuntime {
+            id: "m1".into(),
+            run_id: "r1".into(),
+            quest_id: "q1".into(),
+            planned_member_id: "dev".into(),
+            name: "Dev".into(),
+            role: "Developer".into(),
+            description: String::new(),
+            provider_id: Some("codex".into()),
+            model: None,
+            skills: Vec::new(),
+            approval_mode: Some(same_core::ApprovalMode::FullAccess),
+            constraints: Vec::new(),
+            session_id: None,
+            workdir_path: Some(wt.to_string_lossy().into_owned()),
+            branch_name: Some("member-1".into()),
+            is_worktree: true,
+            current_task_id: None,
+            current_attempt_id: None,
+            status: same_core::PartyMemberStatus::Idle,
+            updated_at: Utc::now(),
+        };
+
+        let before_ref = resolve_merge_target_ref(repo.to_str(), Some(&base_sha));
+        let before = inspect_member_worktree_summary(&member, before_ref.as_deref()).unwrap();
+        assert_eq!(before.ahead_commits, 1);
+
+        // Merge member branch into main while leaving the worktree directory in place.
+        git(&repo, &["merge", "--no-ff", "member-1", "-m", "merge member-1"]);
+
+        let after_ref = resolve_merge_target_ref(repo.to_str(), Some(&base_sha));
+        let after = inspect_member_worktree_summary(&member, after_ref.as_deref()).unwrap();
+        assert_eq!(after.ahead_commits, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

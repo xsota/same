@@ -492,6 +492,7 @@ impl SameAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_board_root = false;
         let ui = &mut self.quest_board_ui;
         ui.right_pane_open = true;
         ui.right_tab = BoardRightTab::Leader;

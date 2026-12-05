@@ -9349,7 +9349,8 @@ impl SameAppView {
         };
         let submit_hint = self.submit_key_hint();
         let id_prefix = target.id_prefix();
-        let action_button = if running {
+        let is_board_leader = matches!(target, chat_ui::ComposerTarget::BoardLeader { .. });
+        let stop_button = running.then(|| {
             let stop_sid = session.id.clone();
             Button::new(SharedString::from(format!("{id_prefix}btn-cancel-prompt")))
                 .small()
@@ -9360,7 +9361,10 @@ impl SameAppView {
                     this.cancel_session_by_id(stop_sid.clone());
                     cx.notify();
                 }))
-        } else {
+        });
+        // Keep Send available alongside Stop on the Board Leader composer so mouse users can
+        // queue mid-run instructions while the Leader is responding.
+        let send_button = (!running || is_board_leader).then(|| {
             let send_target = target.clone();
             Button::new(SharedString::from(format!("{id_prefix}btn-send-prompt")))
                 .small()
@@ -9373,7 +9377,7 @@ impl SameAppView {
                     this.submit_composer(&send_target, window, cx);
                     cx.notify();
                 }))
-        };
+        });
 
         // The side chat shows the model read-only (pickers act on the
         // selected session, which the Board does not change).
@@ -9432,7 +9436,8 @@ impl SameAppView {
                     .when(running && !compact, |el| {
                         el.child(t(lang, "応答中…", "Responding…"))
                     })
-                    .child(action_button),
+                    .children(stop_button)
+                    .children(send_button),
             )
             .into_any_element()
     }
