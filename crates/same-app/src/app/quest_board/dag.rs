@@ -144,7 +144,7 @@ pub(super) fn bezier_controls(start: (f32, f32), end: (f32, f32)) -> ((f32, f32)
 impl SameAppView {
     pub(super) fn render_board_dag(
         &self,
-        _quest: &Quest,
+        quest: &Quest,
         layers: &[Vec<DagNode>],
         theme: &Theme,
         lang: Language,
@@ -256,6 +256,35 @@ impl SameAppView {
             };
             let warn = task.error.is_some() || task.blocker_reason.is_some();
             let click_pid = task.planned_id.clone();
+            let session_jump = task.assignee_session_id.clone().map(|sid| {
+                let proj_id = quest.project_id.clone();
+                let quest_id = quest.id.clone();
+                let btn_id = SharedString::from(format!("qb-dag-sess-{pid}"));
+                div()
+                    .id(btn_id)
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(accent_text())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.secondary))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_quest_session_from_board(
+                            &proj_id,
+                            &quest_id,
+                            Some(sid.clone()),
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                    }))
+                    .child(t(lang, "セッション↗", "Session↗"))
+            });
             Some(
                 div()
                     .id(SharedString::from(format!("qb-dag-node-{pid}")))
@@ -323,10 +352,21 @@ impl SameAppView {
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(format!("@{}", task.assignee_label)),
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(format!("@{}", task.assignee_label)),
+                            )
+                            .children(session_jump),
                     ),
             )
         });

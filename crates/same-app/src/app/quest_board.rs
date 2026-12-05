@@ -146,21 +146,59 @@ fn worktree_unmerged_key(
     format!("{member_id}:{head}:{}", summary.ahead_commits)
 }
 
-/// Snapshot key for a dirty worktree blocker: binds the member ID to its `git status --porcelain`
-/// output so newly modified or untracked files invalidate any prior Quest Clear acknowledgement.
+/// Deterministic 64-bit FNV-1a mixer for worktree content fingerprinting.
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Snapshot key for a dirty worktree blocker: fingerprints `git status --porcelain -z`,
+/// staged/unstaged diffs against `HEAD` (or index + working tree), and the contents of
+/// untracked files so subsequent edits to already-dirty files invalidate prior acknowledgement.
 fn worktree_dirty_key(
     member_id: &str,
     summary: &super::runtime::MemberWorktreeSummary,
 ) -> String {
-    let status = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&summary.path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    format!("{member_id}:{status}")
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let git_out = |args: &[&str]| -> Vec<u8> {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&summary.path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .unwrap_or_default()
+    };
+
+    let status = git_out(&["status", "--porcelain", "-z"]);
+    fnv1a_update(&mut hash, b"status:");
+    fnv1a_update(&mut hash, &status);
+
+    let unstaged = git_out(&["diff", "--no-ext-diff", "--binary"]);
+    fnv1a_update(&mut hash, b"\0unstaged:");
+    fnv1a_update(&mut hash, &unstaged);
+
+    let staged = git_out(&["diff", "--cached", "--no-ext-diff", "--binary"]);
+    fnv1a_update(&mut hash, b"\0staged:");
+    fnv1a_update(&mut hash, &staged);
+
+    let untracked = git_out(&["ls-files", "--others", "--exclude-standard", "-z"]);
+    fnv1a_update(&mut hash, b"\0untracked:");
+    for rel in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        fnv1a_update(&mut hash, rel);
+        fnv1a_update(&mut hash, b"=");
+        if let Ok(rel_str) = std::str::from_utf8(rel) {
+            if let Ok(bytes) = std::fs::read(summary.path.join(rel_str)) {
+                fnv1a_update(&mut hash, &bytes);
+            }
+        }
+        fnv1a_update(&mut hash, b"\0");
+    }
+
+    format!("{member_id}:{hash:016x}")
 }
 
 /// Resolves the current merge-target commit for checking whether isolated member worktrees
@@ -8480,6 +8518,24 @@ mod tests {
         let after_ref = resolve_merge_target_ref(repo.to_str(), Some(&base_sha));
         let after = inspect_member_worktree_summary(&member, after_ref.as_deref()).unwrap();
         assert_eq!(after.ahead_commits, 0);
+
+        // Editing an already-dirty tracked file or rewriting an untracked file must change
+        // worktree_dirty_key even though `git status --porcelain` output is unchanged.
+        std::fs::write(wt.join("feature.txt"), "dirty v1\n").unwrap();
+        let dirty_1 = inspect_member_worktree_summary(&member, after_ref.as_deref()).unwrap();
+        assert!(dirty_1.is_dirty);
+        let dkey_1 = worktree_dirty_key(&member.id, &dirty_1);
+
+        std::fs::write(wt.join("feature.txt"), "dirty v2\n").unwrap();
+        let dirty_2 = inspect_member_worktree_summary(&member, after_ref.as_deref()).unwrap();
+        let dkey_2 = worktree_dirty_key(&member.id, &dirty_2);
+        assert_ne!(dkey_1, dkey_2);
+
+        std::fs::write(wt.join("scratch.txt"), "untracked v1\n").unwrap();
+        let dkey_u1 = worktree_dirty_key(&member.id, &dirty_2);
+        std::fs::write(wt.join("scratch.txt"), "untracked v2\n").unwrap();
+        let dkey_u2 = worktree_dirty_key(&member.id, &dirty_2);
+        assert_ne!(dkey_u1, dkey_u2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

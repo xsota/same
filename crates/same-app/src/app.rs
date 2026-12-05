@@ -4211,6 +4211,9 @@ impl SameAppView {
                     same_core::TurnFinishOutcome::Cancelled,
                     cx,
                 );
+                if let Some(qid) = self.session_quest_id(&session_id) {
+                    self.refresh_quest_state_for_quest(&qid);
+                }
             }
             SameEvent::SessionFailed { session_id, error } => {
                 let err_for_runtime = error.clone();
@@ -4246,6 +4249,9 @@ impl SameAppView {
                     },
                     cx,
                 );
+                if let Some(qid) = self.session_quest_id(&session_id) {
+                    self.refresh_quest_state_for_quest(&qid);
+                }
             }
             SameEvent::AgentLog {
                 provider_id, line, ..

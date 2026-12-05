@@ -651,9 +651,8 @@ impl SameAppView {
         let rid = self.quest_board_ui.inbox_expanded_permission.as_deref()?;
         let perm = self.pending_permissions.iter().find(|p| p.request_id == rid)?;
         let in_quest = self
-            .sessions
-            .iter()
-            .any(|s| s.id == perm.session_id && s.quest_id.as_deref() == Some(quest.id.as_str()));
+            .quest_sessions(&quest.id)
+            .any(|s| s.id == perm.session_id);
         if !in_quest {
             return None;
         }
