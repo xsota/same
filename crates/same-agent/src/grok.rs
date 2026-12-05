@@ -347,9 +347,7 @@ mod tests {
         assert_eq!(snap.windows.len(), 1);
         assert_eq!(
             snap.windows[0].kind,
-            QuotaWindowKind::Rolling {
-                minutes: SEVEN_DAYS
-            }
+            QuotaWindowKind::Rolling { minutes: 10_080 }
         );
         assert_eq!(snap.windows[0].used_percent, 42.5);
         assert_eq!(

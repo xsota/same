@@ -372,6 +372,9 @@ impl SameAppView {
                                 format!("Cache write {}", fmt_tokens(c.cache_write)),
                             ],
                         };
+                        if s.partial {
+                            parts.push(t(lang, "一部の使用量を集計できませんでした", "Partial usage").into());
+                        }
                         if let Some(cost) = s.cost_usd {
                             parts.push(match lang {
                                 Language::Ja => format!("費用 ${cost:.2}（OpenCode の計算）"),

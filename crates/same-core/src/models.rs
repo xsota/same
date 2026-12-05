@@ -512,6 +512,9 @@ pub struct TokenStats {
     /// Per model, most used first.
     pub models: Vec<(String, TokenCounts)>,
     pub total: TokenCounts,
+    /// Some recorded usage could not be counted.
+    #[serde(default)]
+    pub partial: bool,
     /// Cost in USD, when the provider itself reports one (never estimated).
     pub cost_usd: Option<f64>,
     pub fetched_at: DateTime<Utc>,

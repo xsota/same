@@ -381,6 +381,7 @@ impl Tally {
             days,
             models,
             total,
+            partial: false,
             cost_usd,
             fetched_at: Utc::now(),
         }
@@ -472,6 +473,7 @@ fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<StatsRep
     let mut tally = Tally::default();
     let mut seen = HashSet::new();
     let mut has_history = false;
+    let mut partial = false;
     for project in projects {
         let project = project?;
         if !project.file_type()?.is_dir() {
@@ -490,9 +492,13 @@ fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<StatsRep
                     return Err(err).with_context(|| format!("failed to open {}", path.display()))
                 }
             };
-            let record: Value = serde_json::from_reader(BufReader::new(file))
-                .with_context(|| format!("failed to parse {}", path.display()))?;
-            let Some(turns) = record["turns"].as_array() else {
+            let record = serde_json::from_reader::<_, Value>(BufReader::new(file));
+            let Some(turns) = record
+                .as_ref()
+                .ok()
+                .and_then(|record| record["turns"].as_array())
+            else {
+                partial = true;
                 continue;
             };
             has_history |= !turns.is_empty();
@@ -505,9 +511,8 @@ fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<StatsRep
                     continue;
                 }
                 if turn["usageIsIncomplete"].as_bool() == Some(true) {
-                    return Ok(StatsReport::Unavailable(
-                        "Grok usage records for this period are incomplete".into(),
-                    ));
+                    partial = true;
+                    continue;
                 }
                 let counts = grok_counts(turn);
                 tally.days.entry(day).or_default().add(&counts);
@@ -530,9 +535,16 @@ fn scan_grok(root: &Path, first: NaiveDate, today: NaiveDate) -> Result<StatsRep
             }
         }
     }
-    Ok(local_report(
-        has_history.then(|| tally.finish(first, today, None)),
-    ))
+    if partial && tally.days.is_empty() {
+        return Ok(StatsReport::Unavailable(
+            "Grok usage records for this period are incomplete".into(),
+        ));
+    }
+    Ok(local_report(has_history.then(|| {
+        let mut stats = tally.finish(first, today, None);
+        stats.partial = partial;
+        stats
+    })))
 }
 
 fn grok_counts(usage: &Value) -> TokenCounts {
@@ -1059,10 +1071,14 @@ mod tests {
             incomplete.to_string(),
         )
         .unwrap();
-        assert!(matches!(
-            scan_grok(root.path(), d(5), d(6)).unwrap(),
-            StatsReport::Unavailable(reason) if reason.contains("incomplete")
-        ));
+        let damaged = root.path().join("project-c/sess-2");
+        std::fs::create_dir_all(&damaged).unwrap();
+        std::fs::write(damaged.join("usage.json"), "{").unwrap();
+        let StatsReport::Available(partial) = scan_grok(root.path(), d(5), d(6)).unwrap() else {
+            panic!("expected the healthy session to remain available");
+        };
+        assert!(partial.partial);
+        assert_eq!(partial.total, stats.total);
     }
 
     #[test]

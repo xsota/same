@@ -6353,6 +6353,9 @@ impl SameAppView {
                                         format!("Cache {}", fmt_tokens(c.cache_read)),
                                     ],
                                 };
+                                if s.partial {
+                                    parts.push(t(lang, "一部のみ", "Partial usage").into());
+                                }
                                 if let Some(cost) = s.cost_usd {
                                     parts.push(format!("${cost:.2}"));
                                 }

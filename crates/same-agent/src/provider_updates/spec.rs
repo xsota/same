@@ -189,7 +189,11 @@ pub fn installation_key(command: &str) -> String {
 pub fn resolve_spec(provider: &ProviderConfig) -> Option<&'static ProviderUpdateSpec> {
     let cmd = normalized_command_name(&provider.command);
     BUILTIN_SPECS.iter().find(|spec| {
-        spec.canonical_id == provider.id || spec.command_names.iter().any(|name| *name == cmd)
+        if spec.canonical_id == crate::grok::COMMAND {
+            crate::grok::is_grok(provider)
+        } else {
+            spec.canonical_id == provider.id || spec.command_names.iter().any(|name| *name == cmd)
+        }
     })
 }
 
@@ -301,6 +305,14 @@ mod tests {
 
         let unknown = sample_provider("custom-acp", "my-agent", ProviderKind::Acp);
         assert!(resolve_spec(&unknown).is_none());
+    }
+
+    #[test]
+    fn grok_update_requires_the_grok_executable() {
+        let unrelated = sample_provider("grok", "my-agent", ProviderKind::Acp);
+        assert!(resolve_spec(&unrelated).is_none());
+        let grok = sample_provider("custom", r"C:\Users\a\grok.exe", ProviderKind::Acp);
+        assert_eq!(resolve_spec(&grok).unwrap().canonical_id, "grok");
     }
 
     #[test]
