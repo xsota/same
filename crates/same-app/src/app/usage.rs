@@ -34,6 +34,9 @@ pub(super) const QUOTA_TICK: Duration = Duration::from_secs(60);
 /// Share used from which a limit is shown as nearly used up.
 const WARN_PERCENT: f64 = 80.0;
 const DANGER_PERCENT: f64 = 95.0;
+/// Windows up to this long form the top half of a title bar ring; longer
+/// ones (a day or a week) form the bottom half.
+const SHORT_WINDOW_MAX_MINUTES: u32 = 5 * 60;
 
 /// The last quota fetch of one provider.
 pub(super) struct QuotaEntry {
@@ -481,9 +484,73 @@ struct RingLine {
     color: Hsla,
 }
 
+/// The worst active limit in one half of a title bar ring.
+#[derive(Clone, Copy)]
+struct HalfUsage {
+    used: f64,
+    color: Hsla,
+}
+
+/// Splits a snapshot's active windows into the short (5-hour) and long
+/// (daily/weekly) spans, keeping the worst-used one of each. Per-model windows
+/// share a span with the account-wide ones, so they fold into the same half.
+fn ring_halves(
+    snap: &QuotaSnapshot,
+    now: DateTime<Utc>,
+    theme: &Theme,
+) -> (Option<HalfUsage>, Option<HalfUsage>) {
+    let (short_used, long_used) = split_halves(&snap.windows, now);
+    let half = |used: Option<f64>| {
+        used.map(|used| HalfUsage {
+            used,
+            color: usage_color(used, false, theme),
+        })
+    };
+    (half(short_used), half(long_used))
+}
+
+/// The worst-used active limit in each half, ignoring windows past their
+/// reset because their old number no longer says anything.
+fn split_halves(windows: &[QuotaWindow], now: DateTime<Utc>) -> (Option<f64>, Option<f64>) {
+    let mut short_used: Option<f64> = None;
+    let mut long_used: Option<f64> = None;
+    for w in windows {
+        if w.resets_at.is_some_and(|r| r <= now) {
+            continue;
+        }
+        let minutes = match &w.kind {
+            QuotaWindowKind::Rolling { minutes } => *minutes,
+            QuotaWindowKind::Model { minutes, .. } => *minutes,
+        };
+        // A length of 0 means the provider did not say (e.g. a billing period
+        // without bounds); that is no 5-hour window, so it goes to the long half.
+        let slot = if minutes > 0 && minutes <= SHORT_WINDOW_MAX_MINUTES {
+            &mut short_used
+        } else {
+            &mut long_used
+        };
+        let used = w.used_percent.clamp(0.0, 100.0);
+        *slot = Some(slot.map_or(used, |a| a.max(used)));
+    }
+    (short_used, long_used)
+}
+
+/// One stacked percentage inside a ring, "–" when that half has no limit.
+fn half_percent(half: Option<HalfUsage>, muted: Hsla) -> impl IntoElement {
+    div()
+        .text_size(px(8.0))
+        // Two lines must fit inside the ring's ~21 px interior; the default
+        // line height (1.618 em) would push them onto the stroke.
+        .line_height(px(9.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(half.map_or(muted, |h| h.color))
+        .child(half.map_or_else(|| "–".to_string(), |h| fmt_pct_short(h.used)))
+}
+
 impl SameAppView {
-    /// Title bar: a ring per provider that reports its limits, filled to its
-    /// most-used limit. Hover for the details, click for the dashboard.
+    /// Title bar: a ring per provider that reports its limits, its top half
+    /// filled to the short limit and its bottom half to the long one. Hover
+    /// for the details, click for the dashboard.
     pub(super) fn render_quota_rings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let lang = self.config.language;
@@ -542,20 +609,11 @@ impl SameAppView {
                 Some(QuotaReport::Available(s)) => Some(s),
                 _ => None,
             };
-            // The limit closest to running out decides the ring.
-            let worst = snapshot.and_then(|s| {
-                s.windows
-                    .iter()
-                    .filter(|w| !w.resets_at.is_some_and(|r| r <= now))
-                    .map(|w| w.used_percent.clamp(0.0, 100.0))
-                    .fold(None, |acc: Option<f64>, u| {
-                        Some(acc.map_or(u, |a| a.max(u)))
-                    })
-            });
-            let color: Hsla = match worst {
-                Some(u) => usage_color(u, false, &theme),
-                None => theme.muted_foreground,
-            };
+            // The ring is split in two: the top half is the short (5-hour)
+            // window and the bottom half the long (weekly) one. Per-model
+            // windows sharing a span fold into the same half, worst first.
+            let (short_half, long_half) =
+                snapshot.map_or((None, None), |s| ring_halves(s, now, &theme));
 
             let mut title = provider.name.clone();
             if let Some(plan) = snapshot.and_then(|s| s.plan.as_deref()) {
@@ -629,20 +687,36 @@ impl SameAppView {
                 t(lang, "クリックで使用量を表示", "Click for usage details")
             };
 
-            let center = match worst {
-                Some(u) => fmt_pct_short(u),
-                None if fetching && report.is_none() => "…".to_string(),
-                None => "–".to_string(),
-            };
-            let fraction = worst.map_or(0.0, |u| (u / 100.0) as f32);
             let track = theme.border;
             let muted = theme.muted_foreground;
             let fg = theme.foreground;
+            // Two stacked percentages: the short span on top, the long one
+            // below, each in its half's colour. Without a snapshot there is
+            // only one state to show.
+            let center: AnyElement = match snapshot {
+                Some(_) => div()
+                    .v_flex()
+                    .items_center()
+                    .justify_center()
+                    .child(half_percent(short_half, muted))
+                    .child(half_percent(long_half, muted))
+                    .into_any_element(),
+                None => div()
+                    .text_size(px(8.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(if fetching && report.is_none() {
+                        "…"
+                    } else {
+                        "–"
+                    })
+                    .into_any_element(),
+            };
 
             div()
                 .id(SharedString::from(format!("tb-quota-{}", provider.id)))
                 .relative()
-                .size(px(28.0))
+                .size(px(32.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -658,13 +732,26 @@ impl SameAppView {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            paint_ring(bounds.center(), bounds.size.width, 1.0, track, window);
-                            if fraction > 0.0 {
-                                paint_ring(
-                                    bounds.center(),
-                                    bounds.size.width,
-                                    fraction,
-                                    color,
+                            let (center, size) = (bounds.center(), bounds.size.width);
+                            paint_half_ring(center, size, 1.0, RingHalf::Top, track, window);
+                            paint_half_ring(center, size, 1.0, RingHalf::Bottom, track, window);
+                            if let Some(half) = short_half.filter(|h| h.used > 0.0) {
+                                paint_half_ring(
+                                    center,
+                                    size,
+                                    (half.used / 100.0) as f32,
+                                    RingHalf::Top,
+                                    half.color,
+                                    window,
+                                );
+                            }
+                            if let Some(half) = long_half.filter(|h| h.used > 0.0) {
+                                paint_half_ring(
+                                    center,
+                                    size,
+                                    (half.used / 100.0) as f32,
+                                    RingHalf::Bottom,
+                                    half.color,
                                     window,
                                 );
                             }
@@ -673,15 +760,9 @@ impl SameAppView {
                     .absolute()
                     .top(px(3.0))
                     .left(px(3.0))
-                    .size(px(22.0)),
+                    .size(px(26.0)),
                 )
-                .child(
-                    div()
-                        .text_size(px(8.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if worst.is_some() { fg } else { muted })
-                        .child(center),
-                )
+                .child(center)
                 .tooltip(move |window, cx| {
                     let title = title.clone();
                     let lines: Vec<(String, String, Hsla)> = lines
@@ -753,22 +834,35 @@ impl SameAppView {
     }
 }
 
-/// Strokes the first `fraction` of a circle filling a `size`-wide square
-/// around `center`, clockwise from the top.
-fn paint_ring(
+/// Which semicircle of a ring to stroke.
+#[derive(Clone, Copy)]
+enum RingHalf {
+    Top,
+    Bottom,
+}
+
+/// Strokes the first `fraction` of one half of a circle filling a `size`-wide
+/// square around `center`, from the left point across that half to the right.
+fn paint_half_ring(
     center: Point<Pixels>,
     size: Pixels,
     fraction: f32,
+    half: RingHalf,
     color: Hsla,
     window: &mut gpui::Window,
 ) {
     const STROKE: f32 = 2.5;
-    const SEGMENTS: usize = 64;
+    const SEGMENTS: usize = 32;
     let radius = f32::from(size) / 2.0 - STROKE / 2.0;
+    let (start, sweep) = match half {
+        // Left → over the top → right, and left → under the bottom → right.
+        RingHalf::Top => (std::f32::consts::PI, std::f32::consts::PI),
+        RingHalf::Bottom => (std::f32::consts::PI, -std::f32::consts::PI),
+    };
+    let fraction = fraction.clamp(0.0, 1.0);
     let steps = ((SEGMENTS as f32 * fraction).ceil() as usize).max(1);
     let at = |i: usize| {
-        let angle = -std::f32::consts::FRAC_PI_2
-            + std::f32::consts::TAU * fraction * (i as f32 / steps as f32);
+        let angle = start + sweep * fraction * (i as f32 / steps as f32);
         point(
             center.x + px(radius * angle.cos()),
             center.y + px(radius * angle.sin()),
@@ -778,9 +872,6 @@ fn paint_ring(
     path.move_to(at(0));
     for i in 1..=steps {
         path.line_to(at(i));
-    }
-    if fraction >= 1.0 {
-        path.close();
     }
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
@@ -800,7 +891,7 @@ fn usage_color(used: f64, expired: bool, theme: &Theme) -> Hsla {
     }
 }
 
-/// The percent inside a ring: whole numbers only, it is 22 px wide.
+/// The percent inside a ring: whole numbers only, it is 26 px wide.
 fn fmt_pct_short(value: f64) -> String {
     format!("{}", value.round() as i64)
 }
@@ -1129,6 +1220,58 @@ mod tests {
                 .with_timezone(&Utc),
         };
         assert!(summarize_provider_quota(&stale, now).is_none());
+    }
+
+    #[test]
+    fn ring_halves_pair_short_and_long_windows() {
+        let now = DateTime::parse_from_rfc3339("2026-11-27T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let later = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let past = DateTime::parse_from_rfc3339("2026-11-27T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let window = |kind, used_percent, resets_at| QuotaWindow {
+            kind,
+            used_percent,
+            resets_at: Some(resets_at),
+        };
+        let windows = vec![
+            window(QuotaWindowKind::Rolling { minutes: 300 }, 40.0, later),
+            window(QuotaWindowKind::Rolling { minutes: 10080 }, 70.0, later),
+            window(
+                QuotaWindowKind::Model {
+                    minutes: 10080,
+                    model: "Sonnet".into(),
+                },
+                100.0,
+                later,
+            ),
+            // Past its reset: ignored, even though it was nearly used up.
+            window(QuotaWindowKind::Rolling { minutes: 300 }, 99.0, past),
+        ];
+        assert_eq!(split_halves(&windows, now), (Some(40.0), Some(100.0)));
+
+        // A 90-minute window is short, a one-day window is long.
+        let windows = vec![
+            window(QuotaWindowKind::Rolling { minutes: 90 }, 10.0, later),
+            window(QuotaWindowKind::Rolling { minutes: 1440 }, 20.0, later),
+        ];
+        assert_eq!(split_halves(&windows, now), (Some(10.0), Some(20.0)));
+
+        // Only a weekly limit: the short half stays empty.
+        let windows = vec![window(
+            QuotaWindowKind::Rolling { minutes: 10080 },
+            55.0,
+            later,
+        )];
+        assert_eq!(split_halves(&windows, now), (None, Some(55.0)));
+
+        // A window of unknown length (0 minutes) is not a 5-hour one.
+        let windows = vec![window(QuotaWindowKind::Rolling { minutes: 0 }, 30.0, later)];
+        assert_eq!(split_halves(&windows, now), (None, Some(30.0)));
     }
 
     #[test]

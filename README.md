@@ -58,11 +58,12 @@ On Windows, agents run where the project lives. A project folder inside WSL (`\\
 
 ## Usage Dashboard
 
-The title bar shows a ring per Claude Code, Codex, or Antigravity provider, filled to the limit closest to running out (amber at 80%, red at 95%). Hover a ring for its limits and reset times; click it for the **Usage** screen (click again to go back), which shows a bar per limit (5-hour, weekly, and any per-model limit), the share used and left, and the time until it resets.
+The title bar shows a ring per Claude Code, Codex, Antigravity, or Grok Build provider, split into two semicircles: the top half fills to the short (5-hour) limit and the bottom half to the long (weekly) one, with both percentages stacked in the middle (amber at 80%, red at 95%). Hover a ring for its limits and reset times; click it for the **Usage** screen (click again to go back), which shows a bar per limit (5-hour, weekly, and any per-model limit), the share used and left, and the time until it resets.
 
 - Claude Code: the `get_usage` control request of `claude -p --input-format stream-json`.
 - Codex: `account/rateLimits/read` on `codex app-server`.
 - Antigravity: the model group quotas from `agy --print /usage --output-format json` on CLI 1.1.11 or later. The quota is unavailable when the ACP configuration uses account or backend settings that print mode cannot reproduce.
+- Grok Build: the included-credit usage of the current billing period from the `x.ai/billing` ACP extension (signed-in subscriptions only; API-key logins are shown as unavailable). A period of unknown length is drawn on the bottom half.
 - Other ACP agents are shown as unavailable. Logins without plan limits (e.g. API keys) are shown as unavailable too; SAME never estimates a number.
 
 No turn is run, so no tokens are spent. Limits are fetched at launch, every 10 minutes (every 5 while the Usage screen is open), after a turn of that provider ends (if older than a minute), and with **Refresh**. They belong to the CLI's login where the current project's agents run (Windows or WSL). A fetch can start the CLI and run its startup hooks (e.g. Claude Code `SessionStart` hooks).
