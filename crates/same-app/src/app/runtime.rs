@@ -2488,6 +2488,9 @@ impl SameAppView {
         request: &same_core::PermissionRequest,
         cx: &mut Context<Self>,
     ) -> bool {
+        if request.requires_user_confirmation {
+            return false;
+        }
         let sid = &request.session_id;
         // Identify whether this session belongs to a Party Member in a Quest run.
         let (run_id, quest_id, active_task_title) =

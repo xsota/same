@@ -1486,17 +1486,23 @@ impl AgentManager {
         })
     }
 
+    pub fn validate_prompt_mode(
+        provider: &ProviderConfig,
+        mode: ApprovalMode,
+        read_only: bool,
+    ) -> Result<()> {
+        if (read_only || mode == ApprovalMode::Plan)
+            && !Self::provider_capabilities(provider).supports_read_only
+        {
+            anyhow::bail!("Provider '{}' cannot enforce Read Only execution", provider.name);
+        }
+        Ok(())
+    }
+
     /// Starts a prompt turn on the given session, rejecting duplicate runs on
     /// the same session or runs exceeding `max_concurrent_sessions`.
     pub fn try_start_prompt(&self, req: PromptRequest) -> Result<()> {
-        if (req.read_only || req.mode == ApprovalMode::Plan)
-            && !Self::provider_capabilities(&req.provider).supports_read_only
-        {
-            anyhow::bail!(
-                "Provider '{}' cannot enforce Read Only execution",
-                req.provider.name
-            );
-        }
+        Self::validate_prompt_mode(&req.provider, req.mode, req.read_only)?;
         {
             let mut state = self.active_state.lock().unwrap();
             if state.updating_providers.contains(&req.provider.id) {
@@ -2352,6 +2358,7 @@ impl AgentManager {
                                     tool_call_id,
                                     title,
                                     description,
+                                    requires_user_confirmation: !allow_automatic,
                                     options: options
                                         .into_iter()
                                         .map(|o| PermissionOption {

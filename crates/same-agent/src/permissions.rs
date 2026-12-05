@@ -199,6 +199,7 @@ impl PermissionGate {
                 title: prompt.title,
                 description: prompt.description,
                 options: prompt.options,
+                requires_user_confirmation: false,
                 diff: prompt.diff,
             },
         });

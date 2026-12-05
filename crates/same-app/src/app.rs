@@ -4702,6 +4702,51 @@ impl SameAppView {
             return;
         }
 
+        let workdir_mode = self.session_workdir_mode(&session.id);
+        let read_only = workdir_mode == WorkdirMode::ReadOnly;
+        // Load the Quest attached to this session (if any) directly from SQLite so handover,
+        // ReadOnly enforcement, and MCP updates are always authoritative. Fail closed if a
+        // quest_id is attached but cannot be loaded.
+        let (session_quest, quest_lookup_failed) = match session.quest_id.as_deref() {
+            Some(qid) => match self.storage.get_quest_scoped(qid, &project.id) {
+                Ok(Some(q)) => (Some(q), false),
+                Ok(None) | Err(_) => (None, true),
+            },
+            None => (None, false),
+        };
+        let active_leader_quest = session_quest
+            .as_ref()
+            .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
+        let is_party_leader = active_leader_quest.is_some();
+        let is_former_leader = session_quest
+            .as_ref()
+            .is_some_and(|q| q.leader_session_id.is_some() && !is_party_leader);
+        let exec_policy = quest::resolve_chat_session_execution_policy(
+            self.session_mode(&session),
+            read_only,
+            quest_lookup_failed,
+            session_quest.as_ref().map(|q| q.status),
+            session_quest
+                .as_ref()
+                .is_some_and(|q| q.leader_session_id.is_some()),
+            is_party_leader,
+            is_former_leader,
+        );
+
+        if AgentManager::validate_prompt_mode(&provider, exec_policy.mode, exec_policy.read_only)
+            .is_err()
+        {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "このプロバイダは計画モードまたは Read Only に対応していません。プロバイダかモードを切り替えてください。",
+                    "This provider cannot enforce Plan or Read Only. Change the provider or mode to send this prompt.",
+                ),
+            );
+            return;
+        }
+
         self.prompt_input.update(cx, |ta, cx| {
             ta.set_value("", window, cx);
         });
@@ -4819,8 +4864,6 @@ impl SameAppView {
         let cwd = self
             .effective_workdir_for_session(&session.id)
             .unwrap_or_else(|| PathBuf::from(&project.workdir));
-        let workdir_mode = self.session_workdir_mode(&session.id);
-        let read_only = workdir_mode == WorkdirMode::ReadOnly;
         let norm_workdir = simplify_path(&cwd.to_string_lossy());
         let exec_key = self.exec_mode_key();
         let handoff_mode = self.session_handoff_mode(&session.id);
@@ -4878,35 +4921,6 @@ impl SameAppView {
                 }
             }
         }
-
-        // Load the Quest attached to this session (if any) directly from SQLite so handover,
-        // ReadOnly enforcement, and MCP updates are always authoritative. Fail closed if a
-        // quest_id is attached but cannot be loaded.
-        let (session_quest, quest_lookup_failed) = match session.quest_id.as_deref() {
-            Some(qid) => match self.storage.get_quest_scoped(qid, &project.id) {
-                Ok(Some(q)) => (Some(q), false),
-                Ok(None) | Err(_) => (None, true),
-            },
-            None => (None, false),
-        };
-        let active_leader_quest = session_quest
-            .as_ref()
-            .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
-        let is_party_leader = active_leader_quest.is_some();
-        let is_former_leader = session_quest
-            .as_ref()
-            .is_some_and(|q| q.leader_session_id.is_some() && !is_party_leader);
-        let exec_policy = quest::resolve_chat_session_execution_policy(
-            self.session_mode(&session),
-            read_only,
-            quest_lookup_failed,
-            session_quest.as_ref().map(|q| q.status),
-            session_quest
-                .as_ref()
-                .is_some_and(|q| q.leader_session_id.is_some()),
-            is_party_leader,
-            is_former_leader,
-        );
 
         // Build Project/Global Memory context prefix (strictly scoped to the active project,
         // secret-redacted, framed as untrusted reference data, plus mandatory memory usage guidance).

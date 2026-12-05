@@ -369,6 +369,9 @@ pub struct PermissionRequest {
     pub title: String,
     pub description: String,
     pub options: Vec<PermissionOption>,
+    /// Requires a human decision even when a Quest Leader can triage tool requests.
+    #[serde(default)]
+    pub requires_user_confirmation: bool,
     /// A unified diff of the change, when the tool edits files.
     #[serde(default)]
     pub diff: Option<String>,

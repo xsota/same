@@ -951,7 +951,7 @@ async fn handle_read_only_permission_request(
         }
         ReadOnlyPermissionDecision::AskUser => {
             let sanitized = strip_persistent_allow_options(params);
-            handle_permission_request(sanitized, false, false, event_tx).await
+            handle_permission_request(sanitized, false, true, event_tx).await
         }
         ReadOnlyPermissionDecision::AutoDeny => Ok(json!({
             "outcome": { "outcome": "cancelled" }
