@@ -58,7 +58,7 @@ On Windows, agents run where the project lives. A project folder inside WSL (`\\
 
 ## Usage Dashboard
 
-The title bar shows a ring per Claude Code, Codex, Antigravity, or Grok Build provider, split into two semicircles: the top half fills to the short (5-hour) limit and the bottom half to the long (weekly) one, with both percentages stacked in the middle (amber at 80%, red at 95%). Hover a ring for its limits and reset times; click it for the **Usage** screen (click again to go back), which shows a bar per limit (5-hour, weekly, and any per-model limit), the share used and left, and the time until it resets.
+The title bar shows a ring for each provider with known limits (Claude Code, Codex, Antigravity, or Grok Build), split into two separated semicircles: the top half shows the remaining short (5-hour) limit and the bottom half the remaining long (weekly) limit like an HP bar (draining as used, amber at 80% used, red at 95% used), with the remaining percentages stacked in the middle. When a provider has per-model groups, the ring follows the model group in use; when no provider has limits yet, a **Usage** button keeps the dashboard reachable. Hover a ring for its limits and reset times; click it for the **Usage** screen (click again to go back), which shows a bar per limit (5-hour, weekly, and any per-model limit), the share used and left, and the time until it resets.
 
 - Claude Code: the `get_usage` control request of `claude -p --input-format stream-json`.
 - Codex: `account/rateLimits/read` on `codex app-server`.
@@ -80,7 +80,7 @@ Below the limits, **Token usage** totals the tokens each CLI used today, over 7 
 
 ## Picking the Agent and Model
 
-The row under the prompt has an agent picker, a model picker, and a reasoning effort picker (when supported by the selected model). Providers that are not installed or not authenticated are hidden from workspace pickers, and providers whose quota is exhausted are shown disabled until reset. Models are discovered dynamically from each provider (ACP `session/new`, Claude Code `initialize`, and Codex `app-server`). You can also type `/model <name>` (or `/model default`) in the prompt; typing `/` lists the commands, and `/model ` lists the models.
+The row under the prompt has an agent picker, a model picker, and a reasoning effort picker (when supported by the selected model). You can also set a default model and default reasoning effort per provider in **Settings → Providers**. Providers that are not installed or not authenticated are hidden from workspace pickers, and providers whose quota is exhausted are shown disabled until reset. Models are discovered dynamically from each provider (ACP `session/new`, Claude Code `initialize`, and Codex `app-server`). Typing `/` in the prompt lists both SAME commands (such as `/model <name>` or `/model default`) and the active provider's own slash commands so you can run them directly from the composer.
 
 ## Parallel Sessions, Context Handoff & Worktrees
 
@@ -134,7 +134,7 @@ In plan mode the agent's questions (Claude Code's AskUserQuestion, Codex `reques
 
 The Claude Code and Codex CLIs run as one process per session that lives across turns (so "Allow for this session" grants last), and stop after 10 minutes unused; the next turn resumes the conversation.
 
-Settings open from the ⚙ next to the version at the bottom of the sidebar or via `Cmd/Ctrl+,` (click again, press `Esc`, or pick a session to go back). Double-click a session (in the sidebar or its title) to rename it. Session delete buttons ask for a second click to confirm, while Quests are deleted via their `⋯` overflow menu with a dedicated confirmation dialog.
+Settings open from the ⚙ next to the version at the bottom of the sidebar or via `Cmd/Ctrl+,` (click again, press `Esc`, or pick a session to go back). Double-click a session (in the sidebar or its title) to rename it. Session delete buttons ask for a second click to confirm, while Quests are deleted via their `⋯` overflow menu with a dedicated confirmation dialog. Idle sessions and cleared Quests are archived automatically after a configurable number of days in **Settings → Archive** (pin with `★` to keep them out of the archive; active items and unfinished Quests are never touched). Nothing is deleted automatically—archived items can be restored or deleted manually (also removing clean SAME-managed Git worktrees while preserving Project Memory).
 
 ## Architecture
 
