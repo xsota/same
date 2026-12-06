@@ -8,6 +8,7 @@ pub mod models;
 pub mod paths;
 pub mod provider_version;
 pub mod quest;
+pub mod retention;
 pub mod runtime;
 pub mod skills;
 pub mod storage;
@@ -16,8 +17,8 @@ pub mod worktree;
 
 pub use config::{
     AppConfig, AppPaths, ColorTheme, ExecMode, Language, MemoryConfig, ProjectMemoryConfig,
-    SubmitKey, ThemeMode, MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS,
-    MIN_FONT_SIZE,
+    RetentionConfig, SubmitKey, ThemeMode, MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE,
+    MAX_RETENTION_DAYS, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
 };
 pub use consolidation::{
     apply_consolidation_plan, apply_quest_consolidation_plan, build_project_consolidation_prompt,
@@ -61,6 +62,7 @@ pub use quest::{
     QuestInheritanceRequest, QuestInheritanceSelection, QuestPlan, QuestPlanStatus, QuestQuestion,
     QuestQuestionStatus,
 };
+pub use retention::{ArchivedItem, ArchivedKind, RetentionReport};
 pub use runtime::{
     evaluate_dag_schedule, instantiate_run_entities, is_dependency_blocked,
     select_dispatchable_tasks, validate_runtime_task_dag, DagEvaluation, DynamicTaskAdd,

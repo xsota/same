@@ -168,6 +168,9 @@ pub struct AppConfig {
     /// Default context handoff strategy when switching providers.
     #[serde(default)]
     pub default_handoff_mode: HandoffMode,
+    /// When idle sessions and cleared Quests are archived, then deleted.
+    #[serde(default)]
+    pub retention: RetentionConfig,
     /// Default working directory isolation mode for newly created sessions.
     #[serde(default)]
     pub default_workdir_mode: WorkdirMode,
@@ -365,6 +368,7 @@ impl Default for AppConfig {
             project_exec: BTreeMap::new(),
             max_concurrent_sessions: None,
             default_handoff_mode: HandoffMode::default(),
+            retention: RetentionConfig::default(),
             default_workdir_mode: WorkdirMode::default(),
             memory: MemoryConfig::default(),
             provider_updates: ProviderUpdateConfig::default(),
@@ -528,5 +532,38 @@ mod tests {
         assert_eq!(cfg.font_size(), Some(MIN_FONT_SIZE));
         cfg.font_size = Some(f32::NAN);
         assert_eq!(cfg.font_size(), None);
+    }
+}
+
+/// How long idle sessions and cleared Quests stay in the main lists before
+/// being archived. `0` turns automatic archiving off. Archived items are
+/// deleted only by the user from Settings → Archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionConfig {
+    /// Days without activity before a session (or a cleared Quest with its
+    /// sessions) is archived: hidden, and restorable from Settings.
+    #[serde(default = "default_retention_days")]
+    pub archive_after_days: u32,
+}
+
+/// The longest retention step offered (about ten years).
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+
+fn default_retention_days() -> u32 {
+    14
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            archive_after_days: default_retention_days(),
+        }
+    }
+}
+
+impl RetentionConfig {
+    /// Days before archiving, or `None` when archiving is off.
+    pub fn archive_after(&self) -> Option<u32> {
+        (self.archive_after_days > 0).then(|| self.archive_after_days.min(MAX_RETENTION_DAYS))
     }
 }

@@ -748,6 +748,22 @@ impl Storage {
             }
             tx.commit()?;
         }
+        // Retention: when a session or Quest was archived (sessions already
+        // had an `archived` flag; Quests get one).
+        for (table, col, def) in [
+            ("sessions", "archived_at", "TEXT"),
+            ("quests", "archived", "INTEGER NOT NULL DEFAULT 0"),
+            ("quests", "archived_at", "TEXT"),
+        ] {
+            let exists = conn
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"
+                ))?
+                .exists([])?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def};"))?;
+            }
+        }
         Ok(())
     }
 
@@ -1025,7 +1041,7 @@ impl Storage {
                     context_summary, context_sources_json, leader_session_id, approved_plan_id,
                     parent_quest_id, inherited_fields_json,
                     status, pinned, created_at, updated_at
-             FROM quests WHERE project_id = ?1
+             FROM quests WHERE project_id = ?1 AND archived = 0
              ORDER BY pinned DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map(params![project_id], row_to_quest)?;
