@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             asset_name: same-linux-x86_64.tar.gz
             bin_name: same
@@ -81,10 +81,31 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.os }}-${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin same
+
+      - name: Verify Linux binary compatibility
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          "$bin" --version
+
+          max_glibc="2.39"
+          required_versions="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -uV || true)"
+          if [ -z "$required_versions" ]; then
+            echo "Failed to detect GLIBC symbol versions in $bin" >&2
+            exit 1
+          fi
+          highest="$(printf '%s\n' "$required_versions" | tail -n 1)"
+          echo "Highest required GLIBC version: $highest (baseline: $max_glibc)"
+          if [ "$(printf '%s\n%s\n' "$max_glibc" "$highest" | sort -V | tail -n 1)" != "$max_glibc" ]; then
+            echo "Binary requires GLIBC_$highest, which exceeds baseline GLIBC_$max_glibc" >&2
+            exit 1
+          fi
 
       - name: Package (tar.gz)
         if: matrix.archive == 'tar.gz'

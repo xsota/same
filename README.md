@@ -151,6 +151,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 ## Quick Start
 
+Pre-built binaries are available on [GitHub Releases](https://github.com/xsota/same/releases/latest) for Windows (`x86_64`), macOS (`aarch64` / `x86_64`), and Linux (`x86_64`, built on Ubuntu 24.04 LTS / requires glibc 2.39+).
+
 ```bash
 # Build and run SAME (optionally pass a project directory to open immediately)
 cargo run -p same-app -- /path/to/your/project
