@@ -53,6 +53,20 @@ pub(crate) struct CodexProcess {
     /// Last extra skill roots registered via `skills/extraRoots/set`.
     last_skill_roots: Vec<String>,
     last_skill_hash: String,
+    /// The model, effort and sandbox the open thread last ran with (see
+    /// [`settings_key`]): a slash command sends none of its own.
+    applied_settings: Option<String>,
+}
+
+/// What a thread runs with that a slash command cannot pass itself.
+fn settings_key(t: &CodexTurnRequest<'_>) -> String {
+    let non_empty = |v: Option<&str>| v.filter(|s| !s.trim().is_empty()).map(str::to_string);
+    format!(
+        "{:?}|{:?}|{}",
+        non_empty(t.model),
+        non_empty(t.effort),
+        t.read_only
+    )
 }
 
 impl Pooled for CodexProcess {
@@ -193,6 +207,8 @@ pub(crate) struct CodexTurnRequest<'a> {
     pub target: &'a ExecTarget,
     pub prompt: &'a str,
     pub fallback_handoff_prompt: Option<&'a str>,
+    /// A slash command to run instead of sending `prompt` as a turn.
+    pub command: Option<&'a crate::slash::CodexCommand>,
     pub read_only: bool,
     pub images: &'a [String],
     pub skill_roots: &'a [String],
@@ -219,6 +235,19 @@ pub(crate) async fn run_codex_turn(
     );
     let mut lease = t.pool.lease(t.session_id).await;
     lease.set_provider_id(&t.provider.id);
+    // `review/start` and `thread/compact/start` take no model, effort or
+    // sandbox: they use the thread's. When the open thread last ran with
+    // other settings (e.g. /model since the last turn), reopen it in a new
+    // process so `thread/resume` applies the session's.
+    let settings = settings_key(&t);
+    if t.command.is_some() {
+        let stale = lease.reusable(&fingerprint).await.is_some_and(|p| {
+            p.thread_id.is_some() && p.applied_settings.as_deref() != Some(settings.as_str())
+        });
+        if stale {
+            lease.discard().await;
+        }
+    }
     if lease.reusable(&fingerprint).await.is_none() {
         let mut args = ArgList::new(&t.provider.args);
         args.arg("app-server");
@@ -235,6 +264,7 @@ pub(crate) async fn run_codex_turn(
             thread_model: None,
             last_skill_roots: Vec::new(),
             last_skill_hash: String::new(),
+            applied_settings: None,
         };
         let init = tokio::select! {
             _ = &mut cancel_rx => {
@@ -392,6 +422,15 @@ async fn open_thread(process: &mut CodexProcess, t: &CodexTurnRequest<'_>) -> Re
             "sandbox": "workspace-write",
         })
     };
+    // Start or resume the thread on the session's model and effort, so a
+    // slash command run as the first request uses them too.
+    let mut base = base;
+    if let Some(m) = t.model.filter(|s| !s.trim().is_empty()) {
+        base["model"] = json!(m);
+    }
+    if let Some(e) = t.effort.filter(|s| !s.trim().is_empty()) {
+        base["config"] = json!({ "model_reasoning_effort": e });
+    }
     let mut fell_back = false;
     let result = match wanted {
         Some(thread_id) => {
@@ -429,6 +468,7 @@ async fn open_thread(process: &mut CodexProcess, t: &CodexTurnRequest<'_>) -> Re
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
+    process.applied_settings = Some(settings_key(t));
     t.events.publish(SameEvent::ExternalSessionBound {
         session_id: t.session_id.to_string(),
         external_session_id: thread_id.clone(),
@@ -508,8 +548,20 @@ async fn run_turn_on(
     let stdin = process.proc.stdin.clone();
     let thread_id = process.thread_id.clone().expect("thread opened");
     let mode = t.gate.mode(session_id);
-    let params = turn_start_params(&thread_id, t, process.thread_model.as_deref(), mode);
-    let (turn_req_id, msg) = process.request("turn/start", params);
+    // A slash command runs as its own request; the app-server still reports
+    // it as a turn (`turn/started` .. `turn/completed`) on this thread.
+    let (method, params) = match t.command {
+        Some(cmd) => cmd.request(&thread_id),
+        None => (
+            "turn/start",
+            turn_start_params(&thread_id, t, process.thread_model.as_deref(), mode),
+        ),
+    };
+    if t.command.is_none() {
+        // `turn/start` settings stay with the thread for later requests.
+        process.applied_settings = Some(settings_key(t));
+    }
+    let (turn_req_id, msg) = process.request(method, params);
     write_json_line(&stdin, &msg).await?;
 
     let mut turn = CodexTurn {
@@ -743,6 +795,15 @@ fn handle_notification(
                 "agentMessage" if completed && !turn.streamed.contains(id) => {
                     if let Some(text) = item.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {
+                            publish_text(events, session_id, turn, text, true);
+                        }
+                    }
+                }
+                // `/review` reports its findings in this item, not as an
+                // agent message.
+                "exitedReviewMode" if completed && !turn.emitted_text => {
+                    if let Some(text) = item.get("review").and_then(Value::as_str) {
+                        if !text.trim().is_empty() {
                             publish_text(events, session_id, turn, text, true);
                         }
                     }
@@ -1604,6 +1665,7 @@ mod tests {
             target: &ExecTarget::Host,
             prompt: "Inspect repo",
             fallback_handoff_prompt: None,
+            command: None,
             read_only: true,
             images: &[],
             skill_roots: &[],

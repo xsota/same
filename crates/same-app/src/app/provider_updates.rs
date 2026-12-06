@@ -396,6 +396,7 @@ impl SameAppView {
                     self.provider_checks.insert(provider_id.clone(), check);
                 }
                 if let Some(found) = outcome.discovered {
+                    self.store_discovered_commands(&provider_id, &found.commands);
                     match found.default_model {
                         Some(model) => {
                             self.agent_default_model.insert(provider_id.clone(), model);

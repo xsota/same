@@ -251,6 +251,7 @@ async fn provider_update_reservation_blocks_concurrent_prompts_and_updates() {
         mode: same_core::ApprovalMode::Ask,
         read_only: false,
         fallback_handoff_prompt: None,
+        codex_command: None,
         skill_delivery: None,
         skill_sync: None,
         mcp_context: None,

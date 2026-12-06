@@ -27,6 +27,8 @@ pub struct Discovered {
     /// For ACP agents: a fresh session's model state, i.e. the agent's own
     /// default model and effort.
     pub acp_defaults: Option<AcpModelState>,
+    /// The agent's slash commands, when it lists them up front (Claude Code).
+    pub commands: Vec<same_core::SlashCommandInfo>,
 }
 
 /// Returns the models `provider` offers when run in `target`.
@@ -79,6 +81,8 @@ async fn discover_acp(
             .collect(),
         default_model: state.current.clone(),
         acp_defaults: Some(state),
+        // ACP agents announce commands per session (`available_commands_update`).
+        commands: Vec::new(),
     })
 }
 
@@ -243,6 +247,7 @@ fn parse_claude_models(resp: &Value) -> Result<Discovered> {
         models,
         default_model,
         acp_defaults: None,
+        commands: crate::slash::parse_claude_commands(resp),
     })
 }
 
@@ -339,6 +344,7 @@ fn parse_codex_models(val: &Value) -> Result<Discovered> {
         models,
         default_model,
         acp_defaults: None,
+        commands: Vec::new(),
     })
 }
 

@@ -30,6 +30,12 @@ pub(super) struct ActiveRunInfo {
     pub provider_session_id: Option<String>,
     pub exec_mode_key: String,
     pub workdir: String,
+    /// The agent slash command this turn runs (sent as typed, without SAME's
+    /// context), if any.
+    pub slash_command: Option<String>,
+    /// The turn left out context SAME would have sent (a handoff delta), so
+    /// it must not advance the handoff cursor past it.
+    pub withheld_context: bool,
 }
 
 #[derive(Clone)]

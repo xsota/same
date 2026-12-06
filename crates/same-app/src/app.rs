@@ -749,6 +749,12 @@ pub struct SameAppView {
     /// when the plan is implemented.
     pre_plan_mode: HashMap<String, ApprovalMode>,
     slash_commands: HashMap<String, Vec<SlashCommandInfo>>,
+    /// Per provider: the slash commands its agent last reported, so a new
+    /// session can suggest them before the agent announces its own list.
+    agent_commands: HashMap<String, Vec<SlashCommandInfo>>,
+    /// Sessions whose new provider session has not had SAME's memory /
+    /// Party Leader prefix yet because a slash command took its first turn.
+    pending_session_prefix: HashSet<String>,
     /// Models an agent reported (ACP), by provider id, so a fresh session
     /// can offer them before its first prompt.
     agent_models: HashMap<String, Vec<ModelInfo>>,
@@ -1273,6 +1279,8 @@ impl SameAppView {
             window_active: true,
             pre_plan_mode: HashMap::new(),
             slash_commands: HashMap::new(),
+            agent_commands: HashMap::new(),
+            pending_session_prefix: HashSet::new(),
             agent_models,
             models_discovered: HashSet::new(),
             models_discovering: HashSet::new(),
@@ -2481,6 +2489,128 @@ impl SameAppView {
             format!(
                 "{}: {label}",
                 t(lang, "モデルを変更しました", "Model set to")
+            ),
+        );
+        self.prompt_input
+            .update(cx, |ta, cx| ta.set_value("", window, cx));
+        self.prompt_empty = true;
+        self.prompt_is_command = false;
+        true
+    }
+
+    /// Keeps the slash commands a model discovery reported. Claude lists all
+    /// of its commands there, so its list is replaced (and dropped when
+    /// empty); ACP agents report none there, so what their sessions
+    /// announced stays.
+    pub(super) fn store_discovered_commands(
+        &mut self,
+        provider_id: &str,
+        commands: &[SlashCommandInfo],
+    ) {
+        let lists_up_front = self
+            .config
+            .find_provider(provider_id)
+            .is_some_and(|p| p.kind == ProviderKind::ClaudeCli);
+        if !commands.is_empty() {
+            self.agent_commands
+                .insert(provider_id.to_string(), commands.to_vec());
+        } else if lists_up_front {
+            self.agent_commands.remove(provider_id);
+        }
+    }
+
+    /// Records `model` as the session's model after the agent switched to it
+    /// itself, unless that is already what the session asks for.
+    fn adopt_agent_model(&mut self, session_id: &str, model: &str) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return;
+        };
+        let provider = self.config.find_provider(&s.provider_id);
+        let effective = s
+            .model
+            .clone()
+            .or_else(|| provider.and_then(|p| p.default_model.clone()))
+            .or_else(|| self.agent_default_model.get(&s.provider_id).cloned());
+        if effective.as_deref() == Some(model) {
+            return;
+        }
+        s.model = Some(model.to_string());
+        let _ =
+            self.storage
+                .update_session_meta(session_id, None, None, Some(Some(model)), None, None);
+    }
+
+    /// `/effort [level]`: sets the session's reasoning effort, which SAME
+    /// applies to the agent on the next turn. `default` (or `auto`) leaves it
+    /// to the agent.
+    fn try_effort_command(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let lang = self.config.language;
+        let Some(rest) = text.strip_prefix("/effort") else {
+            return false;
+        };
+        if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+            return false;
+        }
+        let Some(session) = self.current_session().cloned() else {
+            return true;
+        };
+        let arg = rest.trim();
+        if arg.is_empty() {
+            // Leave "/effort " in the box so the level list stays open.
+            self.prompt_input.update(cx, |ta, cx| {
+                ta.set_value("/effort ", window, cx);
+                ta.focus(window, cx);
+            });
+            self.prompt_empty = false;
+            self.prompt_is_command = true;
+            return true;
+        }
+        let (efforts, _) = self.effort_choices(&session);
+        let effort = if matches!(arg, "default" | "auto" | "既定") {
+            None
+        } else if efforts.is_empty() || efforts.iter().any(|e| e == arg) {
+            Some(arg.to_string())
+        } else {
+            // Keep the text so it can be corrected.
+            self.note(
+                NoteKind::Warning,
+                match lang {
+                    Language::Ja => format!(
+                        "このモデルでは「{arg}」は使えません: {}",
+                        efforts.join(", ")
+                    ),
+                    Language::En => {
+                        format!(
+                            "'{arg}' is not offered for this model: {}",
+                            efforts.join(", ")
+                        )
+                    }
+                },
+            );
+            return true;
+        };
+        self.set_session_effort(effort);
+        let label = self
+            .current_session()
+            .map(|s| {
+                let (_, default) = self.effort_choices(s);
+                match (&s.effort, default) {
+                    (Some(e), _) => e.clone(),
+                    (None, Some(d)) => format!("{} ({d})", t(lang, "既定", "default")),
+                    (None, None) => t(lang, "既定", "default").to_string(),
+                }
+            })
+            .unwrap_or_default();
+        self.note(
+            NoteKind::Info,
+            format!(
+                "{}: {label}",
+                t(lang, "思考の深さを変更しました", "Effort set to")
             ),
         );
         self.prompt_input
@@ -3719,6 +3849,7 @@ impl SameAppView {
                     .insert((provider_id.clone(), target.clone()));
                 let name = self.provider_name(&provider_id);
                 if let Ok(found) = &result {
+                    self.store_discovered_commands(&provider_id, &found.commands);
                     match &found.default_model {
                         Some(d) => {
                             self.agent_default_model
@@ -4229,6 +4360,19 @@ impl SameAppView {
                 session_id,
                 commands,
             } => {
+                let provider_id = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| s.provider_id.clone())
+                    .or_else(|| {
+                        self.active_session_meta
+                            .get(&session_id)
+                            .map(|s| s.provider_id.clone())
+                    });
+                if let Some(pid) = provider_id.filter(|_| !commands.is_empty()) {
+                    self.agent_commands.insert(pid, commands.clone());
+                }
                 self.slash_commands.insert(session_id, commands);
             }
             SameEvent::ModelsUpdated {
@@ -4240,6 +4384,22 @@ impl SameAppView {
                 if !models.is_empty() && self.agent_models.get(&provider_id) != Some(&models) {
                     self.agent_models.insert(provider_id, models);
                     self.save_models_cache();
+                }
+                // An ACP agent switched models during one of its own slash
+                // commands: make it the session's model, or SAME would show
+                // the old one and switch back on the next turn.
+                // The first report for a session (e.g. a new ACP session's
+                // own default, before SAME applies its model) is not a switch.
+                if let Some(m) = current.as_ref().filter(|m| {
+                    self.active_runs
+                        .get(&session_id)
+                        .is_some_and(|r| r.slash_command.is_some())
+                        && self
+                            .agent_current_model
+                            .get(&session_id)
+                            .is_some_and(|prev| prev != *m)
+                }) {
+                    self.adopt_agent_model(&session_id, m);
                 }
                 match current {
                     Some(m) => {
@@ -4441,6 +4601,22 @@ impl SameAppView {
             content.push_str(t(lang, "_(停止しました)_", "_(Stopped)_"));
         }
         let active_run = self.active_runs.remove(session_id);
+        // Codex's /compact replies with nothing; say that it ran.
+        let codex_compact = active_run
+            .as_ref()
+            .is_some_and(|r| r.slash_command.as_deref() == Some("compact"))
+            && sess
+                .as_ref()
+                .and_then(|s| self.config.find_provider(&s.provider_id))
+                .is_some_and(|p| p.kind == ProviderKind::CodexCli);
+        if codex_compact && status == SessionStatus::Completed && content.trim().is_empty() {
+            content = t(
+                lang,
+                "_(会話を要約してコンテキストを空けました)_",
+                "_(Summarized the conversation to free up context)_",
+            )
+            .to_string();
+        }
         let mut last_msg_id: Option<String> = None;
         let has_message =
             !content.is_empty() || !draft.thinking.is_empty() || !tool_calls.is_empty();
@@ -4497,7 +4673,9 @@ impl SameAppView {
             // Only advance the provider session sync cursor on successful completion.
             // If handoff/turn failed or was cancelled, keep the previous cursor so
             // unsynced context is never marked as synced.
-            if status == SessionStatus::Completed {
+            // A slash command turn that left out a handoff delta keeps the
+            // cursor (and any Fresh handoff) for the next real turn.
+            if status == SessionStatus::Completed && !run_info.withheld_context {
                 let sync_msg_id = last_msg_id.or_else(|| {
                     self.storage
                         .list_messages(session_id)
@@ -4695,6 +4873,85 @@ impl SameAppView {
         cx.notify();
     }
 
+    /// The slash commands to suggest for `session`: what its agent announced
+    /// for the session, else what the provider's agent last reported, plus
+    /// the Codex commands SAME runs through the app-server.
+    fn agent_slash_commands(&self, session: &Session) -> Vec<SlashCommandInfo> {
+        // Quest sessions do not run commands (see `agent_command_for_prompt`);
+        // keep what an ACP agent announced, as before.
+        if session.quest_id.is_some() {
+            return self
+                .slash_commands
+                .get(&session.id)
+                .cloned()
+                .unwrap_or_default();
+        }
+        let lang = self.config.language;
+        let provider = self.config.find_provider(&session.provider_id);
+        if provider.is_some_and(|p| p.kind == ProviderKind::CodexCli) {
+            return same_agent::codex_slash_commands()
+                .into_iter()
+                .map(|mut c| {
+                    c.description = match c.name.as_str() {
+                        "compact" => t(
+                            lang,
+                            "会話を要約してコンテキストを空ける",
+                            "Summarize the conversation to free up context",
+                        ),
+                        "review" => t(
+                            lang,
+                            "未コミットの変更・ブランチ・コミットをレビュー (指示文も可)",
+                            "Review uncommitted changes, a branch or a commit (or by instructions)",
+                        ),
+                        _ => return c,
+                    }
+                    .to_string();
+                    c
+                })
+                .collect();
+        }
+        self.slash_commands
+            .get(&session.id)
+            .filter(|c| !c.is_empty())
+            .or_else(|| self.agent_commands.get(&session.provider_id))
+            .map(|cmds| {
+                cmds.iter()
+                    .filter(|c| !UNSUPPORTED_AGENT_COMMANDS.contains(&c.name.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Reads `text` as one of the agent's slash commands for this chat
+    /// session. Quest sessions keep their usual prompts, and only a known
+    /// command name counts, so a path like `/home/...` is still a message.
+    fn agent_command_for_prompt(
+        &self,
+        session: &Session,
+        provider: &ProviderConfig,
+        text: &str,
+    ) -> Option<AgentCommandTurn> {
+        if session.quest_id.is_some() || text.contains('\n') {
+            return None;
+        }
+        let name = slash_command_name(text).filter(|n| !SAME_COMMANDS.contains(n))?;
+        if provider.kind == ProviderKind::CodexCli {
+            let codex = same_agent::parse_codex_command(text)?;
+            return Some(AgentCommandTurn {
+                name: name.to_string(),
+                codex: Some(codex),
+            });
+        }
+        self.agent_slash_commands(session)
+            .iter()
+            .any(|c| c.name == name)
+            .then(|| AgentCommandTurn {
+                name: name.to_string(),
+                codex: None,
+            })
+    }
+
     fn send_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.config.language;
         let text = self.prompt_input.read(cx).value().trim().to_string();
@@ -4703,7 +4960,10 @@ impl SameAppView {
             return;
         }
         // Local commands never reach the agent (and work while it runs).
-        if !text.is_empty() && self.try_model_command(&text, window, cx) {
+        if !text.is_empty()
+            && (self.try_model_command(&text, window, cx)
+                || self.try_effort_command(&text, window, cx))
+        {
             return;
         }
         let Some(project) = self.current_project().cloned() else {
@@ -4742,6 +5002,34 @@ impl SameAppView {
             );
             return;
         };
+        // Commands that would put the agent out of step with SAME are not sent.
+        if let Some(name) = slash_command_name(&text).filter(|n| {
+            UNSUPPORTED_AGENT_COMMANDS.contains(n)
+                && session.quest_id.is_none()
+                && self
+                    .slash_commands
+                    .get(&session.id)
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| self.agent_commands.get(&session.provider_id))
+                    .is_some_and(|cmds| cmds.iter().any(|c| c.name == *n))
+        }) {
+            self.note(
+                NoteKind::Warning,
+                match lang {
+                    Language::Ja => format!(
+                        "/{name} は SAME の表示とエージェントの状態がずれるため使えません (モデルは /model で切り替えてください)"
+                    ),
+                    Language::En => format!(
+                        "/{name} is not available: it would put the agent out of step with SAME (use /model to switch models)"
+                    ),
+                },
+            );
+            return;
+        }
+        // Attachments and picked skills make it a message, not a command.
+        let agent_command = (self.attachments.is_empty() && self.selected_prompt_skills.is_empty())
+            .then(|| self.agent_command_for_prompt(&session, &provider, &text))
+            .flatten();
         if !provider.enabled {
             self.note(
                 NoteKind::Warning,
@@ -4969,7 +5257,7 @@ impl SameAppView {
                 }
             });
 
-        let mut base_prompt = text;
+        let mut base_prompt = text.clone();
         if external_session_id.is_none() && prior_messages.is_empty() {
             if let Some(qid) = session.quest_id.as_deref() {
                 if let Some(quest) = self.quests.iter().find(|q| q.id == qid) {
@@ -5068,10 +5356,24 @@ impl SameAppView {
                 (None, None) => None,
             };
 
-        // Inject memory + Party Leader prefix on brand-new provider sessions (or explicit Fresh handoff).
-        if (external_session_id.is_none() || consume_fresh) && session_prefix.is_some() {
-            if let Some(ref prefix) = session_prefix {
-                base_prompt = format!("{prefix}{base_prompt}");
+        // Inject memory + Party Leader prefix on brand-new provider sessions (or explicit Fresh handoff),
+        // or on the first real turn after a slash command took a new session's first turn.
+        let prefix_owed = self.pending_session_prefix.contains(&session.id);
+        // The prompt without the session prefix, for fallbacks that add it themselves.
+        let unprefixed_base = base_prompt.clone();
+        if external_session_id.is_none() || consume_fresh || prefix_owed {
+            match session_prefix {
+                Some(_) if agent_command.is_some() => {
+                    // A command must reach the agent as typed: owe the prefix.
+                    self.pending_session_prefix.insert(session.id.clone());
+                }
+                Some(ref prefix) => {
+                    base_prompt = format!("{prefix}{base_prompt}");
+                    self.pending_session_prefix.remove(&session.id);
+                }
+                None => {
+                    self.pending_session_prefix.remove(&session.id);
+                }
             }
         }
 
@@ -5080,7 +5382,7 @@ impl SameAppView {
         let mut fallback_handoff_prompt: Option<String> = if external_session_id.is_some() {
             session_prefix
                 .as_ref()
-                .map(|prefix| format!("{prefix}{base_prompt}"))
+                .map(|prefix| format!("{prefix}{unprefixed_base}"))
         } else {
             None
         };
@@ -5175,7 +5477,7 @@ impl SameAppView {
                 });
                 if let Some(fb_prefix) = fb_payload.rendered_prompt {
                     let combined = match session_prefix.as_deref() {
-                        Some(sp) => format!("{sp}{fb_prefix}{base_prompt}"),
+                        Some(sp) => format!("{sp}{fb_prefix}{unprefixed_base}"),
                         None => format!("{fb_prefix}{base_prompt}"),
                     };
                     fallback_handoff_prompt = Some(combined);
@@ -5209,12 +5511,28 @@ impl SameAppView {
             }
         }
 
+        // An agent slash command must reach the agent as typed (it only runs
+        // as a command at the start of the message), without SAME's context.
+        // Context left out this way stays unsynced for the next real turn.
+        let withheld_context = agent_command.is_some() && full_prompt != base_prompt;
+        if agent_command.is_some() {
+            full_prompt = text.clone();
+            fallback_handoff_prompt = None;
+        }
+        let codex_command = agent_command.as_ref().and_then(|c| c.codex.clone());
+
         let mode = exec_policy.mode;
         let exec = self.exec_pref();
-        let explicit_skill_pairs: Vec<(String, PathBuf)> = explicit_skills
-            .into_iter()
-            .map(|s| (s.name, s.skill_md_path))
-            .collect();
+        // A command is sent as typed: `$skill` mentions in it must not add a
+        // skill header in front of the `/name`.
+        let explicit_skill_pairs: Vec<(String, PathBuf)> = if agent_command.is_some() {
+            Vec::new()
+        } else {
+            explicit_skills
+                .into_iter()
+                .map(|s| (s.name, s.skill_md_path))
+                .collect()
+        };
 
         let run_id = Uuid::new_v4().to_string();
         let run_record = AgentRun {
@@ -5236,6 +5554,8 @@ impl SameAppView {
                 provider_session_id: active_ps.as_ref().map(|p| p.id.clone()),
                 exec_mode_key: exec_key.to_string(),
                 workdir: norm_workdir.clone(),
+                withheld_context,
+                slash_command: agent_command.map(|c| c.name),
             },
         );
 
@@ -5295,6 +5615,7 @@ impl SameAppView {
             mode,
             read_only: exec_policy.read_only,
             fallback_handoff_prompt,
+            codex_command,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
                 synchronizer: self.skills_ui.synchronizer.clone(),
@@ -9964,8 +10285,8 @@ impl SameAppView {
     }
 
     /// Suggestions shown above the prompt while a `/command` is typed:
-    /// `/model` (handled here) and the agent's own commands, or the model
-    /// list once `/model ` is typed.
+    /// `/model` (handled by SAME) and the agent's own commands, tagged with
+    /// where they run, or the model list once SAME's `/model ` is typed.
     fn render_command_suggestions(
         &self,
         session: &Session,
@@ -9979,9 +10300,36 @@ impl SameAppView {
         let lang = self.config.language;
         let text = self.prompt_input.read(cx).value().to_string();
 
-        // (fill-in text, label, description, is current)
-        let mut rows: Vec<(String, String, String, bool)> = Vec::new();
-        if let Some(arg) = text.strip_prefix("/model ") {
+        let mut rows: Vec<CommandRow> = Vec::new();
+        if let Some(arg) = text.strip_prefix("/effort ") {
+            let q = arg.trim().to_lowercase();
+            let (efforts, default) = self.effort_choices(session);
+            let current = session.effort.clone();
+            if q.is_empty() || "default".starts_with(&q) {
+                rows.push(CommandRow::same((
+                    "/effort default".to_string(),
+                    match &default {
+                        Some(d) => format!("{} ({d})", t(lang, "既定", "default")),
+                        None => t(lang, "既定", "default").to_string(),
+                    },
+                    t(
+                        lang,
+                        "エージェントの既定の思考の深さ",
+                        "The agent's default effort",
+                    )
+                    .to_string(),
+                    current.is_none(),
+                )));
+            }
+            for e in efforts.iter().filter(|e| e.to_lowercase().starts_with(&q)) {
+                rows.push(CommandRow::same((
+                    format!("/effort {e}"),
+                    e.clone(),
+                    String::new(),
+                    current.as_deref() == Some(e.as_str()),
+                )));
+            }
+        } else if let Some(arg) = text.strip_prefix("/model ") {
             let q = arg.trim().to_lowercase();
             let current = session.model.clone();
             let choices = self
@@ -9990,7 +10338,7 @@ impl SameAppView {
                 .map(|p| self.model_choices(p))
                 .unwrap_or_default();
             if q.is_empty() || "default".starts_with(&q) {
-                rows.push((
+                rows.push(CommandRow::same((
                     "/model default".to_string(),
                     t(lang, "既定", "default").to_string(),
                     t(
@@ -10000,7 +10348,7 @@ impl SameAppView {
                     )
                     .to_string(),
                     current.is_none(),
-                ));
+                )));
             }
             for m in choices.iter().filter(|m| {
                 q.is_empty()
@@ -10016,15 +10364,15 @@ impl SameAppView {
                 } else {
                     m.description.clone()
                 };
-                rows.push((
+                rows.push(CommandRow::same((
                     format!("/model {}", m.id),
                     m.name.clone(),
                     desc,
                     current.as_deref() == Some(m.id.as_str()),
-                ));
+                )));
             }
             if rows.is_empty() {
-                rows.push((
+                rows.push(CommandRow::same((
                     text.trim_end().to_string(),
                     arg.trim().to_string(),
                     t(
@@ -10034,31 +10382,70 @@ impl SameAppView {
                     )
                     .to_string(),
                     false,
-                ));
+                )));
             }
         } else {
-            let q = text.trim_start_matches('/').trim().to_lowercase();
-            if q.contains(char::is_whitespace) {
-                return None;
+            let typed = text.trim_start_matches('/').trim_start();
+            let (q, has_args) = match typed.split_once(char::is_whitespace) {
+                Some((name, _)) => (name.to_lowercase(), true),
+                None => (typed.trim().to_lowercase(), false),
+            };
+            let agent_label = self.provider_name(&session.provider_id);
+            // While arguments are typed, keep only the command being typed so
+            // its argument hint stays in view.
+            let matches = |name: &str| {
+                if has_args {
+                    name.to_lowercase() == q
+                } else {
+                    name.to_lowercase().starts_with(&q)
+                }
+            };
+            if !has_args {
+                let same_rows = [
+                    ("model", t(lang, "モデルを切り替える", "Switch the model")),
+                    (
+                        "effort",
+                        t(
+                            lang,
+                            "思考の深さを切り替える",
+                            "Switch the reasoning effort",
+                        ),
+                    ),
+                ];
+                for (name, desc) in same_rows.into_iter().filter(|(n, _)| matches(n)) {
+                    rows.push(CommandRow {
+                        badge: Some("SAME".to_string()),
+                        ..CommandRow::same((
+                            format!("/{name} "),
+                            format!("/{name}"),
+                            desc.to_string(),
+                            false,
+                        ))
+                    });
+                }
             }
-            if "model".starts_with(&q) {
-                rows.push((
-                    "/model ".to_string(),
-                    "/model".to_string(),
-                    t(lang, "モデルを切り替える", "Switch the model").to_string(),
-                    false,
-                ));
-            }
+            // The agent's own /model and /effort would change it behind
+            // SAME's back; SAME's commands above set it for both.
             for c in slash_cmds
                 .iter()
-                .filter(|c| c.name != "model" && c.name.to_lowercase().starts_with(&q))
+                .filter(|c| matches(&c.name) && !SAME_COMMANDS.contains(&c.name.as_str()))
             {
-                rows.push((
-                    format!("/{} ", c.name),
-                    format!("/{}", c.name),
-                    c.description.clone(),
-                    false,
-                ));
+                let label = match &c.argument_hint {
+                    Some(hint) => format!("/{} {hint}", c.name),
+                    None => format!("/{}", c.name),
+                };
+                rows.push(CommandRow {
+                    // Picking it again while typing arguments keeps them.
+                    fill: if has_args {
+                        text.clone()
+                    } else {
+                        format!("/{} ", c.name)
+                    },
+                    label,
+                    desc: c.description.clone(),
+                    current: false,
+                    badge: Some(agent_label.clone()),
+                });
             }
         }
         if rows.is_empty() {
@@ -10077,43 +10464,64 @@ impl SameAppView {
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.sidebar)
-                .children(rows.into_iter().take(50).enumerate().map(
-                    |(i, (fill, label, desc, current))| {
-                        list_row(SharedString::from(format!("cmd-sug-{i}")), current, &theme)
-                            .gap_2()
-                            .child(
+                .children(rows.into_iter().take(200).enumerate().map(|(i, row)| {
+                    let CommandRow {
+                        fill,
+                        label,
+                        desc,
+                        current,
+                        badge,
+                    } = row;
+                    list_row(SharedString::from(format!("cmd-sug-{i}")), current, &theme)
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(desc),
+                        )
+                        .when_some(badge, |el, badge| {
+                            el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
+                                    .px_1p5()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(desc),
+                                    .child(badge),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                // A full "/model <id>" applies at once; a
-                                // command name is filled in for its arguments.
-                                if fill.starts_with("/model ") && fill.trim() != "/model" {
-                                    this.try_model_command(&fill, window, cx);
-                                } else {
-                                    this.prompt_input.update(cx, |ta, cx| {
-                                        ta.set_value(fill.clone(), window, cx);
-                                        ta.focus(window, cx);
-                                    });
-                                    this.prompt_empty = false;
-                                    this.prompt_is_command = true;
-                                }
-                                cx.notify();
-                            }))
-                    },
-                ))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // A full "/model <id>" or "/effort <level>"
+                            // applies at once; a command name is filled in
+                            // for its arguments.
+                            if fill.starts_with("/model ") && fill.trim() != "/model" {
+                                this.try_model_command(&fill, window, cx);
+                            } else if fill.starts_with("/effort ") && fill.trim() != "/effort" {
+                                this.try_effort_command(&fill, window, cx);
+                            } else {
+                                this.prompt_input.update(cx, |ta, cx| {
+                                    ta.set_value(fill.clone(), window, cx);
+                                    ta.focus(window, cx);
+                                });
+                                this.prompt_empty = false;
+                                this.prompt_is_command = true;
+                            }
+                            cx.notify();
+                        }))
+                }))
                 .into_any_element(),
         )
     }
@@ -10168,10 +10576,7 @@ impl SameAppView {
         let quest_panel = self.render_quest_panel(&session, running, cx);
 
         let slash_cmds = if self.prompt_is_command {
-            self.slash_commands
-                .get(&session.id)
-                .cloned()
-                .unwrap_or_default()
+            self.agent_slash_commands(&session)
         } else {
             Vec::new()
         };
@@ -12453,6 +12858,53 @@ fn configured_effort(configured: Option<&str>, efforts: &[String]) -> Option<Str
     (efforts.is_empty() || efforts.iter().any(|x| x == e)).then(|| e.to_string())
 }
 
+/// Agent commands SAME does not offer: `/clear` starts a new conversation
+/// that SAME would refill with the whole history on the next turn, and
+/// `/fast` switches the model behind SAME's back (use `/model`).
+const UNSUPPORTED_AGENT_COMMANDS: &[&str] = &["clear", "fast"];
+
+/// Slash commands SAME handles itself. An agent's command of the same name is
+/// not offered or sent: SAME keeps the session's model and effort and applies
+/// them to the agent, so what it shows is what the agent runs.
+const SAME_COMMANDS: &[&str] = &["model", "effort"];
+
+/// One row of the `/` suggestions.
+struct CommandRow {
+    /// Text put in the prompt when picked.
+    fill: String,
+    label: String,
+    desc: String,
+    current: bool,
+    /// Where the command runs ("SAME" or the agent's name).
+    badge: Option<String>,
+}
+
+impl CommandRow {
+    fn same((fill, label, desc, current): (String, String, String, bool)) -> Self {
+        Self {
+            fill,
+            label,
+            desc,
+            current,
+            badge: None,
+        }
+    }
+}
+
+/// An agent slash command a chat turn runs.
+struct AgentCommandTurn {
+    name: String,
+    /// For Codex: the app-server request it maps to.
+    codex: Option<same_agent::CodexCommand>,
+}
+
+/// The command name of a one-line `/name args` prompt.
+fn slash_command_name(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let name = rest.split(char::is_whitespace).next()?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
 /// User text is typed as plain text: keep its single line breaks, which
 /// markdown would otherwise fold into one paragraph (fenced code is left as is).
 fn user_markdown(text: &str) -> String {
@@ -12510,6 +12962,21 @@ mod tests {
         assert_eq!(strip_attachment_note("hi\n\n📎 `a.png`  📎 `b.txt`"), "hi");
         assert_eq!(strip_attachment_note("📎 `a.png`"), "");
         assert_eq!(strip_attachment_note("a\n\nb"), "a\n\nb");
+    }
+
+    #[test]
+    fn slash_command_name_reads_the_first_token() {
+        assert_eq!(slash_command_name("/compact"), Some("compact"));
+        assert_eq!(slash_command_name("/review base main"), Some("review"));
+        assert_eq!(slash_command_name("  /context"), Some("context"));
+        assert_eq!(
+            slash_command_name("/stripe:test-cards x"),
+            Some("stripe:test-cards")
+        );
+        // Paths and plain text are not commands.
+        assert_eq!(slash_command_name("/home/sota/file を見て"), None);
+        assert_eq!(slash_command_name("/"), None);
+        assert_eq!(slash_command_name("compact"), None);
     }
 
     #[test]

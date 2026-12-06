@@ -409,10 +409,13 @@ pub struct UserQuestionOption {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashCommandInfo {
     pub name: String,
     pub description: String,
+    /// What the command takes after its name (e.g. "[instructions]").
+    #[serde(default)]
+    pub argument_hint: Option<String>,
 }
 
 /// A model an agent reported it can use (e.g. from an ACP session).

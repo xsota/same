@@ -11,6 +11,7 @@ pub mod process;
 pub mod provider_updates;
 pub mod quota;
 pub mod skills;
+pub mod slash;
 pub mod stats;
 
 pub use consolidation::{
@@ -37,3 +38,4 @@ pub use skills::{
 
 mod acp_profile;
 pub mod grok;
+pub use slash::{codex_slash_commands, parse_codex_command, CodexCommand, CodexReviewTarget};

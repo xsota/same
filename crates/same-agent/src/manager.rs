@@ -72,6 +72,9 @@ pub struct PromptRequest {
     /// Optional handoff-enriched prompt used automatically if resuming a stored
     /// native provider session fails and falls back to a brand-new session.
     pub fallback_handoff_prompt: Option<String>,
+    /// For Codex: a slash command to run through its app-server request
+    /// instead of sending `prompt` as a turn.
+    pub codex_command: Option<crate::slash::CodexCommand>,
     /// Optional SAME-managed skill delivery plan prepared for this turn.
     pub skill_delivery: Option<crate::skills::SkillDeliveryPlan>,
     /// Optional deferred skill sync + explicit skill formatting performed
@@ -860,7 +863,7 @@ impl AgentManager {
                 supports_cancel: true,
                 supports_session_resume: true,
                 supports_model_select: true,
-                supports_slash_commands: false,
+                supports_slash_commands: true,
                 supports_read_only: true,
                 supports_mcp: true,
             },
@@ -873,7 +876,7 @@ impl AgentManager {
                 supports_cancel: true,
                 supports_session_resume: true,
                 supports_model_select: true,
-                supports_slash_commands: false,
+                supports_slash_commands: true,
                 supports_read_only: true,
                 supports_mcp: true,
             },
@@ -1816,6 +1819,7 @@ impl AgentManager {
                                 target: &target,
                                 prompt: &prompt,
                                 fallback_handoff_prompt: fallback_prompt.as_deref(),
+                                command: req.codex_command.as_ref(),
                                 read_only: req.read_only,
                                 images: &images,
                                 skill_roots,
@@ -2290,6 +2294,7 @@ impl AgentManager {
                                         .map(|(name, description)| SlashCommandInfo {
                                             name,
                                             description,
+                                            argument_hint: None,
                                         })
                                         .collect(),
                                 });
@@ -3138,6 +3143,7 @@ mod tests {
             mode: ApprovalMode::Ask,
             read_only: false,
             fallback_handoff_prompt: None,
+            codex_command: None,
             skill_delivery: None,
             skill_sync: None,
             mcp_context: None,
@@ -3200,6 +3206,7 @@ mod tests {
                 mode: ApprovalMode::FullAccess,
                 read_only: false,
                 fallback_handoff_prompt: None,
+                codex_command: None,
                 skill_delivery: None,
                 skill_sync: None,
             });
@@ -3612,6 +3619,7 @@ mod tests {
             mode: ApprovalMode::Ask,
             read_only: false,
             fallback_handoff_prompt: None,
+            codex_command: None,
             skill_delivery: None,
             skill_sync: None,
             mcp_context: None,

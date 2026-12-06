@@ -1774,6 +1774,8 @@ impl SameAppView {
                     provider_session_id: None,
                     exec_mode_key: exec_key.to_string(),
                     workdir: workdir_path.clone(),
+                    slash_command: None,
+                    withheld_context: false,
                 },
             );
             let mut draft = LiveDraft::new();
@@ -1805,6 +1807,7 @@ impl SameAppView {
                 mode,
                 read_only: is_read_only,
                 fallback_handoff_prompt: None,
+                codex_command: None,
                 skill_delivery: None,
                 skill_sync: Some(same_agent::PromptSkillSync {
                     synchronizer: self.skills_ui.synchronizer.clone(),
@@ -2106,6 +2109,8 @@ impl SameAppView {
                     provider_session_id: None,
                     exec_mode_key: exec_key.to_string(),
                     workdir: norm_workdir,
+                    slash_command: None,
+                    withheld_context: false,
                 },
             );
             let mut draft = LiveDraft::new();
@@ -2134,6 +2139,7 @@ impl SameAppView {
                 mode,
                 read_only: is_read_only,
                 fallback_handoff_prompt: fallback_handoff,
+                codex_command: None,
                 skill_delivery: None,
                 skill_sync: Some(same_agent::PromptSkillSync {
                     synchronizer: self.skills_ui.synchronizer.clone(),
@@ -3131,6 +3137,8 @@ impl SameAppView {
                 provider_session_id: None,
                 exec_mode_key: exec_key.to_string(),
                 workdir: norm_workdir,
+                slash_command: None,
+                withheld_context: false,
             },
         );
         let mut draft = LiveDraft::new();
@@ -3162,6 +3170,7 @@ impl SameAppView {
             mode: exec_policy.mode,
             read_only: exec_policy.read_only,
             fallback_handoff_prompt: fallback_handoff,
+            codex_command: None,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
                 synchronizer: self.skills_ui.synchronizer.clone(),
@@ -3355,6 +3364,8 @@ impl SameAppView {
                 provider_session_id: None,
                 exec_mode_key: exec_key.to_string(),
                 workdir: norm_workdir,
+                slash_command: None,
+                withheld_context: false,
             },
         );
         let mut draft = LiveDraft::new();
@@ -3386,6 +3397,7 @@ impl SameAppView {
             mode: exec_policy.mode,
             read_only: exec_policy.read_only,
             fallback_handoff_prompt: None,
+            codex_command: None,
             skill_delivery: None,
             skill_sync: Some(same_agent::PromptSkillSync {
                 synchronizer: self.skills_ui.synchronizer.clone(),
