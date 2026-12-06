@@ -343,12 +343,32 @@ impl Storage {
     }
 
     pub fn set_session_pinned(&self, session_id: &str, pinned: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
         if pinned {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
                 "UPDATE sessions SET pinned = 1, archived = 0, archived_at = NULL WHERE id = ?1",
                 params![session_id],
             )?;
+            let quest_id: Option<String> = tx
+                .query_row(
+                    "SELECT quest_id FROM sessions WHERE id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(qid) = quest_id {
+                tx.execute(
+                    "UPDATE quests SET archived = 0, archived_at = NULL WHERE id = ?1",
+                    params![qid],
+                )?;
+                tx.execute(
+                    "UPDATE sessions SET archived = 0, archived_at = NULL WHERE quest_id = ?1",
+                    params![qid],
+                )?;
+            }
+            tx.commit()?;
         } else {
             conn.execute(
                 "UPDATE sessions SET pinned = 0 WHERE id = ?1",
@@ -834,5 +854,19 @@ mod tests {
         assert!(!f.archived("sessions", "s"));
         assert!(!f.archived("quests", "q"));
         assert!(!f.archived("sessions", "q-s"));
+
+        // Pinning a member session of an archived Quest restores the whole Quest.
+        f.quest("q2", "completed", 20);
+        f.session("q2-a", 20, Some("q2"));
+        f.session("q2-b", 20, Some("q2"));
+        f.sweep(f.now, &[]);
+        assert!(f.archived("quests", "q2"));
+        assert!(f.archived("sessions", "q2-a"));
+        assert!(f.archived("sessions", "q2-b"));
+
+        f.storage.set_session_pinned("q2-a", true).unwrap();
+        assert!(!f.archived("quests", "q2"));
+        assert!(!f.archived("sessions", "q2-a"));
+        assert!(!f.archived("sessions", "q2-b"));
     }
 }

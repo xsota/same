@@ -14,7 +14,9 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, Theme};
 use same_core::paths::simplify_path;
-use same_core::worktree::{has_uncommitted_changes, remove_worktree, repo_root};
+use same_core::worktree::{
+    has_uncommitted_changes, is_worktree_locked, remove_worktree, repo_root,
+};
 use same_core::{ArchivedItem, ArchivedKind, Language, RetentionReport, MAX_RETENTION_DAYS};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -323,8 +325,31 @@ impl SameAppView {
         }
 
         // Pre-flight check: never remove any worktree if one of them has
-        // uncommitted changes.
+        // uncommitted changes or is Git-locked.
         for wt_root in &to_remove {
+            match is_worktree_locked(wt_root) {
+                Ok(true) => {
+                    self.note(
+                        NoteKind::Warning,
+                        match lang {
+                            Language::Ja => format!(
+                                "Worktree がロックされているため削除を中止しました: {}",
+                                wt_root.display()
+                            ),
+                            Language::En => format!(
+                                "Worktree is locked; deletion aborted: {}",
+                                wt_root.display()
+                            ),
+                        },
+                    );
+                    return Err(());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.note(NoteKind::Error, format!("{e:#}"));
+                    return Err(());
+                }
+            }
             match has_uncommitted_changes(wt_root) {
                 Ok(true) => {
                     self.note(

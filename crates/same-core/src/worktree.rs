@@ -268,6 +268,29 @@ pub fn create_worktree(
     })
 }
 
+/// Returns true if the Git worktree at `dir` is locked (`git worktree lock`).
+pub fn is_worktree_locked(dir: &Path) -> Result<bool> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(dir)
+        .output()
+        .context("Failed to inspect git worktree lock state")?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let git_dir = PathBuf::from(&raw);
+    let git_dir = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        dir.join(git_dir)
+    };
+    Ok(git_dir.join("locked").exists())
+}
+
 /// Removes a Git worktree. Refuses to remove a worktree with uncommitted changes
 /// unless `force` is explicitly true (never discards uncommitted work automatically).
 pub fn remove_worktree(repo_dir: &Path, worktree_path: &Path, force: bool) -> Result<()> {
@@ -379,8 +402,26 @@ mod tests {
         assert!(has_uncommitted_changes(&wt_path).unwrap());
         assert!(remove_worktree(&repo, &wt_path, false).is_err());
 
-        // Clean up the uncommitted file -> removal succeeds.
+        // Clean up the uncommitted file -> lock detection and removal work.
         fs::remove_file(wt_path.join("dirty.txt")).unwrap();
+        assert!(!is_worktree_locked(&wt_path).unwrap());
+        let lock = Command::new("git")
+            .args(["worktree", "lock"])
+            .arg(&wt_path)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(lock.success());
+        assert!(is_worktree_locked(&wt_path).unwrap());
+        let unlock = Command::new("git")
+            .args(["worktree", "unlock"])
+            .arg(&wt_path)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(unlock.success());
+        assert!(!is_worktree_locked(&wt_path).unwrap());
+
         remove_worktree(&repo, &wt_path, false).unwrap();
 
         let _ = fs::remove_dir_all(&repo);
