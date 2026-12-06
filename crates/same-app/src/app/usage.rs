@@ -138,10 +138,10 @@ impl SameAppView {
         self.refresh_quotas(QUOTA_REFRESH_SOON, Some(&provider_id));
     }
 
-    /// Invalidates cached and in-flight quota fetches for `only` (or all
-    /// providers when `None`) so results started before a login or config
-    /// change cannot overwrite or gate the updated provider, then triggers a
-    /// fresh fetch.
+    /// Invalidates in-flight quota fetches for `only` (or all providers when
+    /// `None`) so results started before a login or config change cannot
+    /// overwrite or gate the updated provider, then triggers a fresh fetch.
+    /// The last numbers stay shown until that fetch lands.
     pub(super) fn invalidate_and_refresh_quotas(&mut self, only: Option<&str>) {
         let ids: Vec<String> = match only {
             Some(id) => vec![id.to_string()],
@@ -150,7 +150,8 @@ impl SameAppView {
         for id in ids {
             let gen = self.quota_generations.entry(id.clone()).or_insert(0);
             *gen = gen.wrapping_add(1);
-            self.quotas.remove(&id);
+            // Keep the last numbers on screen until the new fetch lands, so
+            // the title bar ring does not blink out; only force the refetch.
             self.quotas_fetching.remove(&id);
         }
         self.refresh_quotas(Duration::ZERO, only);
@@ -552,15 +553,14 @@ fn model_family(model: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The worst-used active limit in each half, ignoring windows past their
-/// reset because their old number no longer says anything.
+/// The worst-used limit in each half. A window past its reset counts as
+/// unused (it has refilled), not as its stale number. `None` means the
+/// provider has no limit of that length.
 fn split_halves(windows: &[QuotaWindow], now: DateTime<Utc>) -> (Option<f64>, Option<f64>) {
     let mut short_used: Option<f64> = None;
     let mut long_used: Option<f64> = None;
     for w in windows {
-        if w.resets_at.is_some_and(|r| r <= now) {
-            continue;
-        }
+        let expired = w.resets_at.is_some_and(|r| r <= now);
         let minutes = match &w.kind {
             QuotaWindowKind::Rolling { minutes } => *minutes,
             QuotaWindowKind::Model { minutes, .. } => *minutes,
@@ -572,7 +572,11 @@ fn split_halves(windows: &[QuotaWindow], now: DateTime<Utc>) -> (Option<f64>, Op
         } else {
             &mut long_used
         };
-        let used = w.used_percent.clamp(0.0, 100.0);
+        let used = if expired {
+            0.0
+        } else {
+            w.used_percent.clamp(0.0, 100.0)
+        };
         *slot = Some(slot.map_or(used, |a| a.max(used)));
     }
     (short_used, long_used)
@@ -587,13 +591,20 @@ fn half_percent(half: Option<HalfUsage>, muted: Hsla) -> impl IntoElement {
         .line_height(px(9.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(half.map_or(muted, |h| h.color))
-        .child(half.map_or_else(|| "–".to_string(), |h| fmt_pct_short(h.used)))
+        .child(half.map_or_else(
+            || "–".to_string(),
+            |h| {
+                // Round what is left down so "0" only shows once the arc is empty.
+                fmt_pct_short((100.0 - h.used).floor())
+            },
+        ))
 }
 
 impl SameAppView {
-    /// Title bar: a ring per provider that reports its limits, its top half
-    /// filled to the short limit and its bottom half to the long one. Hover
-    /// for the details, click for the dashboard.
+    /// Title bar: a ring per provider whose limits are known, its top half
+    /// showing what is left of the short limit and its bottom half what is
+    /// left of the long one, draining like an HP bar. Hover for the details,
+    /// click for the dashboard.
     pub(super) fn render_quota_rings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let lang = self.config.language;
@@ -606,7 +617,233 @@ impl SameAppView {
             .filter(|p| self.is_provider_visible_in_workspace(p) && reports_quota(p))
             .collect();
         let on_usage = self.is_viewing_section(SettingsSection::Usage);
-        if providers.is_empty() {
+        // Only providers whose limits are known get a ring; one that is still
+        // loading or cannot report shows nothing rather than an empty ring.
+        let rings: Vec<AnyElement> = providers
+            .into_iter()
+            .filter_map(|provider| {
+                let entry = self
+                    .quotas
+                    .get(&provider.id)
+                    .filter(|e| e.context == context);
+                let report = entry.and_then(|e| e.report.as_ref());
+                let snap = match report {
+                    Some(QuotaReport::Available(s)) if !s.windows.is_empty() => s,
+                    _ => return None,
+                };
+                // The ring is split in two: the top half is the short (5-hour)
+                // window and the bottom half the long (weekly) one. Per-model
+                // windows sharing a span fold into the same half, worst first.
+                // Follow the open session's model when it runs on this provider,
+                // so the ring shows the group the user is actually spending.
+                let session = self
+                    .current_session()
+                    .filter(|s| s.provider_id == provider.id);
+                let ring_model = session
+                    .and_then(|s| s.model.as_deref().filter(|m| !m.trim().is_empty()))
+                    .or(provider.default_model.as_deref())
+                    .or_else(|| {
+                        self.agent_default_model
+                            .get(&provider.id)
+                            .map(String::as_str)
+                    })
+                    .or_else(|| {
+                        session
+                            .and_then(|s| self.agent_current_model.get(&s.id).map(String::as_str))
+                    });
+                let (short_half, long_half) = ring_halves(snap, ring_model, now, &theme);
+
+                let mut title = provider.name.clone();
+                if let Some(plan) = snap.plan.as_deref() {
+                    title = format!("{title} · {}", plan_label(plan));
+                }
+                let mut lines: Vec<RingLine> = Vec::new();
+                for w in &snap.windows {
+                    let used = w.used_percent.clamp(0.0, 100.0);
+                    let expired = w.resets_at.is_some_and(|r| r <= now);
+                    let mut detail = if expired {
+                        t(lang, "リセット済み", "Reset since").to_string()
+                    } else {
+                        match lang {
+                            Language::Ja => format!("残り {}%", fmt_pct(100.0 - used)),
+                            Language::En => format!("{}% left", fmt_pct(100.0 - used)),
+                        }
+                    };
+                    if let Some(r) = w.resets_at.filter(|_| !expired) {
+                        let left = fmt_duration((r - now).num_seconds(), lang);
+                        detail.push_str(&match lang {
+                            Language::Ja => format!(" · リセットまで {left}"),
+                            Language::En => format!(" · resets in {left}"),
+                        });
+                    }
+                    lines.push(RingLine {
+                        label: window_label(&w.kind, lang),
+                        detail,
+                        color: usage_color(used, expired, &theme),
+                    });
+                }
+                let footer = match entry.and_then(|e| e.error.as_ref()) {
+                    Some(err) => match lang {
+                        Language::Ja => format!("更新に失敗しました: {err}"),
+                        Language::En => format!("Refresh failed: {err}"),
+                    },
+                    None => match lang {
+                        Language::Ja => format!("最終取得 {}", local_time(snap.fetched_at)),
+                        Language::En => format!("Updated {}", local_time(snap.fetched_at)),
+                    },
+                };
+                let hint = if on_usage {
+                    t(lang, "クリックでワークスペースに戻る", "Click to go back")
+                } else {
+                    t(lang, "クリックで使用量を表示", "Click for usage details")
+                };
+
+                let track = theme.border;
+                let no_limit = theme.muted_foreground.opacity(0.45);
+                let muted = theme.muted_foreground;
+                let fg = theme.foreground;
+                // Two stacked percentages left: the short span on top, the long
+                // one below, each in its half's colour.
+                let center = div()
+                    .v_flex()
+                    .items_center()
+                    .justify_center()
+                    .child(half_percent(short_half, muted))
+                    .child(half_percent(long_half, muted));
+
+                Some(
+                    div()
+                        .id(SharedString::from(format!("tb-quota-{}", provider.id)))
+                        .relative()
+                        .size(px(32.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.list_hover))
+                        // Keep the press for the ring, not a window drag.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    let (center, size) = (bounds.center(), bounds.size.width);
+                                    paint_half_ring(
+                                        center,
+                                        size,
+                                        1.0,
+                                        RingHalf::Top,
+                                        track,
+                                        window,
+                                    );
+                                    paint_half_ring(
+                                        center,
+                                        size,
+                                        1.0,
+                                        RingHalf::Bottom,
+                                        track,
+                                        window,
+                                    );
+                                    // Like an HP bar: full when unused, draining as
+                                    // the limit is spent. A half without a limit of
+                                    // its length stays full in the muted colour, so
+                                    // it never reads as used up.
+                                    for (half, side) in
+                                        [(short_half, RingHalf::Top), (long_half, RingHalf::Bottom)]
+                                    {
+                                        let (left, color) = match half {
+                                            Some(h) => ((100.0 - h.used) / 100.0, h.color),
+                                            None => (1.0, no_limit),
+                                        };
+                                        if left > 0.0 {
+                                            paint_half_ring(
+                                                center,
+                                                size,
+                                                left as f32,
+                                                side,
+                                                color,
+                                                window,
+                                            );
+                                        }
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .top(px(3.0))
+                            .left(px(3.0))
+                            .size(px(26.0)),
+                        )
+                        .child(center)
+                        .tooltip(move |window, cx| {
+                            let title = title.clone();
+                            let lines: Vec<(String, String, Hsla)> = lines
+                                .iter()
+                                .map(|l| (l.label.clone(), l.detail.clone(), l.color))
+                                .collect();
+                            let footer = footer.clone();
+                            Tooltip::element(move |_, _| {
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .min_w(px(220.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(title.clone()),
+                                    )
+                                    .children(lines.iter().map(|(label, detail, color)| {
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(div().size(px(6.0)).rounded_full().bg(*color))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(label.clone()),
+                                            )
+                                            .when(!detail.is_empty(), |el| {
+                                                el.child(
+                                                    div().text_color(muted).child(detail.clone()),
+                                                )
+                                            })
+                                    }))
+                                    .when(!footer.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .pt_1()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(footer.clone()),
+                                        )
+                                    })
+                                    .child(div().text_xs().text_color(muted).child(hint))
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.is_viewing_section(SettingsSection::Usage) {
+                                this.close_settings(window, cx);
+                            } else {
+                                this.open_usage();
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        if rings.is_empty() {
+            // No ring to click: keep a way into the usage dashboard.
             if self.stats_providers().is_empty() {
                 return None;
             }
@@ -640,247 +877,6 @@ impl SameAppView {
                     .into_any_element(),
             );
         }
-
-        let rings = providers.into_iter().map(|provider| {
-            let entry = self
-                .quotas
-                .get(&provider.id)
-                .filter(|e| e.context == context);
-            let fetching = self.quotas_fetching.contains(&provider.id);
-            let report = entry.and_then(|e| e.report.as_ref());
-            let snapshot = match report {
-                Some(QuotaReport::Available(s)) => Some(s),
-                _ => None,
-            };
-            // The ring is split in two: the top half is the short (5-hour)
-            // window and the bottom half the long (weekly) one. Per-model
-            // windows sharing a span fold into the same half, worst first.
-            // Follow the open session's model when it runs on this provider,
-            // so the ring shows the group the user is actually spending.
-            let session = self
-                .current_session()
-                .filter(|s| s.provider_id == provider.id);
-            let ring_model = session
-                .and_then(|s| s.model.as_deref().filter(|m| !m.trim().is_empty()))
-                .or(provider.default_model.as_deref())
-                .or_else(|| {
-                    self.agent_default_model
-                        .get(&provider.id)
-                        .map(String::as_str)
-                })
-                .or_else(|| {
-                    session.and_then(|s| self.agent_current_model.get(&s.id).map(String::as_str))
-                });
-            let (short_half, long_half) =
-                snapshot.map_or((None, None), |s| ring_halves(s, ring_model, now, &theme));
-
-            let mut title = provider.name.clone();
-            if let Some(plan) = snapshot.and_then(|s| s.plan.as_deref()) {
-                title = format!("{title} · {}", plan_label(plan));
-            }
-            let mut lines: Vec<RingLine> = Vec::new();
-            match report {
-                Some(QuotaReport::Available(snap)) => {
-                    for w in &snap.windows {
-                        let used = w.used_percent.clamp(0.0, 100.0);
-                        let expired = w.resets_at.is_some_and(|r| r <= now);
-                        let mut detail = if expired {
-                            t(lang, "リセット済み", "Reset since").to_string()
-                        } else {
-                            match lang {
-                                Language::Ja => format!("{}% 使用", fmt_pct(used)),
-                                Language::En => format!("{}% used", fmt_pct(used)),
-                            }
-                        };
-                        if let Some(r) = w.resets_at.filter(|_| !expired) {
-                            let left = fmt_duration((r - now).num_seconds(), lang);
-                            detail.push_str(&match lang {
-                                Language::Ja => format!(" · リセットまで {left}"),
-                                Language::En => format!(" · resets in {left}"),
-                            });
-                        }
-                        lines.push(RingLine {
-                            label: window_label(&w.kind, lang),
-                            detail,
-                            color: usage_color(used, expired, &theme),
-                        });
-                    }
-                    if snap.windows.is_empty() {
-                        lines.push(RingLine {
-                            label: t(lang, "利用制限の情報はありません", "No limits reported")
-                                .to_string(),
-                            detail: String::new(),
-                            color: theme.muted_foreground,
-                        });
-                    }
-                }
-                Some(QuotaReport::Unavailable(why)) => lines.push(RingLine {
-                    label: t(lang, "取得できません", "Unavailable").to_string(),
-                    detail: why.clone(),
-                    color: theme.muted_foreground,
-                }),
-                None => lines.push(RingLine {
-                    label: if fetching {
-                        t(lang, "取得中…", "Fetching…").to_string()
-                    } else {
-                        t(lang, "未取得", "Not fetched yet").to_string()
-                    },
-                    detail: String::new(),
-                    color: theme.muted_foreground,
-                }),
-            }
-            let footer = match (entry.and_then(|e| e.error.as_ref()), snapshot) {
-                (Some(err), _) => match lang {
-                    Language::Ja => format!("更新に失敗しました: {err}"),
-                    Language::En => format!("Refresh failed: {err}"),
-                },
-                (None, Some(s)) => match lang {
-                    Language::Ja => format!("最終取得 {}", local_time(s.fetched_at)),
-                    Language::En => format!("Updated {}", local_time(s.fetched_at)),
-                },
-                _ => String::new(),
-            };
-            let hint = if on_usage {
-                t(lang, "クリックでワークスペースに戻る", "Click to go back")
-            } else {
-                t(lang, "クリックで使用量を表示", "Click for usage details")
-            };
-
-            let track = theme.border;
-            let muted = theme.muted_foreground;
-            let fg = theme.foreground;
-            // Two stacked percentages: the short span on top, the long one
-            // below, each in its half's colour. Without a snapshot there is
-            // only one state to show.
-            let center: AnyElement = match snapshot {
-                Some(_) => div()
-                    .v_flex()
-                    .items_center()
-                    .justify_center()
-                    .child(half_percent(short_half, muted))
-                    .child(half_percent(long_half, muted))
-                    .into_any_element(),
-                None => div()
-                    .text_size(px(8.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(if fetching && report.is_none() {
-                        "…"
-                    } else {
-                        "–"
-                    })
-                    .into_any_element(),
-            };
-
-            div()
-                .id(SharedString::from(format!("tb-quota-{}", provider.id)))
-                .relative()
-                .size(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.list_hover))
-                // Keep the press for the ring, not a window drag.
-                .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                })
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let (center, size) = (bounds.center(), bounds.size.width);
-                            paint_half_ring(center, size, 1.0, RingHalf::Top, track, window);
-                            paint_half_ring(center, size, 1.0, RingHalf::Bottom, track, window);
-                            if let Some(half) = short_half.filter(|h| h.used > 0.0) {
-                                paint_half_ring(
-                                    center,
-                                    size,
-                                    (half.used / 100.0) as f32,
-                                    RingHalf::Top,
-                                    half.color,
-                                    window,
-                                );
-                            }
-                            if let Some(half) = long_half.filter(|h| h.used > 0.0) {
-                                paint_half_ring(
-                                    center,
-                                    size,
-                                    (half.used / 100.0) as f32,
-                                    RingHalf::Bottom,
-                                    half.color,
-                                    window,
-                                );
-                            }
-                        },
-                    )
-                    .absolute()
-                    .top(px(3.0))
-                    .left(px(3.0))
-                    .size(px(26.0)),
-                )
-                .child(center)
-                .tooltip(move |window, cx| {
-                    let title = title.clone();
-                    let lines: Vec<(String, String, Hsla)> = lines
-                        .iter()
-                        .map(|l| (l.label.clone(), l.detail.clone(), l.color))
-                        .collect();
-                    let footer = footer.clone();
-                    Tooltip::element(move |_, _| {
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .min_w(px(220.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(title.clone()),
-                            )
-                            .children(lines.iter().map(|(label, detail, color)| {
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .child(div().size(px(6.0)).rounded_full().bg(*color))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(fg)
-                                            .child(label.clone()),
-                                    )
-                                    .when(!detail.is_empty(), |el| {
-                                        el.child(div().text_color(muted).child(detail.clone()))
-                                    })
-                            }))
-                            .when(!footer.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .pt_1()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(footer.clone()),
-                                )
-                            })
-                            .child(div().text_xs().text_color(muted).child(hint))
-                    })
-                    .build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.is_viewing_section(SettingsSection::Usage) {
-                        this.close_settings(window, cx);
-                    } else {
-                        this.open_usage();
-                    }
-                    cx.notify();
-                }))
-                .into_any_element()
-        });
 
         Some(
             div()
@@ -1348,10 +1344,18 @@ mod tests {
                 100.0,
                 later,
             ),
-            // Past its reset: ignored, even though it was nearly used up.
+            // Past its reset: refilled, even though it was nearly used up.
             window(QuotaWindowKind::Rolling { minutes: 300 }, 99.0, past),
         ];
         assert_eq!(split_halves(&windows, now), (Some(40.0), Some(100.0)));
+
+        // A lone window past its reset reads as full, not as missing.
+        let windows = vec![window(
+            QuotaWindowKind::Rolling { minutes: 300 },
+            99.0,
+            past,
+        )];
+        assert_eq!(split_halves(&windows, now), (Some(0.0), None));
 
         // A 90-minute window is short, a one-day window is long.
         let windows = vec![
