@@ -1786,12 +1786,18 @@ impl SameAppView {
                 .memory
                 .is_global_enabled_for_project(&project.id);
 
+            let effort = self.prompt_effort(
+                &provider,
+                claimed_member.model.as_deref(),
+                Some(&session_id),
+                None,
+            );
             let start_res = self.agent_manager.try_start_prompt(PromptRequest {
                 session_id: session_id.clone(),
                 external_session_id: None,
                 provider,
                 model: claimed_member.model.clone(),
-                effort: None,
+                effort,
                 cwd: PathBuf::from(&workdir_path),
                 prompt,
                 attachments: Vec::new(),
@@ -2113,12 +2119,14 @@ impl SameAppView {
                 .is_global_enabled_for_project(&project.id);
             let explicit_skill_pairs = self.resolve_member_explicit_skills(member, &project.id);
 
+            let effort =
+                self.prompt_effort(&provider, member.model.as_deref(), Some(&session_id), None);
             let start_res = self.agent_manager.try_start_prompt(PromptRequest {
                 session_id: session_id.clone(),
                 external_session_id,
                 provider,
                 model: member.model.clone(),
-                effort: None,
+                effort,
                 cwd: PathBuf::from(&workdir_path),
                 prompt,
                 attachments: Vec::new(),
@@ -3135,12 +3143,18 @@ impl SameAppView {
             .memory
             .is_global_enabled_for_project(&project.id);
 
+        let effort = self.prompt_effort(
+            &provider,
+            leader_session.model.as_deref(),
+            Some(&leader_sid),
+            leader_session.effort.clone(),
+        );
         let start_res = self.agent_manager.try_start_prompt(PromptRequest {
             session_id: leader_sid.clone(),
             external_session_id,
             provider,
             model: leader_session.model.clone(),
-            effort: leader_session.effort.clone(),
+            effort,
             cwd,
             prompt: full_prompt,
             attachments: Vec::new(),
@@ -3353,12 +3367,18 @@ impl SameAppView {
             .memory
             .is_global_enabled_for_project(&project.id);
 
+        let effort = self.prompt_effort(
+            &provider,
+            leader_session.model.as_deref(),
+            Some(&leader_sid),
+            leader_session.effort.clone(),
+        );
         let start_res = self.agent_manager.try_start_prompt(PromptRequest {
             session_id: leader_sid.clone(),
             external_session_id: None,
             provider,
             model: leader_session.model.clone(),
-            effort: leader_session.effort.clone(),
+            effort,
             cwd,
             prompt: full_prompt,
             attachments: Vec::new(),

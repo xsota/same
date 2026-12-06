@@ -624,6 +624,7 @@ mod tests {
             args: vec![],
             env: BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![],
             description: String::new(),
         }

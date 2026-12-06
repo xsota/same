@@ -867,7 +867,12 @@ pub struct SameAppView {
     editing_provider_id: Option<String>,
     edit_provider_cmd: Entity<InputState>,
     edit_provider_args: Entity<InputState>,
-    edit_provider_model: Entity<InputState>,
+    /// Default model and effort picked in the provider edit form, saved on "Save".
+    edit_provider_model: Option<String>,
+    edit_provider_effort: Option<String>,
+    /// Free-text fallbacks when the agent reports no models / effort levels.
+    edit_provider_model_input: Entity<InputState>,
+    edit_provider_effort_input: Entity<InputState>,
 
     // Custom ACP provider form
     custom_id: Entity<InputState>,
@@ -1042,7 +1047,6 @@ impl SameAppView {
 
         let edit_provider_cmd = cx.new(|cx| InputState::new(window, cx));
         let edit_provider_args = cx.new(|cx| InputState::new(window, cx));
-        let edit_provider_model = cx.new(|cx| InputState::new(window, cx));
         let login_code_input = cx.new(|cx| InputState::new(window, cx));
 
         let custom_id = cx.new(|cx| InputState::new(window, cx));
@@ -1351,7 +1355,10 @@ impl SameAppView {
             editing_provider_id: None,
             edit_provider_cmd,
             edit_provider_args,
-            edit_provider_model,
+            edit_provider_model: None,
+            edit_provider_effort: None,
+            edit_provider_model_input: cx.new(|cx| InputState::new(window, cx)),
+            edit_provider_effort_input: cx.new(|cx| InputState::new(window, cx)),
             custom_id,
             custom_name,
             custom_cmd,
@@ -1567,8 +1574,14 @@ impl SameAppView {
         set_input(&self.edit_provider_cmd, "e.g. opencode", window, cx);
         set_input(&self.edit_provider_args, "e.g. acp", window, cx);
         set_input(
-            &self.edit_provider_model,
-            t(lang, "未指定", "None"),
+            &self.edit_provider_model_input,
+            t(lang, "未指定 (モデル ID)", "None (model ID)"),
+            window,
+            cx,
+        );
+        set_input(
+            &self.edit_provider_effort_input,
+            t(lang, "未指定 (例: high)", "None (e.g. high)"),
             window,
             cx,
         );
@@ -2525,13 +2538,29 @@ impl SameAppView {
         let Some(provider) = self.config.find_provider(&session.provider_id) else {
             return (Vec::new(), None);
         };
+        let (efforts, model_default) =
+            self.model_efforts(provider, session.model.as_deref(), Some(&session.id));
+        let default =
+            configured_effort(provider.default_effort.as_deref(), &efforts).or(model_default);
+        (efforts, default)
+    }
+
+    /// The effort levels `model` (or, when unset, the provider's default
+    /// model) accepts and the agent's own default for it. Without a known
+    /// model, every level any of the provider's models accepts.
+    fn model_efforts(
+        &self,
+        provider: &ProviderConfig,
+        model: Option<&str>,
+        session_id: Option<&str>,
+    ) -> (Vec<String>, Option<String>) {
         let choices = self.model_choices(provider);
-        let model_id = session
-            .model
-            .clone()
+        let model_id = model
+            .filter(|m| !m.trim().is_empty())
+            .map(str::to_string)
             .or_else(|| provider.default_model.clone())
-            .or_else(|| self.agent_default_model.get(&session.provider_id).cloned())
-            .or_else(|| self.agent_current_model.get(&session.id).cloned());
+            .or_else(|| self.agent_default_model.get(&provider.id).cloned())
+            .or_else(|| session_id.and_then(|sid| self.agent_current_model.get(sid).cloned()));
         if let Some(m) = model_id.and_then(|id| choices.iter().find(|m| m.id == id)) {
             return (m.efforts.clone(), m.default_effort.clone());
         }
@@ -2542,6 +2571,23 @@ impl SameAppView {
             }
         }
         (all, None)
+    }
+
+    /// The effort a prompt is sent with: the session's pick, else the
+    /// provider's configured default when the model accepts it, else `None`
+    /// (the agent decides).
+    pub(crate) fn prompt_effort(
+        &self,
+        provider: &ProviderConfig,
+        model: Option<&str>,
+        session_id: Option<&str>,
+        picked: Option<String>,
+    ) -> Option<String> {
+        if let Some(e) = picked.filter(|e| !e.trim().is_empty()) {
+            return Some(e);
+        }
+        let (efforts, _) = self.model_efforts(provider, model, session_id);
+        configured_effort(provider.default_effort.as_deref(), &efforts)
     }
 
     fn start_rename(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -5230,12 +5276,18 @@ impl SameAppView {
         self.sync_feed();
         self.scroll_feed_to_end();
 
+        let effort = self.prompt_effort(
+            &provider,
+            model.as_deref(),
+            Some(&session.id),
+            session.effort.clone(),
+        );
         let start_res = self.agent_manager.try_start_prompt(PromptRequest {
             session_id: session.id.clone(),
             external_session_id,
             provider,
             model,
-            effort: session.effort.clone().filter(|e| !e.trim().is_empty()),
+            effort,
             cwd,
             prompt: full_prompt,
             attachments,
@@ -6781,6 +6833,7 @@ impl SameAppView {
                                                 .collect(),
                                             env: BTreeMap::new(),
                                             default_model: None,
+                                            default_effort: None,
                                             models: vec![],
                                             description: desc,
                                         };
@@ -6803,6 +6856,250 @@ impl SameAppView {
                         ),
                     ),
             )
+    }
+
+    /// The provider the edit form describes, with the default model picked
+    /// there (not yet saved) so the effort menu follows it.
+    fn provider_with_pending_defaults(&self, p: &ProviderConfig) -> ProviderConfig {
+        let mut pending = p.clone();
+        pending.default_model = self.edit_provider_model.clone();
+        pending
+    }
+
+    /// The default model and effort the edit form holds for `p`: the
+    /// dropdown picks, or the typed text where the form shows a text box
+    /// because the agent lists nothing to pick from.
+    fn pending_provider_defaults(
+        &self,
+        p: &ProviderConfig,
+        cx: &App,
+    ) -> (Option<String>, Option<String>) {
+        let typed = |input: &Entity<InputState>| {
+            let v = input.read(cx).value().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let model = if self.model_choices(p).is_empty() {
+            typed(&self.edit_provider_model_input)
+        } else {
+            self.edit_provider_model.clone()
+        };
+        let mut pending = p.clone();
+        pending.default_model = model.clone();
+        let (efforts, _) = self.model_efforts(&pending, None, None);
+        let effort = if efforts.is_empty() {
+            typed(&self.edit_provider_effort_input)
+        } else {
+            self.edit_provider_effort.clone()
+        };
+        (model, effort)
+    }
+
+    /// Default-model dropdown in the provider edit form: the models the agent
+    /// reported, plus "None" (the agent decides) and a list refresh.
+    fn render_provider_default_model_menu(
+        &self,
+        p: &ProviderConfig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.config.language;
+        let view = cx.entity().downgrade();
+        let mut choices = self.model_choices(p);
+        if choices.is_empty() {
+            // Nothing to pick from (e.g. a custom agent that lists no
+            // models): let the ID be typed instead.
+            return Input::new(&self.edit_provider_model_input)
+                .small()
+                .into_any_element();
+        }
+        let current = self.edit_provider_model.clone();
+        // Keep a saved model the agent no longer lists selectable.
+        if let Some(cur) = current.as_ref() {
+            if !choices.iter().any(|m| &m.id == cur) {
+                choices.insert(
+                    0,
+                    ModelInfo {
+                        id: cur.clone(),
+                        name: cur.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let agent_model = self.agent_default_model.get(&p.id).cloned();
+        let none_label = match &agent_model {
+            Some(m) => match lang {
+                Language::Ja => format!("未指定 (エージェント既定: {m})"),
+                Language::En => format!("None (agent default: {m})"),
+            },
+            None => t(lang, "未指定 (エージェント任せ)", "None (agent decides)").to_string(),
+        };
+        let label = match current.as_ref() {
+            Some(id) => choices
+                .iter()
+                .find(|m| &m.id == id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| id.clone()),
+            None => none_label.clone(),
+        };
+        let discovering = self.models_discovering.contains(&p.id);
+        let provider = p.clone();
+        Button::new(SharedString::from(format!("edit-model-{}", p.id)))
+            .small()
+            .outline()
+            .w_full()
+            .label(format!("{label} ▾"))
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.scrollable(true).max_h(px(420.0));
+                let v = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(none_label.clone())
+                        .checked(current.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = v.update(cx, |this, cx| {
+                                this.set_edit_provider_model(None);
+                                cx.notify();
+                            });
+                        }),
+                );
+                {
+                    let v = view.clone();
+                    let provider = provider.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if discovering {
+                            t(lang, "モデル一覧を取得中…", "Fetching models…")
+                        } else {
+                            t(lang, "モデル一覧を更新", "Refresh model list")
+                        })
+                        .disabled(discovering)
+                        .on_click(move |_, _, cx| {
+                            let p = provider.clone();
+                            let _ = v.update(cx, |this, cx| {
+                                this.start_model_discovery(p, true);
+                                cx.notify();
+                            });
+                        }),
+                    );
+                }
+                if !choices.is_empty() {
+                    menu = menu.item(PopupMenuItem::separator());
+                }
+                for m in choices.iter() {
+                    let v = view.clone();
+                    let id = m.id.clone();
+                    let label = if m.name == m.id {
+                        m.name.clone()
+                    } else {
+                        format!("{}  ({})", m.name, m.id)
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(current.as_deref() == Some(m.id.as_str()))
+                            .on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                let _ = v.update(cx, |this, cx| {
+                                    this.set_edit_provider_model(Some(id));
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// Picks the form's default model and drops a picked effort the new model
+    /// does not offer, like the composer does for a session.
+    fn set_edit_provider_model(&mut self, model: Option<String>) {
+        self.edit_provider_model = model;
+        let Some(provider) = self
+            .editing_provider_id
+            .as_deref()
+            .and_then(|id| self.config.find_provider(id))
+            .cloned()
+        else {
+            return;
+        };
+        let (efforts, _) =
+            self.model_efforts(&self.provider_with_pending_defaults(&provider), None, None);
+        if let Some(e) = self.edit_provider_effort.as_ref() {
+            if !efforts.is_empty() && !efforts.contains(e) {
+                self.edit_provider_effort = None;
+            }
+        }
+    }
+
+    /// Default-effort dropdown in the provider edit form: the levels the
+    /// picked (or the agent's default) model offers, plus "None".
+    fn render_provider_default_effort_menu(
+        &self,
+        p: &ProviderConfig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.config.language;
+        let view = cx.entity().downgrade();
+        let (mut efforts, model_default) =
+            self.model_efforts(&self.provider_with_pending_defaults(p), None, None);
+        if efforts.is_empty() {
+            // Levels unknown (not discovered yet, or the agent reports
+            // none): let the level be typed instead.
+            return Input::new(&self.edit_provider_effort_input)
+                .small()
+                .into_any_element();
+        }
+        let current = self.edit_provider_effort.clone();
+        if let Some(cur) = current.as_ref() {
+            if !efforts.contains(cur) {
+                efforts.insert(0, cur.clone());
+            }
+        }
+        let none_label = match &model_default {
+            Some(d) => match lang {
+                Language::Ja => format!("未指定 (モデル既定: {d})"),
+                Language::En => format!("None (model default: {d})"),
+            },
+            None => t(lang, "未指定 (エージェント任せ)", "None (agent decides)").to_string(),
+        };
+        let label = current.clone().unwrap_or_else(|| none_label.clone());
+        Button::new(SharedString::from(format!("edit-effort-{}", p.id)))
+            .small()
+            .outline()
+            .w_full()
+            .label(format!("{label} ▾"))
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                let v = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(none_label.clone())
+                        .checked(current.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = v.update(cx, |this, cx| {
+                                this.edit_provider_effort = None;
+                                cx.notify();
+                            });
+                        }),
+                );
+                if !efforts.is_empty() {
+                    menu = menu.item(PopupMenuItem::separator());
+                }
+                for e in efforts.iter() {
+                    let v = view.clone();
+                    let id = e.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(e.clone())
+                            .checked(current.as_deref() == Some(e.as_str()))
+                            .on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                let _ = v.update(cx, |this, cx| {
+                                    this.edit_provider_effort = Some(id);
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
     }
 
     fn render_provider_card(
@@ -7126,7 +7423,19 @@ impl SameAppView {
                                             "既定モデル",
                                             "Default Model",
                                         )))
-                                        .child(Input::new(&self.edit_provider_model).small()),
+                                        .child(self.render_provider_default_model_menu(p, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(div().text_xs().child(t(
+                                            lang,
+                                            "既定の思考の深さ",
+                                            "Default Effort",
+                                        )))
+                                        .child(self.render_provider_default_effort_menu(p, cx)),
                                 ),
                         )
                         .child(
@@ -7152,27 +7461,24 @@ impl SameAppView {
                                                 .split_whitespace()
                                                 .map(str::to_string)
                                                 .collect();
-                                            let model = this
-                                                .edit_provider_model
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
+                                            let (model, effort) = this
+                                                .config
+                                                .find_provider(&pid_save)
+                                                .cloned()
+                                                .map(|p| this.pending_provider_defaults(&p, cx))
+                                                .unwrap_or_default();
                                             if let Some(target) = this
                                                 .config
                                                 .providers
                                                 .iter_mut()
                                                 .find(|x| x.id == pid_save)
                                             {
+                                                target.default_effort = effort;
                                                 if !cmd.is_empty() {
                                                     target.command = cmd;
                                                 }
                                                 target.args = args;
-                                                target.default_model = if model.is_empty() {
-                                                    None
-                                                } else {
-                                                    Some(model)
-                                                };
+                                                target.default_model = model;
                                             }
                                             this.editing_provider_id = None;
                                             this.focus_settings_root = true;
@@ -7282,9 +7588,18 @@ impl SameAppView {
                                 this.edit_provider_args.update(cx, |i, cx| {
                                     i.set_value(p_edit.args.join(" "), window, cx);
                                 });
-                                this.edit_provider_model.update(cx, |i, cx| {
+                                this.edit_provider_model = p_edit.default_model.clone();
+                                this.edit_provider_effort = p_edit.default_effort.clone();
+                                this.edit_provider_model_input.update(cx, |i, cx| {
                                     i.set_value(
                                         p_edit.default_model.clone().unwrap_or_default(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                this.edit_provider_effort_input.update(cx, |i, cx| {
+                                    i.set_value(
+                                        p_edit.default_effort.clone().unwrap_or_default(),
                                         window,
                                         cx,
                                     );
@@ -9168,7 +9483,10 @@ impl SameAppView {
         // Effort picker (only when the agent reports effort levels)
         let (efforts, default_effort) = self.effort_choices(session);
         let current_effort = session.effort.clone();
-        let effort_button = (!efforts.is_empty() || current_effort.is_some()).then(|| {
+        let effort_button = (!efforts.is_empty()
+            || current_effort.is_some()
+            || default_effort.is_some())
+        .then(|| {
             let effort_view = view.clone();
             let label = match (&current_effort, &default_effort) {
                 (Some(e), _) => e.clone(),
@@ -12127,6 +12445,14 @@ impl Render for SameAppView {
     }
 }
 
+/// A provider's configured default effort, kept only when the model accepts
+/// it (or the accepted levels are unknown), so a typo or a level another
+/// model lacks never reaches the agent.
+fn configured_effort(configured: Option<&str>, efforts: &[String]) -> Option<String> {
+    let e = configured.map(str::trim).filter(|e| !e.is_empty())?;
+    (efforts.is_empty() || efforts.iter().any(|x| x == e)).then(|| e.to_string())
+}
+
 /// User text is typed as plain text: keep its single line breaks, which
 /// markdown would otherwise fold into one paragraph (fenced code is left as is).
 fn user_markdown(text: &str) -> String {
@@ -12184,6 +12510,27 @@ mod tests {
         assert_eq!(strip_attachment_note("hi\n\n📎 `a.png`  📎 `b.txt`"), "hi");
         assert_eq!(strip_attachment_note("📎 `a.png`"), "");
         assert_eq!(strip_attachment_note("a\n\nb"), "a\n\nb");
+    }
+
+    #[test]
+    fn configured_effort_needs_a_level_the_model_accepts() {
+        let levels = vec!["low".to_string(), "high".to_string()];
+        assert_eq!(
+            configured_effort(Some("high"), &levels).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            configured_effort(Some(" high "), &levels).as_deref(),
+            Some("high")
+        );
+        assert_eq!(configured_effort(Some("xhigh"), &levels), None);
+        assert_eq!(configured_effort(Some(""), &levels), None);
+        assert_eq!(configured_effort(None, &levels), None);
+        // Levels unknown: trust the setting.
+        assert_eq!(
+            configured_effort(Some("high"), &[]).as_deref(),
+            Some("high")
+        );
     }
 
     #[test]

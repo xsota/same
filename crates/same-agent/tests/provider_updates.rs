@@ -55,6 +55,7 @@ async fn detector_reports_not_installed_for_missing_binary() {
         args: vec![],
         env: BTreeMap::new(),
         default_model: None,
+        default_effort: None,
         models: vec![],
         description: String::new(),
     };
@@ -82,6 +83,7 @@ async fn manager_reports_not_installed_and_blocks_update_when_missing() {
         args: vec![],
         env: BTreeMap::new(),
         default_model: None,
+        default_effort: None,
         models: vec![],
         description: String::new(),
     };
@@ -136,6 +138,7 @@ async fn detector_handles_explicit_path_and_extracts_version() {
         args: vec![],
         env: BTreeMap::new(),
         default_model: None,
+        default_effort: None,
         models: vec![],
         description: String::new(),
     };
@@ -169,6 +172,7 @@ async fn differently_named_symlink_shares_the_update_reservation() {
         args: vec![],
         env: BTreeMap::new(),
         default_model: None,
+        default_effort: None,
         models: vec![],
         description: String::new(),
     };
@@ -234,6 +238,7 @@ async fn provider_update_reservation_blocks_concurrent_prompts_and_updates() {
             args: vec!["acp".into()],
             env: BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![],
             description: String::new(),
         },

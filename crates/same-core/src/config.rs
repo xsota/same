@@ -273,6 +273,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             args: vec!["acp".to_string()],
             env: BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![],
             description: "OpenCode via Agent Client Protocol (opencode acp)".to_string(),
         },
@@ -285,6 +286,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             args: vec![],
             env: BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![
                 "sonnet".to_string(),
                 "opus".to_string(),
@@ -303,6 +305,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             args: vec![],
             env: BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![
                 "gpt-5.3-codex".to_string(),
                 "gpt-5.4".to_string(),
@@ -319,6 +322,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             args: vec!["acp".to_string()],
             env: BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![],
             description: "Google Antigravity via Agent Client Protocol (agy acp)".to_string(),
         },
@@ -336,6 +340,7 @@ fn default_grok_provider() -> ProviderConfig {
         args: vec!["agent".into(), "stdio".into()],
         env: BTreeMap::new(),
         default_model: None,
+        default_effort: None,
         models: vec![],
         description: "Grok Build via Agent Client Protocol (grok agent stdio)".into(),
     }

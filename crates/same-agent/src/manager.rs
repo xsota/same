@@ -3229,6 +3229,7 @@ mod tests {
             args: vec![fake],
             env: BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![],
             description: String::new(),
         };
@@ -3594,6 +3595,7 @@ mod tests {
             args: vec!["-c".into(), "sleep 30".into()],
             env: std::collections::BTreeMap::new(),
             default_model: None,
+            default_effort: None,
             models: vec![],
             description: String::new(),
         };

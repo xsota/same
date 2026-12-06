@@ -327,6 +327,9 @@ pub struct ProviderConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Reasoning effort used when a session leaves it on "Default".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]

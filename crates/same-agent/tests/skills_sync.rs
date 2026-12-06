@@ -131,6 +131,7 @@ fn syncs_all_p0_providers_and_isolates_concurrent_projects() -> Result<()> {
         args: vec![],
         env: BTreeMap::new(),
         default_model: None,
+        default_effort: None,
         models: vec![],
         description: String::new(),
     };
