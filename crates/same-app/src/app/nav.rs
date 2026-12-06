@@ -232,6 +232,7 @@ impl SameAppView {
         let qid = d.quest_id.clone();
         let pid = d.project_id.clone();
         let leader = d.leader_session_id.clone();
+        let pinned = self.quests.iter().any(|q| q.id == d.quest_id && q.pinned);
         let title = if d.has_parent {
             format!("↳ {}", d.title)
         } else {
@@ -310,6 +311,15 @@ impl SameAppView {
                 .text_sm()
                 .child(div().size(px(8.0)).rounded_full().flex_shrink_0().bg(dot))
                 .child(div().flex_1().min_w_0().truncate().child(title))
+                .when(pinned, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("★"),
+                    )
+                })
                 .when(actions > 0, |el| el.child(badge(actions)))
                 .when_some(d.progress_label(), |el, p| {
                     el.child(
@@ -370,8 +380,27 @@ impl SameAppView {
                                 .dropdown_menu(
                                     move |menu, _, _| {
                                         let v = view.clone();
+                                        let v_pin = view.clone();
                                         let q = qid_del.clone();
+                                        let q_pin = qid_del.clone();
                                         menu.item(
+                                            PopupMenuItem::new(if pinned {
+                                                t(lang, "ピン留めを外す", "Unpin")
+                                            } else {
+                                                t(
+                                                    lang,
+                                                    "ピン留め（自動アーカイブしない）",
+                                                    "Pin (never archived automatically)",
+                                                )
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = v_pin.update(cx, |this, cx| {
+                                                    this.toggle_quest_pinned(&q_pin);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                        .item(
                                             PopupMenuItem::new(t(lang, "削除…", "Delete…"))
                                                 .on_click(move |_, _, cx| {
                                                     let _ = v.update(cx, |this, cx| {

@@ -11,6 +11,7 @@ mod provider_updates;
 mod quest;
 mod quest_board;
 mod responsive;
+mod retention;
 mod runtime;
 mod skills;
 mod token_stats;
@@ -591,6 +592,7 @@ enum SettingsSection {
     Mcp,
     Skills,
     Usage,
+    Archive,
     About,
 }
 
@@ -618,7 +620,11 @@ impl SettingsGroup {
 
     fn sections(self) -> &'static [SettingsSection] {
         match self {
-            SettingsGroup::App => &[SettingsSection::General, SettingsSection::Appearance],
+            SettingsGroup::App => &[
+                SettingsSection::General,
+                SettingsSection::Appearance,
+                SettingsSection::Archive,
+            ],
             SettingsGroup::Connections => &[
                 SettingsSection::Providers,
                 SettingsSection::Memory,
@@ -640,6 +646,7 @@ impl SettingsSection {
             SettingsSection::Mcp => t(lang, "MCP サーバー", "MCP Servers"),
             SettingsSection::Skills => t(lang, "スキル", "Skills"),
             SettingsSection::Usage => t(lang, "使用量", "Usage"),
+            SettingsSection::Archive => t(lang, "アーカイブ", "Archive"),
             SettingsSection::About => t(lang, "SAME について", "About"),
         }
     }
@@ -653,6 +660,7 @@ impl SettingsSection {
             SettingsSection::Mcp => IconName::Globe,
             SettingsSection::Skills => IconName::BookOpen,
             SettingsSection::Usage => IconName::ChartPie,
+            SettingsSection::Archive => IconName::GalleryVerticalEnd,
             SettingsSection::About => IconName::Info,
         }
     }
@@ -915,6 +923,8 @@ pub struct SameAppView {
     session_ui_states: HashMap<String, parallel::SessionUiState>,
     /// Active run tracking per session (captures the turn's exec_mode and workdir).
     active_runs: HashMap<String, parallel::ActiveRunInfo>,
+    /// Settings → Archive list (loaded when the page opens).
+    archived_items: Vec<same_core::ArchivedItem>,
     background_alerts: Vec<parallel::BackgroundAlert>,
     pending_provider_switch: Option<parallel::PendingProviderSwitch>,
     pending_worktree_confirm: Option<parallel::PendingWorktreeConfirm>,
@@ -1386,6 +1396,7 @@ impl SameAppView {
             quest_board_ui: quest_board::QuestBoardUiState::new(initial_submit_key, window, cx),
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
+            archived_items: Vec::new(),
             background_alerts: Vec::new(),
             pending_provider_switch: None,
             pending_worktree_confirm: None,
@@ -1439,6 +1450,7 @@ impl SameAppView {
             }
         })
         .detach();
+        app.start_retention(window, cx);
         // Keeps the usage limits (title bar rings, dashboard) current.
         app.refresh_quotas(Duration::ZERO, None);
         cx.spawn(async move |this, cx| loop {
@@ -5918,6 +5930,9 @@ impl SameAppView {
             SettingsSection::Usage => {
                 self.refresh_usage_on_open();
             }
+            SettingsSection::Archive => {
+                self.reload_archived_items();
+            }
             SettingsSection::General | SettingsSection::Appearance | SettingsSection::About => {}
         }
     }
@@ -6854,6 +6869,7 @@ impl SameAppView {
                         let sid_rename = s.id.clone();
                         let sid_del = s.id.clone();
                         let sid_stop = s.id.clone();
+                        let sid_pin = s.id.clone();
                         let selected = self.selected_session_id.as_deref() == Some(s.id.as_str());
                         let running = self.is_session_running(&s.id);
                         let waiting_perm = self
@@ -6953,6 +6969,13 @@ impl SameAppView {
                                     })),
                             )
                         })
+                        .child(self.pin_button(
+                            format!("pin-sess-{}", s.id),
+                            s.pinned,
+                            &theme,
+                            move |this, _, _| this.toggle_session_pinned(&sid_pin),
+                            cx,
+                        ))
                         .child(self.delete_button(
                             format!("del-sess-{}", s.id),
                             format!("sess:{}", s.id),
@@ -8197,8 +8220,10 @@ impl SameAppView {
             SettingsSection::General
             | SettingsSection::Appearance
             | SettingsSection::Providers
+            | SettingsSection::Archive
             | SettingsSection::About => {
                 let body = match current {
+                    SettingsSection::Archive => self.render_archive_settings(cx),
                     SettingsSection::General => self.render_general_settings(cx),
                     SettingsSection::Appearance => self.render_appearance_settings(cx),
                     SettingsSection::Providers => self.render_providers_settings(cx),
