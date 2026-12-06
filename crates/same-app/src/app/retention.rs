@@ -15,7 +15,8 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, Theme};
 use same_core::paths::simplify_path;
 use same_core::worktree::{
-    has_uncommitted_changes, is_worktree_locked, remove_worktree, repo_root,
+    has_uncommitted_changes, is_same_managed_worktree, is_worktree_locked, remove_worktree,
+    repo_root,
 };
 use same_core::{ArchivedItem, ArchivedKind, Language, RetentionReport, MAX_RETENTION_DAYS};
 use std::collections::HashSet;
@@ -305,6 +306,11 @@ impl SameAppView {
             let wt_root_str = simplify_path(&wt_root.to_string_lossy());
             if let Some(&idx) = root_index.get(&wt_root_str) {
                 to_remove[idx].1.push(wd.session_id.clone());
+                continue;
+            }
+            // Only remove worktrees created by SAME; user-created worktrees
+            // that were merely attached to a session are preserved.
+            if !is_same_managed_worktree(&repo, &wt_root) {
                 continue;
             }
             // Never remove the main repository or any worktree that is (or

@@ -232,7 +232,11 @@ impl SameAppView {
         let qid = d.quest_id.clone();
         let pid = d.project_id.clone();
         let leader = d.leader_session_id.clone();
-        let pinned = self.quests.iter().any(|q| q.id == d.quest_id && q.pinned);
+        let pinned = self
+            .quests
+            .iter()
+            .chain(self.quest_board_ui.quests.iter())
+            .any(|q| q.id == d.quest_id && q.pinned);
         let title = if d.has_parent {
             format!("↳ {}", d.title)
         } else {

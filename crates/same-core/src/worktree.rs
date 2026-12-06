@@ -216,6 +216,25 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Returns true if `worktree_root` lives inside SAME's managed worktrees
+/// directory (`<repo_parent>/.same-worktrees/<repo_name>/`) for `repo_dir`.
+/// User-created worktrees outside that directory are treated as externally
+/// managed and are not removed during archive cleanup.
+pub fn is_same_managed_worktree(repo_dir: &Path, worktree_root: &Path) -> bool {
+    let root = repo_root(repo_dir).unwrap_or_else(|| repo_dir.to_path_buf());
+    let repo_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+    let managed_base = root
+        .parent()
+        .unwrap_or(&root)
+        .join(".same-worktrees")
+        .join(repo_name);
+    let base_canon = managed_base.canonicalize().unwrap_or(managed_base);
+    let wt_canon = worktree_root
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_root.to_path_buf());
+    wt_canon != base_canon && wt_canon.starts_with(&base_canon)
+}
+
 /// Computes a default path for a new worktree sibling to the Git repository root
 /// (even when `repo_dir` is a subdirectory of the repository).
 pub fn default_worktree_path(repo_dir: &Path, branch_slug: &str) -> PathBuf {
@@ -393,6 +412,9 @@ mod tests {
 
         let info = create_worktree(&repo, &wt_path, "feat/parallel-test", None).unwrap();
         assert_eq!(info.branch.as_deref(), Some("feat/parallel-test"));
+        assert!(!is_same_managed_worktree(&repo, &wt_path));
+        let managed_path = default_worktree_path(&repo, "feat/managed-test");
+        assert!(is_same_managed_worktree(&repo, &managed_path));
 
         let listed = list_worktrees(&repo).unwrap();
         assert!(listed.len() >= 2);
