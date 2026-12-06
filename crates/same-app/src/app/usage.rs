@@ -897,7 +897,9 @@ enum RingHalf {
 }
 
 /// Strokes the first `fraction` of one half of a circle filling a `size`-wide
-/// square around `center`, from the left point across that half to the right.
+/// square around `center`, from the left point across that half to the right,
+/// leaving a small gap at 9 and 3 o'clock so the top and bottom halves read as
+/// separate gauges.
 fn paint_half_ring(
     center: Point<Pixels>,
     size: Pixels,
@@ -908,11 +910,14 @@ fn paint_half_ring(
 ) {
     const STROKE: f32 = 2.5;
     const SEGMENTS: usize = 32;
+    /// Inset from the horizontal midline at both ends (~3.3 px gap at 26 px).
+    const END_INSET: f32 = 8.0 * std::f32::consts::PI / 180.0;
     let radius = f32::from(size) / 2.0 - STROKE / 2.0;
+    let span = std::f32::consts::PI - 2.0 * END_INSET;
     let (start, sweep) = match half {
         // Left → over the top → right, and left → under the bottom → right.
-        RingHalf::Top => (std::f32::consts::PI, std::f32::consts::PI),
-        RingHalf::Bottom => (std::f32::consts::PI, -std::f32::consts::PI),
+        RingHalf::Top => (std::f32::consts::PI + END_INSET, span),
+        RingHalf::Bottom => (std::f32::consts::PI - END_INSET, -span),
     };
     let fraction = fraction.clamp(0.0, 1.0);
     let steps = ((SEGMENTS as f32 * fraction).ceil() as usize).max(1);
