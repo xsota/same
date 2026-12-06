@@ -59,17 +59,23 @@ fn days_label(days: u32, lang: Language) -> String {
     }
 }
 
-/// Returns true if any registered project working directory is equal to or
-/// located inside `wt_root` (so removing `wt_root` would delete that project).
-fn worktree_contains_project(wt_root: &Path, project_workdirs: &[&str]) -> bool {
+/// Returns true if `candidate` is equal to or located inside `wt_root`
+/// (comparing canonicalized path components when possible).
+fn worktree_contains_path(wt_root: &Path, candidate: &str) -> bool {
     let wt_canon = wt_root
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(simplify_path(&wt_root.to_string_lossy())));
-    project_workdirs.iter().any(|pw| {
-        let p = PathBuf::from(simplify_path(pw));
-        let p_canon = p.canonicalize().unwrap_or(p);
-        p_canon.starts_with(&wt_canon)
-    })
+    let p = PathBuf::from(simplify_path(candidate));
+    let p_canon = p.canonicalize().unwrap_or(p);
+    p_canon.starts_with(&wt_canon)
+}
+
+/// Returns true if any registered project working directory is equal to or
+/// located inside `wt_root` (so removing `wt_root` would delete that project).
+fn worktree_contains_project(wt_root: &Path, project_workdirs: &[&str]) -> bool {
+    project_workdirs
+        .iter()
+        .any(|pw| worktree_contains_path(wt_root, pw))
 }
 
 impl SameAppView {
@@ -123,27 +129,25 @@ impl SameAppView {
                 match result {
                     Ok(mut report) => {
                         // Revalidate against sessions that became selected,
-                        // running, or waiting while the sweep ran in the
-                        // background, restoring any that were just archived.
+                        // running, waiting, or pinned while the sweep ran in
+                        // the background, restoring any that were just archived.
                         let now_protected: HashSet<String> =
                             view.retention_protected().into_iter().collect();
                         let mut restored_quests: HashSet<String> = HashSet::new();
                         let mut restored_standalone: HashSet<String> = HashSet::new();
                         let now = Utc::now();
                         for sid in &report.newly_archived_session_ids {
-                            if !now_protected.contains(sid) {
+                            let sess = view.storage.get_session(sid).ok().flatten();
+                            let unarchived_by_pin = sess.as_ref().is_some_and(|s| !s.archived);
+                            if !now_protected.contains(sid) && !unarchived_by_pin {
                                 continue;
                             }
-                            match view
-                                .storage
-                                .get_session(sid)
-                                .ok()
-                                .flatten()
-                                .and_then(|s| s.quest_id)
-                            {
+                            match sess.and_then(|s| s.quest_id) {
                                 Some(qid) => {
                                     if restored_quests.insert(qid.clone()) {
-                                        if view.storage.restore_quest(&qid, now).is_ok() {
+                                        if unarchived_by_pin
+                                            || view.storage.restore_quest(&qid, now).is_ok()
+                                        {
                                             report.archived_quests =
                                                 report.archived_quests.saturating_sub(1);
                                         }
@@ -151,7 +155,9 @@ impl SameAppView {
                                 }
                                 None => {
                                     if restored_standalone.insert(sid.clone()) {
-                                        if view.storage.restore_session(sid, now).is_ok() {
+                                        if unarchived_by_pin
+                                            || view.storage.restore_session(sid, now).is_ok()
+                                        {
                                             report.archived_sessions =
                                                 report.archived_sessions.saturating_sub(1);
                                         }
@@ -275,6 +281,16 @@ impl SameAppView {
         let owned_sessions: HashSet<&str> =
             worktrees.iter().map(|w| w.session_id.as_str()).collect();
 
+        let all_session_workdirs = match self.storage.list_all_session_workdirs() {
+            Ok(wds) => wds,
+            Err(e) => {
+                self.note(NoteKind::Error, format!("{e:#}"));
+                return Err(());
+            }
+        };
+        let project_workdirs: Vec<&str> =
+            self.projects.iter().map(|p| p.workdir.as_str()).collect();
+
         let mut seen_roots: HashSet<String> = HashSet::new();
         let mut to_remove: Vec<PathBuf> = Vec::new();
         for wd in &worktrees {
@@ -282,7 +298,6 @@ impl SameAppView {
             if !wt_path.exists() {
                 continue;
             }
-            let path_str = simplify_path(&wd.path);
             let wt_root = repo_root(&wt_path).unwrap_or(wt_path);
             let wt_root_str = simplify_path(&wt_root.to_string_lossy());
             if !seen_roots.insert(wt_root_str.clone()) {
@@ -293,18 +308,14 @@ impl SameAppView {
             if main_repo_root.as_deref() == Some(wt_root_str.as_str()) {
                 continue;
             }
-            let project_workdirs: Vec<&str> =
-                self.projects.iter().map(|p| p.workdir.as_str()).collect();
             if worktree_contains_project(&wt_root, &project_workdirs) {
                 continue;
             }
-            // Keep the worktree if another session outside this item still uses it.
-            let used_elsewhere = self
-                .storage
-                .list_sessions_using_workdir(&path_str)
-                .unwrap_or_default()
-                .iter()
-                .any(|sid| !owned_sessions.contains(sid.as_str()));
+            // Keep the worktree if any other session outside this item is bound
+            // to the worktree root or any directory inside it.
+            let used_elsewhere = all_session_workdirs.iter().any(|(sid, path)| {
+                !owned_sessions.contains(sid.as_str()) && worktree_contains_path(&wt_root, path)
+            });
             if used_elsewhere {
                 continue;
             }
@@ -359,6 +370,27 @@ impl SameAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.config.language;
+        match self.storage.is_archived(item.kind, &item.id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.note(
+                    NoteKind::Info,
+                    t(
+                        lang,
+                        "この項目はすでに復元または削除されています",
+                        "This item has already been restored or deleted",
+                    ),
+                );
+                self.after_retention_change(window, cx);
+                self.reload_archived_items();
+                return;
+            }
+            Err(e) => {
+                self.note(NoteKind::Error, format!("{e:#}"));
+                return;
+            }
+        }
         let Ok(removed_worktrees) = self.remove_archived_worktrees(item) else {
             return;
         };
@@ -369,26 +401,41 @@ impl SameAppView {
             }
             ArchivedKind::Quest => self.storage.delete_archived_quest(&item.id),
         };
-        if let Err(e) = result {
-            self.note(NoteKind::Error, format!("{e:#}"));
-            return;
-        }
-        if removed_worktrees > 0 {
-            let lang = self.config.language;
-            self.note(
-                NoteKind::Success,
-                match lang {
-                    Language::Ja => {
-                        format!("アーカイブと Worktree（{removed_worktrees} 件）を削除しました")
-                    }
-                    Language::En if removed_worktrees == 1 => {
-                        "Deleted archived item and its worktree".to_string()
-                    }
-                    Language::En => {
-                        format!("Deleted archived item and {removed_worktrees} worktrees")
-                    }
-                },
-            );
+        match result {
+            Ok(true) => {
+                if removed_worktrees > 0 {
+                    self.note(
+                        NoteKind::Success,
+                        match lang {
+                            Language::Ja => {
+                                format!(
+                                    "アーカイブと Worktree（{removed_worktrees} 件）を削除しました"
+                                )
+                            }
+                            Language::En if removed_worktrees == 1 => {
+                                "Deleted archived item and its worktree".to_string()
+                            }
+                            Language::En => {
+                                format!("Deleted archived item and {removed_worktrees} worktrees")
+                            }
+                        },
+                    );
+                }
+            }
+            Ok(false) => {
+                self.note(
+                    NoteKind::Info,
+                    t(
+                        lang,
+                        "この項目はすでに復元または削除されています",
+                        "This item has already been restored or deleted",
+                    ),
+                );
+            }
+            Err(e) => {
+                self.note(NoteKind::Error, format!("{e:#}"));
+                return;
+            }
         }
         self.after_retention_change(window, cx);
         self.reload_archived_items();

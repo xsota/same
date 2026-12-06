@@ -14,7 +14,7 @@
 use crate::storage::Storage;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
 /// Session states that mean an agent is (or may be) still working.
 const ACTIVE_SESSION_STATES: &str =
@@ -283,39 +283,100 @@ impl Storage {
         Ok(())
     }
 
+    /// Returns true if the session or Quest exists and is currently archived.
+    pub fn is_archived(&self, kind: ArchivedKind, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let sql = match kind {
+            ArchivedKind::Session => "SELECT archived FROM sessions WHERE id = ?1",
+            ArchivedKind::Quest => "SELECT archived FROM quests WHERE id = ?1",
+        };
+        let archived: Option<i64> = conn.query_row(sql, params![id], |r| r.get(0)).optional()?;
+        Ok(archived == Some(1))
+    }
+
+    /// Returns `(session_id, path)` for every recorded session working directory.
+    pub fn list_all_session_workdirs(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT session_id, path FROM session_workdirs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Deletes an archived session now (from the Settings list).
-    pub fn delete_archived_session(&self, session_id: &str) -> Result<()> {
+    /// Returns `Ok(false)` without deleting if the session is no longer archived.
+    pub fn delete_archived_session(&self, session_id: &str) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let archived: Option<i64> = tx
+            .query_row(
+                "SELECT archived FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if archived != Some(1) {
+            return Ok(false);
+        }
         delete_sessions(&tx, &[session_id.to_string()])?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Deletes an archived Quest and its sessions now (from the Settings list).
-    pub fn delete_archived_quest(&self, quest_id: &str) -> Result<()> {
+    /// Returns `Ok(false)` without deleting if the Quest is no longer archived.
+    pub fn delete_archived_quest(&self, quest_id: &str) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let archived: Option<i64> = tx
+            .query_row(
+                "SELECT archived FROM quests WHERE id = ?1",
+                params![quest_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if archived != Some(1) {
+            return Ok(false);
+        }
         delete_quests(&tx, &[quest_id.to_string()])?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn set_session_pinned(&self, session_id: &str, pinned: bool) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE sessions SET pinned = ?2 WHERE id = ?1",
-            params![session_id, pinned as i64],
-        )?;
+        if pinned {
+            conn.execute(
+                "UPDATE sessions SET pinned = 1, archived = 0, archived_at = NULL WHERE id = ?1",
+                params![session_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE sessions SET pinned = 0 WHERE id = ?1",
+                params![session_id],
+            )?;
+        }
         Ok(())
     }
 
     pub fn set_quest_pinned(&self, quest_id: &str, pinned: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE quests SET pinned = ?2 WHERE id = ?1",
-            params![quest_id, pinned as i64],
-        )?;
+        let mut conn = self.conn.lock().unwrap();
+        if pinned {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE quests SET pinned = 1, archived = 0, archived_at = NULL WHERE id = ?1",
+                params![quest_id],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET archived = 0, archived_at = NULL WHERE quest_id = ?1",
+                params![quest_id],
+            )?;
+            tx.commit()?;
+        } else {
+            conn.execute(
+                "UPDATE quests SET pinned = 0 WHERE id = ?1",
+                params![quest_id],
+            )?;
+        }
         Ok(())
     }
 
@@ -732,5 +793,46 @@ mod tests {
         assert_eq!(wts.len(), 1);
         assert_eq!(wts[0].session_id, "wt-member");
         assert_eq!(wts[0].path, "/tmp/wt");
+    }
+
+    #[test]
+    fn delete_archived_refuses_restored_items() {
+        let f = Fixture::new();
+        f.session("s", 20, None);
+        f.quest("q", "completed", 20);
+        f.session("q-s", 20, Some("q"));
+        f.sweep(f.now, &[]);
+
+        assert!(f.storage.is_archived(ArchivedKind::Session, "s").unwrap());
+        assert!(f.storage.is_archived(ArchivedKind::Quest, "q").unwrap());
+
+        f.storage.restore_session("s", f.now).unwrap();
+        f.storage.restore_quest("q", f.now).unwrap();
+
+        assert!(!f.storage.is_archived(ArchivedKind::Session, "s").unwrap());
+        assert!(!f.storage.is_archived(ArchivedKind::Quest, "q").unwrap());
+        assert!(!f.storage.delete_archived_session("s").unwrap());
+        assert!(!f.storage.delete_archived_quest("q").unwrap());
+        assert!(f.exists("sessions", "s"));
+        assert!(f.exists("quests", "q"));
+        assert!(f.exists("sessions", "q-s"));
+    }
+
+    #[test]
+    fn pinning_an_archived_item_unarchives_it() {
+        let f = Fixture::new();
+        f.session("s", 20, None);
+        f.quest("q", "completed", 20);
+        f.session("q-s", 20, Some("q"));
+        f.sweep(f.now, &[]);
+        assert!(f.archived("sessions", "s"));
+        assert!(f.archived("quests", "q"));
+        assert!(f.archived("sessions", "q-s"));
+
+        f.storage.set_session_pinned("s", true).unwrap();
+        f.storage.set_quest_pinned("q", true).unwrap();
+        assert!(!f.archived("sessions", "s"));
+        assert!(!f.archived("quests", "q"));
+        assert!(!f.archived("sessions", "q-s"));
     }
 }
