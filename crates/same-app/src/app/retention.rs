@@ -17,7 +17,7 @@ use same_core::paths::simplify_path;
 use same_core::worktree::{has_uncommitted_changes, remove_worktree, repo_root};
 use same_core::{ArchivedItem, ArchivedKind, Language, RetentionReport, MAX_RETENTION_DAYS};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The first sweep waits this long so it does not slow down start-up.
@@ -57,6 +57,19 @@ fn days_label(days: u32, lang: Language) -> String {
             Language::En => format!("{days} days"),
         }
     }
+}
+
+/// Returns true if any registered project working directory is equal to or
+/// located inside `wt_root` (so removing `wt_root` would delete that project).
+fn worktree_contains_project(wt_root: &Path, project_workdirs: &[&str]) -> bool {
+    let wt_canon = wt_root
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(simplify_path(&wt_root.to_string_lossy())));
+    project_workdirs.iter().any(|pw| {
+        let p = PathBuf::from(simplify_path(pw));
+        let p_canon = p.canonicalize().unwrap_or(p);
+        p_canon.starts_with(&wt_canon)
+    })
 }
 
 impl SameAppView {
@@ -108,9 +121,62 @@ impl SameAppView {
             let result = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
                 match result {
-                    Ok(report) => {
-                        // Archived sessions do not need their agent kept alive.
+                    Ok(mut report) => {
+                        // Revalidate against sessions that became selected,
+                        // running, or waiting while the sweep ran in the
+                        // background, restoring any that were just archived.
+                        let now_protected: HashSet<String> =
+                            view.retention_protected().into_iter().collect();
+                        let mut restored_quests: HashSet<String> = HashSet::new();
+                        let mut restored_standalone: HashSet<String> = HashSet::new();
+                        let now = Utc::now();
                         for sid in &report.newly_archived_session_ids {
+                            if !now_protected.contains(sid) {
+                                continue;
+                            }
+                            match view
+                                .storage
+                                .get_session(sid)
+                                .ok()
+                                .flatten()
+                                .and_then(|s| s.quest_id)
+                            {
+                                Some(qid) => {
+                                    if restored_quests.insert(qid.clone()) {
+                                        if view.storage.restore_quest(&qid, now).is_ok() {
+                                            report.archived_quests =
+                                                report.archived_quests.saturating_sub(1);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    if restored_standalone.insert(sid.clone()) {
+                                        if view.storage.restore_session(sid, now).is_ok() {
+                                            report.archived_sessions =
+                                                report.archived_sessions.saturating_sub(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Archived sessions do not need their agent kept alive,
+                        // unless they (or their Quest) were restored above.
+                        for sid in &report.newly_archived_session_ids {
+                            if now_protected.contains(sid) || restored_standalone.contains(sid) {
+                                continue;
+                            }
+                            if !restored_quests.is_empty()
+                                && view
+                                    .storage
+                                    .get_session(sid)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.quest_id)
+                                    .is_some_and(|qid| restored_quests.contains(&qid))
+                            {
+                                continue;
+                            }
                             view.agent_manager.release_session(sid);
                         }
                         if !report.is_empty() {
@@ -144,11 +210,6 @@ impl SameAppView {
             if let Some(qf) = self.selected_quest_filter.clone() {
                 if !self.quests.iter().any(|q| q.id == qf) {
                     self.selected_quest_filter = None;
-                }
-            }
-            if let Some(qid) = self.quest_board_ui.selected_quest_id.clone() {
-                if !self.quests.iter().any(|q| q.id == qid) {
-                    self.quest_board_ui.selected_quest_id = None;
                 }
             }
             let selected_gone = self
@@ -227,15 +288,14 @@ impl SameAppView {
             if !seen_roots.insert(wt_root_str.clone()) {
                 continue;
             }
-            // Never remove the main repository or any registered project root.
+            // Never remove the main repository or any worktree that is (or
+            // contains) a registered project root.
             if main_repo_root.as_deref() == Some(wt_root_str.as_str()) {
                 continue;
             }
-            let used_as_project_root = self.projects.iter().any(|p| {
-                let pw = simplify_path(&p.workdir);
-                pw == path_str || pw == wt_root_str
-            });
-            if used_as_project_root {
+            let project_workdirs: Vec<&str> =
+                self.projects.iter().map(|p| p.workdir.as_str()).collect();
+            if worktree_contains_project(&wt_root, &project_workdirs) {
                 continue;
             }
             // Keep the worktree if another session outside this item still uses it.
@@ -665,7 +725,8 @@ fn retention_report_text(r: &RetentionReport, lang: Language) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::step_days;
+    use super::{step_days, worktree_contains_project};
+    use std::path::Path;
 
     #[test]
     fn steps_walk_the_list_and_snap_custom_values() {
@@ -676,5 +737,25 @@ mod tests {
         // 10 days set by hand in the config file.
         assert_eq!(step_days(10, true), 14);
         assert_eq!(step_days(10, false), 7);
+    }
+
+    #[test]
+    fn worktree_contains_project_detects_exact_and_nested_projects() {
+        let wt = Path::new("/repo/.worktrees/feature-1");
+        assert!(worktree_contains_project(
+            wt,
+            &["/repo/.worktrees/feature-1"]
+        ));
+        assert!(worktree_contains_project(
+            wt,
+            &["/repo/.worktrees/feature-1/packages/app"]
+        ));
+        // Sibling with shared string prefix must not match.
+        assert!(!worktree_contains_project(
+            wt,
+            &["/repo/.worktrees/feature-10"]
+        ));
+        // Parent repo containing the worktree must not block removing the worktree.
+        assert!(!worktree_contains_project(wt, &["/repo"]));
     }
 }
