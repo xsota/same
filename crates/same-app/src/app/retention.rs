@@ -293,8 +293,9 @@ impl SameAppView {
         let project_workdirs: Vec<&str> =
             self.projects.iter().map(|p| p.workdir.as_str()).collect();
 
-        let mut seen_roots: HashSet<String> = HashSet::new();
-        let mut to_remove: Vec<PathBuf> = Vec::new();
+        let mut root_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut to_remove: Vec<(PathBuf, Vec<String>)> = Vec::new();
         for wd in &worktrees {
             let wt_path = PathBuf::from(&wd.path);
             if !wt_path.exists() {
@@ -302,7 +303,8 @@ impl SameAppView {
             }
             let wt_root = repo_root(&wt_path).unwrap_or(wt_path);
             let wt_root_str = simplify_path(&wt_root.to_string_lossy());
-            if !seen_roots.insert(wt_root_str.clone()) {
+            if let Some(&idx) = root_index.get(&wt_root_str) {
+                to_remove[idx].1.push(wd.session_id.clone());
                 continue;
             }
             // Never remove the main repository or any worktree that is (or
@@ -321,12 +323,13 @@ impl SameAppView {
             if used_elsewhere {
                 continue;
             }
-            to_remove.push(wt_root);
+            root_index.insert(wt_root_str, to_remove.len());
+            to_remove.push((wt_root, vec![wd.session_id.clone()]));
         }
 
         // Pre-flight check: never remove any worktree if one of them has
         // uncommitted changes or is Git-locked.
-        for wt_root in &to_remove {
+        for (wt_root, _) in &to_remove {
             match is_worktree_locked(wt_root) {
                 Ok(true) => {
                     self.note(
@@ -375,18 +378,32 @@ impl SameAppView {
             }
         }
 
-        for wt_root in &to_remove {
+        let mut removed = 0usize;
+        for (wt_root, sids) in &to_remove {
             if let Err(e) = remove_worktree(&repo, wt_root, false) {
-                self.note(NoteKind::Error, format!("{e:#}"));
+                let msg = if removed > 0 {
+                    match lang {
+                        Language::Ja => format!(
+                            "Worktree を {removed} 件削除しましたが、残りの削除に失敗しました: {e:#}"
+                        ),
+                        Language::En => format!(
+                            "Removed {removed} worktree(s), but failed to remove another: {e:#}"
+                        ),
+                    }
+                } else {
+                    format!("{e:#}")
+                };
+                self.note(NoteKind::Error, msg);
                 return Err(());
+            }
+            removed += 1;
+            for sid in sids {
+                let _ = self.storage.delete_session_workdir(sid);
+                self.agent_manager.release_session(sid);
             }
         }
 
-        for sid in &owned_sessions {
-            self.agent_manager.release_session(sid);
-        }
-
-        Ok(to_remove.len())
+        Ok(removed)
     }
 
     fn delete_archived(
