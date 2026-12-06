@@ -496,10 +496,12 @@ struct HalfUsage {
 /// share a span with the account-wide ones, so they fold into the same half.
 fn ring_halves(
     snap: &QuotaSnapshot,
+    model: Option<&str>,
     now: DateTime<Utc>,
     theme: &Theme,
 ) -> (Option<HalfUsage>, Option<HalfUsage>) {
-    let (short_used, long_used) = split_halves(&snap.windows, now);
+    let windows = ring_windows(&snap.windows, model);
+    let (short_used, long_used) = split_halves(&windows, now);
     let half = |used: Option<f64>| {
         used.map(|used| HalfUsage {
             used,
@@ -507,6 +509,47 @@ fn ring_halves(
         })
     };
     (half(short_used), half(long_used))
+}
+
+/// The limits the toolbar ring reflects. When every limit belongs to a model
+/// group (Antigravity: "Gemini Models", "Claude and GPT models"), only the
+/// group of `model` counts, so a busy group the user does not run does not
+/// colour the ring. Providers with account-wide limits, or a model matching
+/// no group, keep every limit.
+fn ring_windows(windows: &[QuotaWindow], model: Option<&str>) -> Vec<QuotaWindow> {
+    let all_grouped = !windows.is_empty()
+        && windows
+            .iter()
+            .all(|w| matches!(w.kind, QuotaWindowKind::Model { .. }));
+    let family = model.and_then(model_family);
+    let (true, Some(family)) = (all_grouped, family) else {
+        return windows.to_vec();
+    };
+    let picked: Vec<QuotaWindow> = windows
+        .iter()
+        .filter(|w| match &w.kind {
+            QuotaWindowKind::Model { model, .. } => model
+                .to_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == family),
+            QuotaWindowKind::Rolling { .. } => false,
+        })
+        .cloned()
+        .collect();
+    if picked.is_empty() {
+        windows.to_vec()
+    } else {
+        picked
+    }
+}
+
+/// The family word of a model id: "gemini-4-neon" -> "gemini",
+/// "anthropic/claude-opus-5-5" -> "claude".
+fn model_family(model: &str) -> Option<String> {
+    let id = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    id.split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .map(str::to_string)
 }
 
 /// The worst-used active limit in each half, ignoring windows past their
@@ -612,8 +655,24 @@ impl SameAppView {
             // The ring is split in two: the top half is the short (5-hour)
             // window and the bottom half the long (weekly) one. Per-model
             // windows sharing a span fold into the same half, worst first.
+            // Follow the open session's model when it runs on this provider,
+            // so the ring shows the group the user is actually spending.
+            let session = self
+                .current_session()
+                .filter(|s| s.provider_id == provider.id);
+            let ring_model = session
+                .and_then(|s| s.model.as_deref().filter(|m| !m.trim().is_empty()))
+                .or(provider.default_model.as_deref())
+                .or_else(|| {
+                    self.agent_default_model
+                        .get(&provider.id)
+                        .map(String::as_str)
+                })
+                .or_else(|| {
+                    session.and_then(|s| self.agent_current_model.get(&s.id).map(String::as_str))
+                });
             let (short_half, long_half) =
-                snapshot.map_or((None, None), |s| ring_halves(s, now, &theme));
+                snapshot.map_or((None, None), |s| ring_halves(s, ring_model, now, &theme));
 
             let mut title = provider.name.clone();
             if let Some(plan) = snapshot.and_then(|s| s.plan.as_deref()) {
@@ -1220,6 +1279,46 @@ mod tests {
                 .with_timezone(&Utc),
         };
         assert!(summarize_provider_quota(&stale, now).is_none());
+    }
+
+    #[test]
+    fn ring_windows_follow_the_model_group() {
+        let now = DateTime::parse_from_rfc3339("2026-11-27T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let later = now + chrono::Duration::days(1);
+        let group = |model: &str, minutes, used_percent| QuotaWindow {
+            kind: QuotaWindowKind::Model {
+                minutes,
+                model: model.into(),
+            },
+            used_percent,
+            resets_at: Some(later),
+        };
+        let antigravity = vec![
+            group("Gemini Models", 10080, 0.0),
+            group("Gemini Models", 300, 5.0),
+            group("Claude and GPT models", 10080, 50.0),
+            group("Claude and GPT models", 300, 0.0),
+        ];
+        let halves = |model| split_halves(&ring_windows(&antigravity, model), now);
+        assert_eq!(halves(Some("gemini-4-neon")), (Some(5.0), Some(0.0)));
+        assert_eq!(halves(Some("claude-opus-5-5")), (Some(0.0), Some(50.0)));
+        assert_eq!(halves(Some("gpt-oss")), (Some(0.0), Some(50.0)));
+        // Unknown or no model: every group, worst first, as before.
+        assert_eq!(halves(Some("mystery")), (Some(5.0), Some(50.0)));
+        assert_eq!(halves(None), (Some(5.0), Some(50.0)));
+
+        // Account-wide limits (Claude, Codex) are never narrowed.
+        let claude = vec![
+            QuotaWindow {
+                kind: QuotaWindowKind::Rolling { minutes: 300 },
+                used_percent: 10.0,
+                resets_at: Some(later),
+            },
+            group("Sonnet", 10080, 90.0),
+        ];
+        assert_eq!(ring_windows(&claude, Some("opus")).len(), 2);
     }
 
     #[test]
