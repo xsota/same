@@ -506,6 +506,12 @@ pub async fn build_console_command(
         ExecTarget::Host => {
             let mut cmd = Command::new("sh");
             cmd.args(["-lc", &script.unix]).current_dir(cwd);
+            // `sh -l` skips interactive setup such as nvm, so reuse the PATH
+            // the provider checks resolve commands with.
+            if let Some(login_path) = host_login_path().await {
+                let inherited = std::env::var("PATH").unwrap_or_default();
+                cmd.env("PATH", merge_unix_paths(&inherited, &login_path));
+            }
             cmd
         }
     }
