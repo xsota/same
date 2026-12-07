@@ -711,6 +711,7 @@ impl SameAppView {
                 .child(
                     div()
                         .h_flex()
+                        .flex_wrap()
                         .gap_2()
                         .items_start()
                         .when(!q.header.is_empty(), |el| {
@@ -729,7 +730,7 @@ impl SameAppView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(120.0))
                                 .text_sm()
                                 .whitespace_normal()
                                 .child(q.question.clone()),
