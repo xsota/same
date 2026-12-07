@@ -12,6 +12,10 @@
 
 A lightweight, local-first, multi-provider AI agent desktop workspace written in Rust.
 
+<p align="center">
+  <img src="assets/screenshots/chat.png" alt="SAME chat workspace: sessions sidebar, agent reply, tool call details, and plan usage rings in the title bar" width="900">
+</p>
+
 ## Features
 
 - **ACP First, Not ACP Only**: Built-in Agent Client Protocol (ACP) v1 client over stdio, plus native CLI adapters for agents without a standalone ACP wrapper installed.
@@ -59,6 +63,10 @@ On Windows, agents run where the project lives. A project folder inside WSL (`\\
 ## Usage Dashboard
 
 The title bar shows a ring for each provider with known limits (Claude Code, Codex, Antigravity, or Grok Build), split into two separated semicircles: the top half shows the remaining short (5-hour) limit and the bottom half the remaining long (weekly) limit like an HP bar (draining as used, amber at 80% used, red at 95% used), with the remaining percentages stacked in the middle. When a provider has per-model groups, the ring follows the model group in use; when no provider has limits yet, a **Usage** button keeps the dashboard reachable. Hover a ring for its limits and reset times; click it for the **Usage** screen (click again to go back), which shows a bar per limit (5-hour, weekly, and any per-model limit), the share used and left, and the time until it resets.
+
+<p align="center">
+  <img src="assets/screenshots/usage.png" alt="Usage screen showing 5-hour and weekly plan limits per provider" width="760">
+</p>
 
 - Claude Code: the `get_usage` control request of `claude -p --input-format stream-json`.
 - Codex: `account/rateLimits/read` on `codex app-server`.
@@ -129,6 +137,10 @@ Each session has an approval mode, picked under the prompt (the default for new 
 | Ask (default) | `default` | workspace-write sandbox, `on-request` approvals | the agent's default mode |
 | Accept edits | `acceptEdits` | same as Ask | `acceptEdits`-like mode, else edits are allowed by SAME |
 | Full access | `bypassPermissions` | no sandbox, `never` asks | `bypassPermissions`-like mode, else everything is allowed by SAME |
+
+<p align="center">
+  <img src="assets/screenshots/approval.png" alt="Approval card with a diff and numbered Allow / Always allow / Reject options" width="760">
+</p>
 
 In plan mode the agent's questions (Claude Code's AskUserQuestion, Codex `request_user_input`) and its proposed plan show as cards; **Implement this plan** switches back to the mode the session had before and starts the work.
 
