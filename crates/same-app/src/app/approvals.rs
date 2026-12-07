@@ -712,10 +712,11 @@ impl SameAppView {
                     div()
                         .h_flex()
                         .gap_2()
-                        .items_center()
+                        .items_start()
                         .when(!q.header.is_empty(), |el| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_1()
                                     .rounded(px(4.0))
                                     .bg(theme.secondary)
@@ -723,13 +724,22 @@ impl SameAppView {
                                     .child(q.header.clone()),
                             )
                         })
-                        .child(div().text_sm().child(q.question.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .whitespace_normal()
+                                .child(q.question.clone()),
+                        )
                         .when(q.multi_select, |el| {
-                            el.child(div().text_xs().text_color(theme.muted_foreground).child(t(
-                                lang,
-                                "（複数選択可）",
-                                "(pick any)",
-                            )))
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t(lang, "（複数選択可）", "(pick any)")),
+                            )
                         }),
                 )
                 .child(div().h_flex().gap_2().flex_wrap().children(options))
