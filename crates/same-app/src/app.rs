@@ -7538,9 +7538,9 @@ impl SameAppView {
         );
         // Offer the installer once the check says the CLI is missing.
         // Signing in needs the CLI, so drop that button while it is missing.
-        let cli_missing = check.is_some_and(|c| !c.available);
-        let show_install = AgentManager::install_script(p).is_some() && cli_missing;
-        let show_login = !cli_missing;
+        let show_install =
+            AgentManager::install_script(p).is_some() && check.is_some_and(|c| !c.available);
+        let show_login = !check.is_some_and(|c| c.cli_missing);
         let armed_delete =
             self.confirm_delete.as_deref() == Some(format!("prov:{}", p.id).as_str());
 

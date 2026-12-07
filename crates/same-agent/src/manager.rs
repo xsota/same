@@ -318,6 +318,9 @@ pub fn classify_provider_error(message: &str) -> same_core::TaskFailureKind {
 pub struct ProviderCheckResult {
     pub provider_id: String,
     pub available: bool,
+    /// The CLI itself could not be found, as opposed to a `--version` probe
+    /// that ran but failed or timed out.
+    pub cli_missing: bool,
     pub auth_status: ProviderAuthStatus,
     pub detail: String,
     pub capabilities: ProviderCapabilities,
@@ -941,6 +944,7 @@ impl AgentManager {
                 ProviderCheckResult {
                     provider_id: provider.id.clone(),
                     available,
+                    cli_missing: missing_in_wsl,
                     auth_status,
                     detail: if available {
                         detail
@@ -960,6 +964,7 @@ impl AgentManager {
             Err(e) => ProviderCheckResult {
                 provider_id: provider.id.clone(),
                 available: false,
+                cli_missing: e.kind() == std::io::ErrorKind::NotFound,
                 auth_status: ProviderAuthStatus::Unknown,
                 detail: format!("Not found ({}): {e}", provider.command),
                 capabilities: caps,
@@ -1241,33 +1246,31 @@ impl AgentManager {
                 windows: "irm https://x.ai/cli/install.ps1 | iex".to_string(),
             });
         }
-        let script = |unix: &str, windows: &str| ConsoleScript {
-            unix: unix.to_string(),
-            windows: windows.to_string(),
-        };
+        // `curl | bash` exits 0 when the download fails, so fetch first.
+        let curl_bash =
+            |url: &str| format!("script=\"$(curl -fsSL {url})\" && bash -c \"$script\"");
+        let irm_iex = |url: &str| format!("irm {url} | iex");
+        let npm = |package: &str| format!("npm install -g {package}");
+        let script = |unix: String, windows: String| Some(ConsoleScript { unix, windows });
         let base = command_name(&provider.command);
-        let base = if provider.id == "antigravity" {
-            "agy"
-        } else {
-            base.as_str()
-        };
-        match base {
-            "agy" => Some(script(
-                "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-                "irm https://antigravity.google/cli/install.ps1 | iex",
-            )),
-            "claude" => Some(script(
-                "curl -fsSL https://claude.ai/install.sh | bash",
-                "irm https://claude.ai/install.ps1 | iex",
-            )),
-            "codex" => Some(script(
-                "npm install -g @openai/codex",
-                "npm install -g @openai/codex",
-            )),
-            "opencode" => Some(script(
-                "curl -fsSL https://opencode.ai/install | bash",
-                "npm install -g opencode-ai",
-            )),
+        if provider.id == "antigravity" || base == "agy" {
+            return script(
+                curl_bash("https://antigravity.google/cli/install.sh"),
+                irm_iex("https://antigravity.google/cli/install.ps1"),
+            );
+        }
+        // These installers put the CLI on PATH, which cannot satisfy a
+        // command configured as an explicit path.
+        if provider.command.contains(['/', '\\']) {
+            return None;
+        }
+        match base.as_str() {
+            "claude" => script(
+                curl_bash("https://claude.ai/install.sh"),
+                irm_iex("https://claude.ai/install.ps1"),
+            ),
+            "codex" => script(npm("@openai/codex"), npm("@openai/codex")),
+            "opencode" => script(curl_bash("https://opencode.ai/install"), npm("opencode-ai")),
             _ => None,
         }
     }
@@ -1283,9 +1286,15 @@ impl AgentManager {
         if provider.id == "antigravity" || base == "agy" {
             return env_dir("LOCALAPPDATA").map(|d| d.join(r"agy\bin\agy.exe"));
         }
-        (base == "claude")
-            .then(|| env_dir("USERPROFILE"))?
-            .map(|d| d.join(r".local\bin\claude.exe"))
+        match base.as_str() {
+            "claude" => env_dir("USERPROFILE").map(|d| d.join(r".local\bin\claude.exe")),
+            // npm exposes these as `.cmd` shims, which a bare command name
+            // does not resolve to when spawned directly.
+            "codex" | "opencode" => {
+                env_dir("APPDATA").map(|d| d.join("npm").join(format!("{base}.cmd")))
+            }
+            _ => None,
+        }
     }
 
     /// The sign-in command for a provider's CLI.
@@ -3316,6 +3325,14 @@ mod tests {
         custom.id = "custom".into();
         custom.command = "my-agent".into();
         assert!(AgentManager::install_script(&custom).is_none());
+        // A PATH installer cannot satisfy an explicit command path.
+        let mut explicit = get("codex");
+        explicit.command = "/opt/tools/codex".into();
+        assert!(AgentManager::install_script(&explicit).is_none());
+        // A failed download must fail the script instead of piping nothing.
+        let claude_install = AgentManager::install_script(&get("claude")).unwrap();
+        assert!(!claude_install.unix.contains("| bash"));
+        assert!(claude_install.unix.contains("&& bash -c"));
         assert!(AgentManager::supports_in_app_login(&get("antigravity")));
         assert!(!AgentManager::supports_in_app_login(&get("claude")));
 
