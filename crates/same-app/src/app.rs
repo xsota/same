@@ -2371,9 +2371,18 @@ impl SameAppView {
         } else {
             None
         };
+        let scratch = self.current_project().is_some_and(|p| p.scratch);
         let tx = self.ui_tx.clone();
         self.rt.spawn_blocking(move || {
-            let git_info = load_git_info(&root);
+            // Likewise its Git status: only a repository of its own (inside
+            // the session's folder), never an enclosing one.
+            let own_repo =
+                !scratch || same_core::repo_root(&root).is_some_and(|r| r.starts_with(&root));
+            let git_info = if own_repo {
+                load_git_info(&root)
+            } else {
+                GitInfo::default()
+            };
             let worktrees = project_workdir.map(|pw| {
                 pw.map(|pw| same_core::list_worktrees(&pw).unwrap_or_default())
                     .unwrap_or_default()
