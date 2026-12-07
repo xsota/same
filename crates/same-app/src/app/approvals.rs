@@ -717,6 +717,8 @@ impl SameAppView {
                             el.child(
                                 div()
                                     .flex_shrink_0()
+                                    .max_w(px(160.0))
+                                    .truncate()
                                     .px_1()
                                     .rounded(px(4.0))
                                     .bg(theme.secondary)
