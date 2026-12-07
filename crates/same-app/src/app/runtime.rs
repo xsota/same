@@ -239,8 +239,8 @@ impl SameAppView {
             return;
         };
 
-        let project_root = PathBuf::from(&project.workdir);
-        let base_commit = if is_git_repo(&project_root) {
+        let project_root = Self::quest_root_dir(&project, quest_id);
+        let base_commit = if !project.scratch && is_git_repo(&project_root) {
             current_head_commit(&project_root)
         } else {
             None
@@ -489,7 +489,7 @@ impl SameAppView {
         {
             Ok(completed_run) => {
                 self.quest_ui.quota_pause_guidance.remove(&completed_run.id);
-                let mem_enabled = self.config.memory.is_project_enabled(&pid);
+                let mem_enabled = self.is_project_memory_enabled(&pid);
                 if trigger_memory_extraction && mem_enabled {
                     let started = self.start_quest_memory_consolidation(
                         pid.clone(),
@@ -541,7 +541,7 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> bool {
         let lang = self.config.language;
-        if !self.config.memory.is_project_enabled(&project_id) {
+        if !self.is_project_memory_enabled(&project_id) {
             if !auto_triggered {
                 self.note(
                     NoteKind::Warning,
@@ -1450,8 +1450,11 @@ impl SameAppView {
             return;
         }
 
-        let project_dir = PathBuf::from(&project.workdir);
-        let git_available = is_git_repo(&project_dir);
+        // "No project" Quests share their own scratch folder between all
+        // members (no worktrees: the scratch folder may sit inside some
+        // unrelated repository).
+        let project_dir = Self::quest_root_dir(&project, &quest.id);
+        let git_available = !project.scratch && is_git_repo(&project_dir);
         let git_repo_root = if git_available {
             repo_root(&project_dir)
         } else {
@@ -1649,12 +1652,28 @@ impl SameAppView {
                             continue;
                         }
                     }
+                } else if project.scratch {
+                    // "No project": the Quest's own folder, recorded so the
+                    // member keeps it even if the Quest is later deleted.
+                    let norm = simplify_path(&project_dir.to_string_lossy());
+                    let sw = SessionWorkdir {
+                        session_id: session_id.clone(),
+                        mode: WorkdirMode::Shared,
+                        path: norm.clone(),
+                        base_branch: None,
+                        branch_name: None,
+                        is_worktree: false,
+                        created_at: Utc::now(),
+                    };
+                    let _ = self.storage.upsert_session_workdir(&sw);
+                    self.session_workdirs.insert(session_id.clone(), sw);
+                    (norm, None, false)
                 } else {
                     // Non-Git project: run directly in the project directory without worktrees.
                     (simplify_path(&project.workdir), None, false)
                 }
             } else {
-                let norm = simplify_path(&project.workdir);
+                let norm = simplify_path(&project_dir.to_string_lossy());
                 let sw = SessionWorkdir {
                     session_id: session_id.clone(),
                     mode: WorkdirMode::ReadOnly,
@@ -1782,7 +1801,7 @@ impl SameAppView {
             draft.exec_context = self.exec_label();
             self.live_drafts.insert(session_id.clone(), draft);
 
-            let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+            let proj_mem_enabled = self.is_project_memory_enabled(&project.id);
             let global_mem_enabled = self
                 .config
                 .memory
@@ -1987,6 +2006,9 @@ impl SameAppView {
             else {
                 continue;
             };
+            if project.scratch && Path::new(&workdir_path).starts_with(&project.workdir) {
+                Self::ensure_dir(Path::new(&workdir_path));
+            }
             if !Path::new(&workdir_path).is_dir() {
                 continue;
             }
@@ -2117,7 +2139,7 @@ impl SameAppView {
             draft.exec_context = self.exec_label();
             self.live_drafts.insert(session_id.clone(), draft);
 
-            let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+            let proj_mem_enabled = self.is_project_memory_enabled(&project.id);
             let global_mem_enabled = self
                 .config
                 .memory
@@ -3087,7 +3109,10 @@ impl SameAppView {
             .as_ref()
             .filter(|w| !w.path.is_empty())
             .map(|w| PathBuf::from(&w.path))
-            .unwrap_or_else(|| PathBuf::from(&project.workdir));
+            .unwrap_or_else(|| Self::quest_root_dir(&project, &quest.id));
+        if project.scratch && cwd.starts_with(&project.workdir) {
+            Self::ensure_dir(&cwd);
+        }
         let norm_workdir = simplify_path(&cwd.to_string_lossy());
         let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
         let external_session_id = self
@@ -3145,7 +3170,7 @@ impl SameAppView {
         draft.exec_context = self.exec_label();
         self.live_drafts.insert(leader_sid.clone(), draft);
 
-        let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+        let proj_mem_enabled = self.is_project_memory_enabled(&project.id);
         let global_mem_enabled = self
             .config
             .memory
@@ -3329,7 +3354,10 @@ impl SameAppView {
             .as_ref()
             .filter(|w| !w.path.is_empty())
             .map(|w| PathBuf::from(&w.path))
-            .unwrap_or_else(|| PathBuf::from(&project.workdir));
+            .unwrap_or_else(|| Self::quest_root_dir(&project, &quest.id));
+        if project.scratch && cwd.starts_with(&project.workdir) {
+            Self::ensure_dir(&cwd);
+        }
         let norm_workdir = simplify_path(&cwd.to_string_lossy());
         let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
 
@@ -3372,7 +3400,7 @@ impl SameAppView {
         draft.exec_context = self.exec_label();
         self.live_drafts.insert(leader_sid.clone(), draft);
 
-        let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+        let proj_mem_enabled = self.is_project_memory_enabled(&project.id);
         let global_mem_enabled = self
             .config
             .memory

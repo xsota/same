@@ -10,6 +10,7 @@ pub mod provider_version;
 pub mod quest;
 pub mod retention;
 pub mod runtime;
+pub mod scratch;
 pub mod skills;
 pub mod storage;
 mod storage_runtime;

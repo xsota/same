@@ -1032,22 +1032,26 @@ impl SameAppView {
         .detach();
 
         let workspace = storage.ensure_default_workspace()?;
+        // "No project" sessions run in a SAME-managed folder, never in the
+        // home directory or wherever SAME was started.
+        let scratch_dir = paths.data_dir.join("scratch");
+        std::fs::create_dir_all(&scratch_dir)?;
+        let scratch = storage.ensure_scratch_project(&workspace.id, &scratch_dir)?;
         let mut projects = storage.list_projects(&workspace.id)?;
 
-        let target_dir = initial_dir.or_else(|| {
-            if projects.is_empty() {
-                std::env::current_dir().ok()
-            } else {
-                None
-            }
-        });
-
-        let selected_project_id = if let Some(dir) = target_dir {
+        // Without an explicit folder (`same <dir>`), start in the most recent
+        // project, or in "No project" when there is none: the launch
+        // directory (often the home directory) is never added on its own.
+        let selected_project_id = if let Some(dir) = initial_dir {
             let proj = storage.ensure_project_for_path(&workspace.id, &dir)?;
             projects = storage.list_projects(&workspace.id)?;
             Some(proj.id)
         } else {
-            projects.first().map(|p| p.id.clone())
+            projects
+                .iter()
+                .find(|p| !p.scratch)
+                .map(|p| p.id.clone())
+                .or(Some(scratch.id))
         };
 
         let prompt_input = Self::new_prompt_input(config.submit_key, window, cx);
@@ -1642,6 +1646,25 @@ impl SameAppView {
         self.projects.iter().find(|p| p.id == id)
     }
 
+    /// The name shown for a project; the built-in scratch project reads as
+    /// "No project" in the UI language.
+    pub(super) fn project_label(&self, p: &Project) -> String {
+        if p.scratch {
+            t(self.config.language, "プロジェクトなし", "No project").to_string()
+        } else {
+            p.name.clone()
+        }
+    }
+
+    /// The first real (non-scratch) project, else the scratch one.
+    pub(super) fn default_project_id(&self) -> Option<String> {
+        self.projects
+            .iter()
+            .find(|p| !p.scratch)
+            .or_else(|| self.projects.first())
+            .map(|p| p.id.clone())
+    }
+
     fn current_session(&self) -> Option<&Session> {
         let id = self.selected_session_id.as_deref()?;
         self.sessions.iter().find(|s| s.id == id)
@@ -2175,8 +2198,8 @@ impl SameAppView {
                     sess.effort = effort;
                 }
                 let id = sess.id.clone();
-                if let Some(workdir) = self.current_project().map(|p| p.workdir.clone()) {
-                    self.apply_default_workdir_mode(&id, &workdir);
+                if let Some(project) = self.current_project().cloned() {
+                    self.apply_default_workdir_mode(&id, &project, sess.quest_id.as_deref());
                 }
                 self.sessions.insert(0, sess);
                 self.select_session_inner(id, true, window, cx);
@@ -2230,8 +2253,8 @@ impl SameAppView {
                     .storage
                     .set_session_approval_mode(&sess.id, Some(default_mode));
                 sess.approval_mode = Some(default_mode);
-                if let Some(workdir) = self.current_project().map(|p| p.workdir.clone()) {
-                    self.apply_default_workdir_mode(&sess.id, &workdir);
+                if let Some(project) = self.current_project().cloned() {
+                    self.apply_default_workdir_mode(&sess.id, &project, None);
                 }
                 self.sessions.push(sess);
             }
@@ -2269,11 +2292,18 @@ impl SameAppView {
         self.sync_live_markdown_for_selected(cx);
     }
 
+    /// The folder the file tree, git status and relative paths refer to: the
+    /// selected session's working directory, else the project's folder.
+    /// "No project" has no folder of its own beyond its sessions' ones.
     fn current_workspace_root(&self) -> Option<PathBuf> {
         self.selected_session_id
             .as_deref()
             .and_then(|sid| self.effective_workdir_for_session(sid))
-            .or_else(|| self.current_project().map(|p| PathBuf::from(&p.workdir)))
+            .or_else(|| {
+                self.current_project()
+                    .filter(|p| !p.scratch)
+                    .map(|p| PathBuf::from(&p.workdir))
+            })
     }
 
     pub(super) fn cached_branch_for_path(&self, path: &Path) -> Option<String> {
@@ -2288,6 +2318,9 @@ impl SameAppView {
     }
 
     fn reload_workspace_files_only(&mut self, cx: &Context<Self>) {
+        if let Some(sid) = self.selected_session_id.clone() {
+            self.ensure_session_workdir(&sid);
+        }
         let Some(root) = self.current_workspace_root() else {
             self.workspace_files_generation = self.workspace_files_generation.wrapping_add(1);
             self.workspace_files_in_flight = false;
@@ -2810,7 +2843,12 @@ impl SameAppView {
         self.session_ui_states.remove(&sid);
         self.session_workdirs.remove(&sid);
         self.background_alerts.retain(|a| a.session_id != sid);
-        let _ = self.storage.delete_session(&sid);
+        let scratch_root = self.scratch_root_of_session(&sid);
+        if self.storage.delete_session(&sid).is_ok() {
+            if let Some(root) = scratch_root {
+                self.remove_scratch_session_dir(&root, &sid);
+            }
+        }
         self.sessions.retain(|x| x.id != sid);
         if self.selected_session_id.as_deref() == Some(sid.as_str()) {
             self.selected_session_id = self.sessions.first().map(|x| x.id.clone());
@@ -2915,7 +2953,11 @@ impl SameAppView {
             return;
         }
         let path_str = path.to_string_lossy().to_string();
-        if let Some(existing) = self.projects.iter().find(|p| p.workdir == path_str) {
+        if let Some(existing) = self
+            .projects
+            .iter()
+            .find(|p| !p.scratch && p.workdir == path_str)
+        {
             let id = existing.id.clone();
             self.show_new_project_form = false;
             self.select_project(id, window, cx);
@@ -3158,11 +3200,11 @@ impl SameAppView {
     }
 
     fn insert_file_reference(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(proj) = self.current_project() else {
+        let Some(root) = self.current_workspace_root() else {
             return;
         };
         let rel = path
-            .strip_prefix(&proj.workdir)
+            .strip_prefix(&root)
             .unwrap_or(path)
             .to_string_lossy()
             .to_string();
@@ -5222,9 +5264,9 @@ impl SameAppView {
             self.sessions.insert(0, s);
         }
 
-        let cwd = self
-            .effective_workdir_for_session(&session.id)
-            .unwrap_or_else(|| PathBuf::from(&project.workdir));
+        let cwd = self.ensure_session_workdir(&session.id).unwrap_or_else(|| {
+            Self::session_base_workdir(&project, &session.id, session.quest_id.as_deref())
+        });
         let norm_workdir = simplify_path(&cwd.to_string_lossy());
         let exec_key = self.exec_mode_key();
         let handoff_mode = self.session_handoff_mode(&session.id);
@@ -5248,8 +5290,12 @@ impl SameAppView {
                 .ok()
                 .flatten()
         };
-        let is_default_project_workdir =
-            workdir_mode == WorkdirMode::Shared && norm_workdir == simplify_path(&project.workdir);
+        let is_default_project_workdir = workdir_mode == WorkdirMode::Shared
+            && norm_workdir
+                == simplify_path(
+                    &Self::session_base_workdir(&project, &session.id, session.quest_id.as_deref())
+                        .to_string_lossy(),
+                );
         let has_any_provider_sessions = !self
             .storage
             .list_provider_sessions(&session.id)
@@ -5285,7 +5331,7 @@ impl SameAppView {
 
         // Build Project/Global Memory context prefix (strictly scoped to the active project,
         // secret-redacted, framed as untrusted reference data, plus mandatory memory usage guidance).
-        let proj_mem_enabled = self.config.memory.is_project_enabled(&project.id);
+        let proj_mem_enabled = self.is_project_memory_enabled(&project.id);
         let global_mem_enabled = self
             .config
             .memory
@@ -6524,6 +6570,7 @@ impl SameAppView {
                                 if this.show_new_project_form {
                                     let cwd = this
                                         .current_project()
+                                        .filter(|p| !p.scratch)
                                         .and_then(|p| {
                                             PathBuf::from(&p.workdir)
                                                 .parent()
@@ -6605,7 +6652,7 @@ impl SameAppView {
                 )
             })
             .when(
-                self.projects.is_empty() && !self.show_new_project_form,
+                self.projects.iter().all(|p| p.scratch) && !self.show_new_project_form,
                 |el| {
                     el.child(div().text_xs().text_color(theme.muted_foreground).child(t(
                         lang,
@@ -6620,9 +6667,11 @@ impl SameAppView {
                     .v_flex()
                     .max_h(px(160.0))
                     .overflow_y_scroll()
+                    // `list_projects` keeps "No project" on top.
                     .children(self.projects.iter().map(|proj| {
                         let pid = proj.id.clone();
                         let pid_del = proj.id.clone();
+                        let is_scratch = proj.scratch;
                         let selected =
                             self.selected_project_id.as_deref() == Some(proj.id.as_str());
                         list_row(
@@ -6631,14 +6680,14 @@ impl SameAppView {
                             &theme,
                         )
                         .group("row")
-                        .child(div().text_xs().child("📁"))
+                        .child(div().text_xs().child(if is_scratch { "💬" } else { "📁" }))
                         .child(
                             div()
                                 .v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().truncate().child(proj.name.clone()))
-                                .when(selected, |d| {
+                                .child(div().truncate().child(self.project_label(proj)))
+                                .when(selected && !is_scratch, |d| {
                                     d.child(
                                         div()
                                             .text_xs()
@@ -6648,33 +6697,37 @@ impl SameAppView {
                                     )
                                 }),
                         )
-                        .child(self.delete_button(
-                            format!("del-proj-{}", proj.id),
-                            format!("proj:{}", proj.id),
-                            &theme,
-                            move |this, window, cx| {
-                                let _ = this.storage.delete_project(&pid_del);
-                                this.projects.retain(|p| p.id != pid_del);
-                                this.quest_digests.retain(|_, d| d.project_id != pid_del);
-                                if this.quest_board_ui.viewing_project_id.as_deref()
-                                    == Some(pid_del.as_str())
-                                {
-                                    this.quest_board_ui.viewing_project_id = None;
-                                    this.quest_board_ui.selected_quest_id = None;
-                                    this.quest_board_ui.quests.clear();
-                                }
-                                if this.selected_project_id.as_deref() == Some(pid_del.as_str()) {
-                                    match this.projects.first().map(|p| p.id.clone()) {
-                                        Some(next) => this.select_project(next, window, cx),
-                                        None => {
-                                            this.selected_project_id = None;
-                                            this.reload_project_state(window, cx);
+                        // Deleting "No project" would cascade its sessions away.
+                        .when(!is_scratch, |row| {
+                            row.child(self.delete_button(
+                                format!("del-proj-{}", proj.id),
+                                format!("proj:{}", proj.id),
+                                &theme,
+                                move |this, window, cx| {
+                                    let _ = this.storage.delete_project(&pid_del);
+                                    this.projects.retain(|p| p.id != pid_del);
+                                    this.quest_digests.retain(|_, d| d.project_id != pid_del);
+                                    if this.quest_board_ui.viewing_project_id.as_deref()
+                                        == Some(pid_del.as_str())
+                                    {
+                                        this.quest_board_ui.viewing_project_id = None;
+                                        this.quest_board_ui.selected_quest_id = None;
+                                        this.quest_board_ui.quests.clear();
+                                    }
+                                    if this.selected_project_id.as_deref() == Some(pid_del.as_str())
+                                    {
+                                        match this.default_project_id() {
+                                            Some(next) => this.select_project(next, window, cx),
+                                            None => {
+                                                this.selected_project_id = None;
+                                                this.reload_project_state(window, cx);
+                                            }
                                         }
                                     }
-                                }
-                            },
-                            cx,
-                        ))
+                                },
+                                cx,
+                            ))
+                        })
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 if this.selected_project_id.as_deref() != Some(pid.as_str()) {
@@ -9475,7 +9528,7 @@ impl SameAppView {
         // Auxiliary header actions in priority order; those that do not fit fold into ⋯.
         let can_promote = session.quest_id.is_none();
         let can_extract =
-            !self.messages.is_empty() && self.config.memory.is_project_enabled(&session.project_id);
+            !self.messages.is_empty() && self.is_project_memory_enabled(&session.project_id);
         let aux_count = usize::from(can_promote) + usize::from(can_extract);
         let (aux_inline, aux_folded) = responsive::split_aux_actions(aux_count, self.breakpoint());
         let promote_inline = can_promote && aux_inline >= 1;
@@ -10893,7 +10946,13 @@ impl SameAppView {
             .when(self.messages.is_empty() && !has_live, |el| {
                 let proj_label = self
                     .current_project()
-                    .map(|p| p.workdir.clone())
+                    .map(|p| {
+                        if p.scratch {
+                            self.project_label(p)
+                        } else {
+                            p.workdir.clone()
+                        }
+                    })
                     .unwrap_or_default();
                 el.child(
                     div()
@@ -12059,9 +12118,14 @@ impl SameAppView {
             // File viewer / editor when a file is open
             .when_some(self.opened_file_path.clone(), |el, path| {
                 let rel = self
-                    .current_project()
-                    .and_then(|p| path.strip_prefix(&p.workdir).ok())
-                    .unwrap_or(&path)
+                    .current_workspace_root()
+                    .and_then(|root| path.strip_prefix(root).ok().map(Path::to_path_buf))
+                    .or_else(|| {
+                        self.current_project()
+                            .and_then(|p| path.strip_prefix(&p.workdir).ok())
+                            .map(Path::to_path_buf)
+                    })
+                    .unwrap_or_else(|| path.clone())
                     .to_string_lossy()
                     .to_string();
                 let ref_path = path.clone();
@@ -12403,13 +12467,13 @@ impl SameAppView {
         match self.active_view {
             MainView::Chat => {
                 if let Some(p) = self.current_project() {
-                    crumbs.push(p.name.clone());
+                    crumbs.push(self.project_label(p));
                 }
             }
             MainView::QuestBoard => {
                 if let Some(pid) = self.quest_board_viewing_project_id() {
                     if let Some(p) = self.projects.iter().find(|p| p.id == pid) {
-                        crumbs.push(p.name.clone());
+                        crumbs.push(self.project_label(p));
                     }
                 }
                 crumbs.push(t(lang, "クエストボード", "Quest Board").into());

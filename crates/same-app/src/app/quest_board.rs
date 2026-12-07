@@ -1455,6 +1455,25 @@ fn artifact_kind_label(kind: TaskArtifactKind, lang: Language) -> &'static str {
     }
 }
 
+/// The projects the Quest Board's project bar offers, or none to hide it.
+/// "No project" is offered only while viewed or when it has Quests, and the
+/// bar only appears when there is more than one project to choose from.
+fn quest_board_bar_projects<'a>(
+    projects: &'a [same_core::Project],
+    viewing_project_id: Option<&str>,
+    scratch_has_quests: bool,
+) -> Vec<&'a same_core::Project> {
+    let offered: Vec<&same_core::Project> = projects
+        .iter()
+        .filter(|p| !p.scratch || scratch_has_quests || viewing_project_id == Some(p.id.as_str()))
+        .collect();
+    if offered.len() > 1 {
+        offered
+    } else {
+        Vec::new()
+    }
+}
+
 impl SameAppView {
     pub(super) fn quest_board_viewing_project_id(&self) -> Option<String> {
         if let Some(ref pid) = self.quest_board_ui.viewing_project_id {
@@ -1464,7 +1483,7 @@ impl SameAppView {
         }
         self.selected_project_id
             .clone()
-            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+            .or_else(|| self.default_project_id())
     }
 
     pub(super) fn open_quest_board(
@@ -1542,7 +1561,7 @@ impl SameAppView {
             })
             .collect();
 
-        let extract_memory = self.config.memory.is_project_enabled(&quest.project_id);
+        let extract_memory = self.is_project_memory_enabled(&quest.project_id);
         let (cached_worktree_warnings, cached_unmerged_worktrees, cached_dirty_worktrees) =
             self.inspect_clear_worktree_snapshot(&quest);
         self.quest_board_ui.clear_draft = Some(QuestClearDraft {
@@ -2839,6 +2858,12 @@ impl SameAppView {
     ) -> Div {
         let expanded = self.board_rail_expanded();
         let digests = self.project_digests(viewing_project_id);
+        let scratch_has_quests = self
+            .projects
+            .iter()
+            .any(|p| p.scratch && self.quest_digests.values().any(|d| d.project_id == p.id));
+        let bar_projects =
+            quest_board_bar_projects(&self.projects, viewing_project_id, scratch_has_quests);
         let rows = self.render_grouped_quest_rows(
             super::nav::QuestRowSurface::BoardRail,
             &digests,
@@ -2979,7 +3004,7 @@ impl SameAppView {
                 )
             })
             .child(div().h(px(1.0)).bg(theme.border))
-            .when(self.projects.len() > 1, |el| {
+            .when(!bar_projects.is_empty(), |el| {
                 el.child(
                     div()
                         .v_flex()
@@ -2993,14 +3018,14 @@ impl SameAppView {
                                 .child(t(lang, "プロジェクト", "PROJECT")),
                         )
                         .child(div().h_flex().flex_wrap().gap_1().children(
-                            self.projects.iter().map(|proj| {
+                            bar_projects.iter().map(|proj| {
                                 let is_active = viewing_project_id == Some(proj.id.as_str());
                                 let pid = proj.id.clone();
                                 Button::new(SharedString::from(format!("qb-proj-{}", proj.id)))
                                     .xsmall()
                                     .when(is_active, |b| b.primary())
                                     .when(!is_active, |b| b.ghost())
-                                    .label(proj.name.clone())
+                                    .label(self.project_label(proj))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.quest_board_ui.viewing_project_id = Some(pid.clone());
                                         this.quest_board_ui.selected_quest_id = None;
@@ -3954,7 +3979,7 @@ impl SameAppView {
             .when(tasks.is_empty(), |el| {
                 // Reference Layout #2: during Clarifying, show a live Quest Definition card
                 // alongside the right-hand Party Leader chat instead of a bare empty box.
-                let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
+                let mem_enabled = self.is_project_memory_enabled(&quest.project_id);
                 el.child(
                     div()
                         .v_flex()
@@ -5229,7 +5254,16 @@ impl SameAppView {
             .projects
             .iter()
             .find(|p| p.id == quest.project_id)
-            .map(|p| PathBuf::from(&p.workdir));
+            .map(|p| {
+                if p.scratch {
+                    same_core::scratch::scratch_quest_dir(
+                        std::path::Path::new(&p.workdir),
+                        &quest.id,
+                    )
+                } else {
+                    PathBuf::from(&p.workdir)
+                }
+            });
 
         let kinds: [Option<TaskArtifactKind>; 6] = [
             None,
@@ -6812,7 +6846,7 @@ impl SameAppView {
             report,
             quest.leader_session_id.as_deref(),
         );
-        let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
+        let mem_enabled = self.is_project_memory_enabled(&quest.project_id);
         let any_quest_session_running = self.quest_has_running_session(&quest.id);
 
         // Use the cached worktree snapshot captured when opening/refreshing Quest Clear so
@@ -7971,6 +8005,54 @@ mod tests {
     use super::*;
     use chrono::Duration as ChronoDuration;
     use same_core::{ApprovalMode, TaskArtifact, TaskArtifactKind};
+
+    fn project(id: &str, scratch: bool) -> same_core::Project {
+        let now = Utc::now();
+        same_core::Project {
+            id: id.into(),
+            workspace_id: "ws".into(),
+            name: id.into(),
+            description: String::new(),
+            workdir: format!("/tmp/{id}"),
+            instructions: String::new(),
+            pinned: false,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+            scratch,
+        }
+    }
+
+    #[test]
+    fn quest_board_bar_hides_no_project_unless_relevant() {
+        let ids = |v: Vec<&same_core::Project>| v.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let one_real = vec![project("none", true), project("a", false)];
+        // One real project and an unused "No project": nothing to switch.
+        assert!(quest_board_bar_projects(&one_real, Some("a"), false).is_empty());
+        // Viewing "No project", or it has Quests: both are offered.
+        assert_eq!(
+            ids(quest_board_bar_projects(&one_real, Some("none"), false)),
+            vec!["none", "a"]
+        );
+        assert_eq!(
+            ids(quest_board_bar_projects(&one_real, Some("a"), true)),
+            vec!["none", "a"]
+        );
+        // Several real projects: the bar shows them, without an unused
+        // "No project".
+        let two_real = vec![
+            project("none", true),
+            project("a", false),
+            project("b", false),
+        ];
+        assert_eq!(
+            ids(quest_board_bar_projects(&two_real, Some("a"), false)),
+            vec!["a", "b"]
+        );
+        // Only "No project": nothing to switch.
+        let only_scratch = vec![project("none", true)];
+        assert!(quest_board_bar_projects(&only_scratch, Some("none"), true).is_empty());
+    }
 
     pub(super) fn make_task(
         id: &str,

@@ -22,6 +22,10 @@ pub struct Project {
     pub archived: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The built-in "No project" project: sessions that belong to no folder
+    /// run in a SAME-managed scratch directory. It cannot be deleted.
+    #[serde(default)]
+    pub scratch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

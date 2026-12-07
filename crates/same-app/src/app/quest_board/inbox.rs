@@ -392,7 +392,7 @@ impl SameAppView {
         // Completed Quest: memory review / follow-up.
         if quest.status == same_core::QuestStatus::Completed {
             let pending = ui.pending_memory_proposals_count;
-            let mem_enabled = self.config.memory.is_project_enabled(&quest.project_id);
+            let mem_enabled = self.is_project_memory_enabled(&quest.project_id);
             let text = if mem_enabled && pending > 0 {
                 match lang {
                     Language::Ja => format!("クエスト完了 — 承認待ちメモリー候補 {pending} 件"),

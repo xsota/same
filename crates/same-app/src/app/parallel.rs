@@ -284,8 +284,131 @@ impl SameAppView {
         });
     }
 
+    /// The session's `(project_id, quest_id)`, from memory or the database.
+    fn session_project_and_quest(&self, sid: &str) -> Option<(String, Option<String>)> {
+        self.sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .or_else(|| self.active_session_meta.get(sid))
+            .map(|s| (s.project_id.clone(), s.quest_id.clone()))
+            .or_else(|| {
+                self.storage
+                    .get_session(sid)
+                    .ok()
+                    .flatten()
+                    .map(|s| (s.project_id, s.quest_id))
+            })
+    }
+
+    /// A project by id, from memory or the database.
+    pub(super) fn project_by_id(&self, project_id: &str) -> Option<Project> {
+        self.projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .cloned()
+            .or_else(|| self.storage.get_project(project_id).ok().flatten())
+    }
+
+    /// The folder a session works in by default (before any worktree or
+    /// recorded binding): the project's folder, or for "No project" the
+    /// session's (or its Quest's) own folder under the scratch root.
+    pub(super) fn session_base_workdir(
+        project: &Project,
+        sid: &str,
+        quest_id: Option<&str>,
+    ) -> PathBuf {
+        if project.scratch {
+            same_core::scratch::scratch_workdir(Path::new(&project.workdir), sid, quest_id)
+        } else {
+            PathBuf::from(&project.workdir)
+        }
+    }
+
+    /// The root folder of a Quest's work: the project's folder, or for
+    /// "No project" the Quest's own folder (created if missing).
+    pub(super) fn quest_root_dir(project: &Project, quest_id: &str) -> PathBuf {
+        if project.scratch {
+            let dir = same_core::scratch::scratch_quest_dir(Path::new(&project.workdir), quest_id);
+            Self::ensure_dir(&dir);
+            dir
+        } else {
+            PathBuf::from(&project.workdir)
+        }
+    }
+
+    /// The scratch root when `sid` belongs to "No project".
+    pub(super) fn scratch_root_of_session(&self, sid: &str) -> Option<PathBuf> {
+        let (pid, _) = self.session_project_and_quest(sid)?;
+        self.scratch_root_of_project(&pid)
+    }
+
+    /// The scratch root when `project_id` is "No project".
+    pub(super) fn scratch_root_of_project(&self, project_id: &str) -> Option<PathBuf> {
+        self.project_by_id(project_id)
+            .filter(|p| p.scratch)
+            .map(|p| PathBuf::from(p.workdir))
+    }
+
+    /// Removes a deleted "No project" session's own folder.
+    pub(super) fn remove_scratch_session_dir(&mut self, root: &Path, sid: &str) {
+        if let Err(e) = same_core::scratch::remove_scratch_dir(
+            root,
+            same_core::scratch::SCRATCH_SESSIONS_DIR,
+            sid,
+        ) {
+            tracing::warn!("failed to remove scratch folder of session {sid}: {e}");
+        }
+    }
+
+    /// Removes a deleted "No project" Quest's folder unless some remaining
+    /// session still works in it.
+    pub(super) fn remove_scratch_quest_dir_if_unused(&mut self, root: &Path, quest_id: &str) {
+        let dir = same_core::scratch::scratch_quest_dir(root, quest_id);
+        let Ok(workdirs) = self.storage.list_all_session_workdirs() else {
+            return;
+        };
+        let in_use = workdirs
+            .iter()
+            .any(|(_, path)| same_core::scratch::path_is_within(Path::new(path), &dir));
+        if in_use {
+            return;
+        }
+        if let Err(e) = same_core::scratch::remove_scratch_dir(
+            root,
+            same_core::scratch::SCRATCH_QUESTS_DIR,
+            quest_id,
+        ) {
+            tracing::warn!("failed to remove scratch folder of Quest {quest_id}: {e}");
+        }
+    }
+
+    /// Creates a scratch folder before an agent or the file tree uses it.
+    pub(super) fn ensure_dir(path: &Path) {
+        if !path.is_dir() {
+            if let Err(e) = std::fs::create_dir_all(path) {
+                tracing::warn!("failed to create {}: {e}", path.display());
+            }
+        }
+    }
+
+    /// The session's working directory, created first when it is a
+    /// "No project" folder that does not exist yet (new, or removed by hand).
+    pub(super) fn ensure_session_workdir(&self, sid: &str) -> Option<PathBuf> {
+        let dir = self.effective_workdir_for_session(sid)?;
+        let scratch_root = self
+            .session_project_and_quest(sid)
+            .and_then(|(pid, _)| self.project_by_id(&pid))
+            .filter(|p| p.scratch)
+            .map(|p| PathBuf::from(p.workdir));
+        if scratch_root.is_some_and(|root| dir.starts_with(&root) && dir != root) {
+            Self::ensure_dir(&dir);
+        }
+        Some(dir)
+    }
+
     /// Returns the effective working directory for a session (worktree path if
-    /// bound, else the owning project's workdir).
+    /// bound, else the owning project's workdir, or for "No project" the
+    /// session's or Quest's own scratch folder). Never touches the disk.
     pub(super) fn effective_workdir_for_session(&self, sid: &str) -> Option<PathBuf> {
         if let Some(sw) = self.session_workdirs.get(sid) {
             return Some(PathBuf::from(&sw.path));
@@ -298,34 +421,13 @@ impl SameAppView {
                 return Some(PathBuf::from(&sw.path));
             }
         }
-        let project_id = self
-            .sessions
-            .iter()
-            .find(|s| s.id == sid)
-            .map(|s| s.project_id.clone())
-            .or_else(|| {
-                self.active_session_meta
-                    .get(sid)
-                    .map(|s| s.project_id.clone())
-            })
-            .or_else(|| {
-                self.storage
-                    .get_session(sid)
-                    .ok()
-                    .flatten()
-                    .map(|s| s.project_id)
-            })?;
-        self.projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| PathBuf::from(&p.workdir))
-            .or_else(|| {
-                self.storage
-                    .get_project(&project_id)
-                    .ok()
-                    .flatten()
-                    .map(|p| PathBuf::from(&p.workdir))
-            })
+        let (project_id, quest_id) = self.session_project_and_quest(sid)?;
+        let project = self.project_by_id(&project_id)?;
+        Some(Self::session_base_workdir(
+            &project,
+            sid,
+            quest_id.as_deref(),
+        ))
     }
 
     pub(super) fn session_workdir_record(&self, sid: &str) -> Option<SessionWorkdir> {
@@ -532,10 +634,26 @@ impl SameAppView {
         self.note(NoteKind::Info, msg);
     }
 
-    pub(super) fn apply_default_workdir_mode(&mut self, sid: &str, project_workdir: &str) {
+    /// Applies the default working environment to a new session of
+    /// `project`. "No project" sessions start in their own scratch folder
+    /// (their Quest's, for `quest_id`), which is created here; they never get
+    /// a worktree, as the scratch folder may sit inside an unrelated repo.
+    pub(super) fn apply_default_workdir_mode(
+        &mut self,
+        sid: &str,
+        project: &Project,
+        quest_id: Option<&str>,
+    ) {
+        let base = Self::session_base_workdir(project, sid, quest_id);
+        if project.scratch {
+            Self::ensure_dir(&base);
+        }
+        let base_str = simplify_path(&base.to_string_lossy());
+        let project_workdir = base_str.as_str();
         let mode = self.config.default_workdir_mode;
         match mode {
             WorkdirMode::Shared => {}
+            WorkdirMode::Isolated if project.scratch => {}
             WorkdirMode::ReadOnly => {
                 let branch = self
                     .cached_branch_for_path(Path::new(project_workdir))
@@ -637,6 +755,29 @@ impl SameAppView {
         let Some(project) = self.current_project().cloned() else {
             return;
         };
+        // "No project" sessions stay in their own (or their Quest's) scratch
+        // folder, never the shared scratch root.
+        let quest_id = self.session_project_and_quest(sid).and_then(|(_, qid)| qid);
+        let base = if project.scratch {
+            let recorded = self
+                .session_workdirs
+                .get(sid)
+                .cloned()
+                .or_else(|| self.storage.get_session_workdir(sid).ok().flatten())
+                .filter(|w| !w.is_worktree)
+                .map(|w| w.path);
+            let base = same_core::scratch::scratch_session_base(
+                Path::new(&project.workdir),
+                recorded.as_deref(),
+                sid,
+                quest_id.as_deref(),
+            );
+            Self::ensure_dir(&base);
+            base
+        } else {
+            Self::session_base_workdir(&project, sid, quest_id.as_deref())
+        };
+        let base_str = simplify_path(&base.to_string_lossy());
         match mode {
             WorkdirMode::Shared | WorkdirMode::ReadOnly => {
                 if mode == WorkdirMode::ReadOnly {
@@ -659,12 +800,12 @@ impl SameAppView {
                     }
                 }
                 let branch = self
-                    .cached_branch_for_path(Path::new(&project.workdir))
-                    .or_else(|| current_branch(Path::new(&project.workdir)));
+                    .cached_branch_for_path(&base)
+                    .or_else(|| current_branch(&base));
                 let sw = SessionWorkdir {
                     session_id: sid.to_string(),
                     mode,
-                    path: project.workdir.clone(),
+                    path: base_str.clone(),
                     base_branch: branch.clone(),
                     branch_name: branch,
                     is_worktree: false,
@@ -676,8 +817,8 @@ impl SameAppView {
                 self.reload_workspace_files(cx);
             }
             WorkdirMode::Isolated => {
-                let repo = PathBuf::from(&project.workdir);
-                if !is_git_repo(&repo) {
+                let repo = base.clone();
+                if project.scratch || !is_git_repo(&repo) {
                     self.note(
                         NoteKind::Warning,
                         t(

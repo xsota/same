@@ -699,7 +699,7 @@ impl SameAppView {
         let lang = self.config.language;
         let project_name = self
             .current_project()
-            .map(|p| p.name.clone())
+            .map(|p| self.project_label(p))
             .unwrap_or_else(|| t(lang, "プロジェクト未選択", "No Project").to_string());
 
         let list_pane = div()

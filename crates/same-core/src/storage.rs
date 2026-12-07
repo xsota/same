@@ -754,6 +754,8 @@ impl Storage {
             ("sessions", "archived_at", "TEXT"),
             ("quests", "archived", "INTEGER NOT NULL DEFAULT 0"),
             ("quests", "archived_at", "TEXT"),
+            // The built-in "No project" row (see `ensure_scratch_project`).
+            ("projects", "scratch", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists = conn
                 .prepare(&format!(
@@ -832,6 +834,7 @@ impl Storage {
             archived: false,
             created_at: now,
             updated_at: now,
+            scratch: false,
         };
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -859,7 +862,10 @@ impl Storage {
             .unwrap_or_else(|_| workdir.to_path_buf());
         let workdir_str = crate::paths::simplify_path(&canon.to_string_lossy());
         let projects = self.list_projects(workspace_id)?;
-        if let Some(existing) = projects.into_iter().find(|p| p.workdir == workdir_str) {
+        if let Some(existing) = projects
+            .into_iter()
+            .find(|p| !p.scratch && p.workdir == workdir_str)
+        {
             return Ok(existing);
         }
         let name = Path::new(&workdir_str)
@@ -869,12 +875,108 @@ impl Storage {
         self.create_project(workspace_id, &name, &workdir_str, "")
     }
 
+    /// The built-in "No project" project, for sessions that are not about any
+    /// folder. It is created on first use with `workdir` as its working
+    /// directory (a SAME-managed folder) and found by its marker afterwards,
+    /// so renaming or moving it never makes a second one. Its workdir is
+    /// refreshed if the data directory moved.
+    pub fn ensure_scratch_project(&self, workspace_id: &str, workdir: &Path) -> Result<Project> {
+        let workdir_str = crate::paths::simplify_path(&workdir.to_string_lossy());
+        let existing: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM projects WHERE workspace_id = ?1 AND scratch = 1
+                 ORDER BY created_at ASC LIMIT 1",
+                params![workspace_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let id = match existing {
+            Some(id) => {
+                let mut conn = self.conn.lock().unwrap();
+                let tx = conn.transaction()?;
+                let old_root: String = tx.query_row(
+                    "SELECT workdir FROM projects WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE projects SET workdir = ?2, archived = 0 WHERE id = ?1",
+                    params![id, workdir_str],
+                )?;
+                Self::rebase_scratch_workdirs(&tx, &id, &old_root, &workdir_str)?;
+                tx.commit()?;
+                id
+            }
+            None => {
+                let project = self.create_project(workspace_id, "No project", &workdir_str, "")?;
+                let conn = self.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE projects SET scratch = 1 WHERE id = ?1",
+                    params![project.id],
+                )?;
+                project.id
+            }
+        };
+        self.get_project(&id)?
+            .context("built-in No project row vanished")
+    }
+
+    /// Keeps the recorded folders of the scratch project's sessions valid:
+    /// paths under the old root (the data directory moved) are moved under
+    /// the new one, and a bare root (recorded before each session and Quest
+    /// got its own folder) becomes the session's or Quest's own folder.
+    fn rebase_scratch_workdirs(
+        conn: &Connection,
+        project_id: &str,
+        old_root: &str,
+        new_root: &str,
+    ) -> Result<()> {
+        let rows: Vec<(String, String, Option<String>)> = {
+            let mut stmt = conn.prepare(
+                "SELECT w.session_id, w.path, s.quest_id
+                 FROM session_workdirs w JOIN sessions s ON s.id = w.session_id
+                 WHERE s.project_id = ?1 AND w.is_worktree = 0",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let new_root_path = Path::new(new_root);
+        for (sid, path, quest_id) in rows {
+            let path = crate::paths::simplify_path(&path);
+            let rebased = if old_root != new_root {
+                crate::scratch::rebase_scratch_path(&path, old_root, new_root)
+                    .unwrap_or_else(|| path.clone())
+            } else {
+                path.clone()
+            };
+            let fixed = if Path::new(&rebased) == new_root_path {
+                let dir = crate::scratch::scratch_workdir(new_root_path, &sid, quest_id.as_deref());
+                crate::paths::simplify_path(&dir.to_string_lossy())
+            } else {
+                rebased
+            };
+            if fixed != path {
+                conn.execute(
+                    "UPDATE session_workdirs SET path = ?2 WHERE session_id = ?1",
+                    params![sid, fixed],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Projects of a workspace: the built-in "No project" first, then pinned
+    /// ones, then the most recently used.
     pub fn list_projects(&self, workspace_id: &str) -> Result<Vec<Project>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, name, description, workdir, instructions, pinned, archived, created_at, updated_at
+            "SELECT id, workspace_id, name, description, workdir, instructions, pinned, archived, created_at, updated_at, scratch
              FROM projects WHERE workspace_id = ?1 AND archived = 0
-             ORDER BY pinned DESC, updated_at DESC",
+             ORDER BY scratch DESC, pinned DESC, updated_at DESC",
         )?;
         let rows = stmt.query_map(params![workspace_id], |r| {
             Ok(Project {
@@ -889,6 +991,7 @@ impl Storage {
                 archived: r.get::<_, i64>(7)? != 0,
                 created_at: parse_dt(r.get::<_, String>(8)?),
                 updated_at: parse_dt(r.get::<_, String>(9)?),
+                scratch: r.get::<_, i64>(10)? != 0,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -897,14 +1000,19 @@ impl Storage {
 
     pub fn delete_project(&self, project_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        // The built-in "No project" row is never deleted: that would cascade
+        // away every session in it.
+        conn.execute(
+            "DELETE FROM projects WHERE id = ?1 AND scratch = 0",
+            params![project_id],
+        )?;
         Ok(())
     }
 
     pub fn get_project(&self, project_id: &str) -> Result<Option<Project>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, workspace_id, name, description, workdir, instructions, pinned, archived, created_at, updated_at
+            "SELECT id, workspace_id, name, description, workdir, instructions, pinned, archived, created_at, updated_at, scratch
              FROM projects WHERE id = ?1",
             params![project_id],
             |r| {
@@ -919,6 +1027,7 @@ impl Storage {
                     archived: r.get::<_, i64>(7)? != 0,
                     created_at: parse_dt(r.get::<_, String>(8)?),
                     updated_at: parse_dt(r.get::<_, String>(9)?),
+                    scratch: r.get::<_, i64>(10)? != 0,
                 })
             },
         )
@@ -5234,6 +5343,112 @@ fn parse_dt(s: String) -> DateTime<Utc> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn scratch_project_is_single_undeletable_and_hosts_sessions() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let ws = storage.ensure_default_workspace()?;
+        let a = storage.ensure_scratch_project(&ws.id, Path::new("/tmp/same-scratch-a"))?;
+        assert!(a.scratch);
+        // Found by marker, not path: a moved data dir updates the same row.
+        let b = storage.ensure_scratch_project(&ws.id, Path::new("/tmp/same-scratch-b"))?;
+        assert_eq!(a.id, b.id);
+        assert_eq!(b.workdir, "/tmp/same-scratch-b");
+        let listed = storage.list_projects(&ws.id)?;
+        assert_eq!(listed.iter().filter(|p| p.scratch).count(), 1);
+        // A real project at the same path is a separate, normal project.
+        let real = storage.ensure_project_for_path(&ws.id, Path::new("/tmp/same-scratch-b"))?;
+        assert_ne!(real.id, b.id);
+        assert!(!real.scratch);
+        let s = storage.create_session(&b.id, None, "t", "codex", None)?;
+        storage.delete_project(&b.id)?;
+        assert!(storage.get_project(&b.id)?.is_some());
+        assert!(storage.get_session(&s.id)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn list_projects_puts_scratch_first_then_pinned_then_recent() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let ws = storage.ensure_default_workspace()?;
+        let old = storage.create_project(&ws.id, "old", "/tmp/same-order-old", "")?;
+        let scratch = storage.ensure_scratch_project(&ws.id, Path::new("/tmp/same-order-s"))?;
+        let pinned = storage.create_project(&ws.id, "pinned", "/tmp/same-order-pin", "")?;
+        let recent = storage.create_project(&ws.id, "recent", "/tmp/same-order-new", "")?;
+        {
+            let conn = storage.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+                params![old.id, "2020-01-01T00:00:00+00:00"],
+            )?;
+            conn.execute(
+                "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+                params![scratch.id, "2019-01-01T00:00:00+00:00"],
+            )?;
+            conn.execute(
+                "UPDATE projects SET pinned = 1, updated_at = ?2 WHERE id = ?1",
+                params![pinned.id, "2021-01-01T00:00:00+00:00"],
+            )?;
+            conn.execute(
+                "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+                params![recent.id, "2025-01-01T00:00:00+00:00"],
+            )?;
+        }
+        let ids: Vec<String> = storage
+            .list_projects(&ws.id)?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, vec![scratch.id, pinned.id, recent.id, old.id]);
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_workdirs_follow_a_moved_data_dir() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let ws = storage.ensure_default_workspace()?;
+        let scratch = storage.ensure_scratch_project(&ws.id, Path::new("/old/scratch"))?;
+        let quest = storage.create_quest(&scratch.id, "q", "goal")?;
+        let member = storage.create_session(&scratch.id, Some(&quest.id), "m", "codex", None)?;
+        let solo = storage.create_session(&scratch.id, None, "s", "codex", None)?;
+        let legacy = storage.create_session(&scratch.id, None, "l", "codex", None)?;
+        let record = |sid: &str, path: &str| SessionWorkdir {
+            session_id: sid.to_string(),
+            mode: WorkdirMode::ReadOnly,
+            path: path.to_string(),
+            base_branch: None,
+            branch_name: None,
+            is_worktree: false,
+            created_at: Utc::now(),
+        };
+        storage.upsert_session_workdir(&record(
+            &member.id,
+            &format!("/old/scratch/quests/{}", quest.id),
+        ))?;
+        storage.upsert_session_workdir(&record(
+            &solo.id,
+            &format!("/old/scratch/sessions/{}", solo.id),
+        ))?;
+        // Recorded by an earlier build that shared one folder.
+        storage.upsert_session_workdir(&record(&legacy.id, "/old/scratch"))?;
+
+        storage.ensure_scratch_project(&ws.id, Path::new("/new/scratch"))?;
+        let path_of =
+            |sid: &str| -> Result<String> { Ok(storage.get_session_workdir(sid)?.unwrap().path) };
+        assert_eq!(
+            path_of(&member.id)?,
+            format!("/new/scratch/quests/{}", quest.id)
+        );
+        assert_eq!(
+            path_of(&solo.id)?,
+            format!("/new/scratch/sessions/{}", solo.id)
+        );
+        assert_eq!(
+            path_of(&legacy.id)?,
+            format!("/new/scratch/sessions/{}", legacy.id)
+        );
+        Ok(())
+    }
 
     #[test]
     fn session_effort_round_trips() -> Result<()> {

@@ -584,10 +584,16 @@ impl SameAppView {
         self.skills_ui.external_skills.clear();
         self.recompute_skill_resolution();
         let exec = self.exec_pref();
-        let cwd = self.current_project().map(|p| PathBuf::from(&p.workdir));
+        // "No project" has no project skills: its SAME-managed folder is not
+        // scanned as if it were a project.
+        let probe_cwd = self.current_project().map(|p| PathBuf::from(&p.workdir));
+        let cwd = self
+            .current_project()
+            .filter(|p| !p.scratch)
+            .map(|p| PathBuf::from(&p.workdir));
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
-            let probe_cwd = cwd.as_deref().unwrap_or_else(|| Path::new("."));
+            let probe_cwd = probe_cwd.as_deref().unwrap_or_else(|| Path::new("."));
             let target = agent_exec::resolve_target(exec, probe_cwd).await;
             let skills = discover_external_skills(&target, cwd.as_deref()).await;
             let _ = tx.send(UiAsyncMsg::ExternalSkillsDiscovered { generation, skills });
@@ -1141,7 +1147,7 @@ impl SameAppView {
         let conflict_count = self.skills_ui.resolution.conflicts.len();
         let project_name = self
             .current_project()
-            .map(|p| p.name.clone())
+            .map(|p| self.project_label(p))
             .unwrap_or_else(|| t(lang, "プロジェクト未選択", "No Project").to_string());
 
         // Filter managed entries

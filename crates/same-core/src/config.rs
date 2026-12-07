@@ -245,12 +245,45 @@ impl MemoryConfig {
         self.projects.entry(project_id.to_string()).or_default()
     }
 
+    /// The stored setting only; it does not know the "No project" default.
+    /// The app decides with [`Self::is_project_enabled_effective`].
     pub fn is_project_enabled(&self, project_id: &str) -> bool {
         self.project_config(project_id).project_enabled
     }
 
     pub fn is_global_enabled_for_project(&self, project_id: &str) -> bool {
         self.global_enabled && self.project_config(project_id).use_global
+    }
+
+    /// The settings a project actually runs with. The built-in "No project"
+    /// (`scratch`) holds unrelated one-off chats, so until the user sets it
+    /// explicitly its Project Memory is off; other projects default to on.
+    pub fn effective_project_config(&self, project_id: &str, scratch: bool) -> ProjectMemoryConfig {
+        match self.projects.get(project_id) {
+            Some(cfg) => cfg.clone(),
+            None => ProjectMemoryConfig {
+                project_enabled: !scratch,
+                ..ProjectMemoryConfig::default()
+            },
+        }
+    }
+
+    /// Like [`Self::project_config_mut`], but a missing entry starts from
+    /// [`Self::effective_project_config`], so changing one setting never
+    /// flips the other away from its shown default.
+    pub fn effective_project_config_mut(
+        &mut self,
+        project_id: &str,
+        scratch: bool,
+    ) -> &mut ProjectMemoryConfig {
+        let seed = self.effective_project_config(project_id, scratch);
+        self.projects.entry(project_id.to_string()).or_insert(seed)
+    }
+
+    /// Whether Project Memory (injection, Native MCP, extraction) is on.
+    pub fn is_project_enabled_effective(&self, project_id: &str, scratch: bool) -> bool {
+        self.effective_project_config(project_id, scratch)
+            .project_enabled
     }
 }
 
@@ -453,6 +486,27 @@ pub const MAX_FONT_SIZE: f32 = 24.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_project_memory_defaults_off_until_set() {
+        let mut mem = MemoryConfig::default();
+        assert!(mem.is_project_enabled_effective("real", false));
+        assert!(!mem.is_project_enabled_effective("scratch", true));
+
+        // Turning on global memory for "No project" keeps Project Memory off.
+        mem.effective_project_config_mut("scratch", true).use_global = true;
+        let cfg = mem.effective_project_config("scratch", true);
+        assert!(cfg.use_global);
+        assert!(!cfg.project_enabled);
+
+        // An explicit choice wins over the default.
+        mem.effective_project_config_mut("scratch", true)
+            .project_enabled = true;
+        assert!(mem.is_project_enabled_effective("scratch", true));
+        mem.effective_project_config_mut("real", false)
+            .project_enabled = false;
+        assert!(!mem.is_project_enabled_effective("real", false));
+    }
 
     #[test]
     fn old_auto_approve_migrates_to_accept_edits() {

@@ -442,6 +442,14 @@ impl SameAppView {
         let Ok(removed_worktrees) = self.remove_archived_worktrees(item) else {
             return;
         };
+        // "No project" folders go with the item, once its rows are gone.
+        let scratch_root = self.scratch_root_of_project(&item.project_id);
+        let quest_session_ids: Vec<String> = match (&scratch_root, item.kind) {
+            (Some(_), ArchivedKind::Quest) => {
+                self.storage.quest_session_ids(&item.id).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
         let result = match item.kind {
             ArchivedKind::Session => {
                 self.agent_manager.release_session(&item.id);
@@ -451,6 +459,17 @@ impl SameAppView {
         };
         match result {
             Ok(true) => {
+                if let Some(root) = scratch_root.as_deref() {
+                    match item.kind {
+                        ArchivedKind::Session => self.remove_scratch_session_dir(root, &item.id),
+                        ArchivedKind::Quest => {
+                            for sid in &quest_session_ids {
+                                self.remove_scratch_session_dir(root, sid);
+                            }
+                            self.remove_scratch_quest_dir_if_unused(root, &item.id);
+                        }
+                    }
+                }
                 if removed_worktrees > 0 {
                     self.note(
                         NoteKind::Success,
@@ -711,10 +730,14 @@ impl SameAppView {
             item.title.clone()
         };
         let archived_on = item.archived_at.with_timezone(&Local).format("%Y-%m-%d");
+        let project_name = if item.project_scratch {
+            t(lang, "プロジェクトなし", "No project").to_string()
+        } else {
+            item.project_name.clone()
+        };
         let meta = if item.has_worktree {
             format!(
-                "{} · {archived_on} · {}",
-                item.project_name,
+                "{project_name} · {archived_on} · {}",
                 t(
                     lang,
                     "削除時に Worktree も削除",
@@ -722,7 +745,7 @@ impl SameAppView {
                 )
             )
         } else {
-            format!("{} · {archived_on}", item.project_name)
+            format!("{project_name} · {archived_on}")
         };
         let restore_item = item.clone();
         let delete_item = item.clone();

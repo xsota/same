@@ -111,7 +111,28 @@ impl SameAppView {
                 return Some(pid.clone());
             }
         }
-        self.projects.first().map(|p| p.id.clone())
+        self.selected_project_id
+            .clone()
+            .or_else(|| self.default_project_id())
+    }
+
+    /// The project is the built-in "No project".
+    pub(super) fn project_is_scratch(&self, project_id: &str) -> bool {
+        self.project_by_id(project_id).is_some_and(|p| p.scratch)
+    }
+
+    /// The memory settings a project runs with ("No project" defaults to
+    /// Project Memory off until set in Settings → Memory).
+    pub(super) fn project_memory_config(&self, project_id: &str) -> same_core::ProjectMemoryConfig {
+        self.config
+            .memory
+            .effective_project_config(project_id, self.project_is_scratch(project_id))
+    }
+
+    /// Whether Project Memory (injection, Native MCP, extraction) is on for
+    /// the project. Use this rather than `MemoryConfig::is_project_enabled`.
+    pub(super) fn is_project_memory_enabled(&self, project_id: &str) -> bool {
+        self.project_memory_config(project_id).project_enabled
     }
 
     pub(super) fn refresh_memory_state_on_open(&mut self) {
@@ -738,10 +759,11 @@ impl SameAppView {
                                         .storage
                                         .count_pending_memory_proposals(Some(&proj.id))
                                         .unwrap_or(0);
+                                    let name = self.project_label(proj);
                                     let lbl = if pending > 0 {
-                                        format!("{} ({pending})", proj.name)
+                                        format!("{name} ({pending})")
                                     } else {
-                                        proj.name.clone()
+                                        name
                                     };
                                     Button::new(SharedString::from(format!("mem-proj-{}", proj.id)))
                                         .xsmall()
@@ -1011,7 +1033,7 @@ impl SameAppView {
                     .border_b_1()
                     .border_color(theme.border);
                 if let Some(pid) = viewing_project_id.clone() {
-                    let pcfg = self.config.memory.project_config(&pid);
+                    let pcfg = self.project_memory_config(&pid);
                     let pid_a = pid.clone();
                     let pid_b = pid;
                     bar = bar
@@ -1046,9 +1068,10 @@ impl SameAppView {
                                     .when(pcfg.project_enabled == val, |b| b.primary())
                                     .when(pcfg.project_enabled != val, |b| b.ghost())
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let scratch = this.project_is_scratch(&pid_click);
                                         this.config
                                             .memory
-                                            .project_config_mut(&pid_click)
+                                            .effective_project_config_mut(&pid_click, scratch)
                                             .project_enabled = val;
                                         this.save_memory_config();
                                         cx.notify();
@@ -1086,9 +1109,10 @@ impl SameAppView {
                                     .when(pcfg.use_global == val, |b| b.primary())
                                     .when(pcfg.use_global != val, |b| b.ghost())
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let scratch = this.project_is_scratch(&pid_click);
                                         this.config
                                             .memory
-                                            .project_config_mut(&pid_click)
+                                            .effective_project_config_mut(&pid_click, scratch)
                                             .use_global = val;
                                         this.save_memory_config();
                                         cx.notify();

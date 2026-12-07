@@ -58,6 +58,9 @@ pub struct ArchivedItem {
     pub id: String,
     pub project_id: String,
     pub project_name: String,
+    /// It belongs to the built-in "No project" project, whose stored name
+    /// is not shown (the UI shows "No project" in its own language).
+    pub project_scratch: bool,
     pub title: String,
     pub archived_at: DateTime<Utc>,
     /// It (or, for a Quest, one of its sessions) has its own git worktree,
@@ -222,12 +225,14 @@ impl Storage {
         let mut stmt = conn.prepare(&format!(
             "SELECT 'session', s.id, s.project_id, p.name, s.title, s.archived_at,
                     EXISTS (SELECT 1 FROM session_workdirs w
-                            WHERE w.session_id = s.id AND w.is_worktree = 1)
+                            WHERE w.session_id = s.id AND w.is_worktree = 1),
+                    p.scratch != 0
              FROM sessions s JOIN projects p ON p.id = s.project_id
              WHERE s.archived = 1 AND s.quest_id IS NULL AND s.archived_at IS NOT NULL
              UNION ALL
              SELECT 'quest', q.id, q.project_id, p.name, q.title, q.archived_at,
-                    {QUEST_HAS_WORKTREE}
+                    {QUEST_HAS_WORKTREE},
+                    p.scratch != 0
              FROM quests q JOIN projects p ON p.id = q.project_id
              WHERE q.archived = 1 AND q.archived_at IS NOT NULL
              ORDER BY 6 DESC"
@@ -249,6 +254,7 @@ impl Storage {
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
                 has_worktree: r.get::<_, i64>(6)? != 0,
+                project_scratch: r.get::<_, i64>(7)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -398,6 +404,16 @@ impl Storage {
             )?;
         }
         Ok(())
+    }
+
+    /// Every session of a Quest, archived or not.
+    pub fn quest_session_ids(&self, quest_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        collect_ids(
+            &conn,
+            "SELECT id FROM sessions WHERE quest_id = ?1",
+            params![quest_id],
+        )
     }
 
     /// The git worktrees owned by an archived session, or by the sessions
@@ -558,6 +574,39 @@ mod tests {
         f.storage.delete_archived_session("old").unwrap();
         assert!(!f.exists("sessions", "old"));
         assert!(!f.exists("messages", "old-m"));
+    }
+
+    #[test]
+    fn archived_items_tell_whether_they_are_in_no_project() {
+        let f = Fixture::new();
+        let ws = f.storage.ensure_default_workspace().unwrap();
+        let scratch = f
+            .storage
+            .ensure_scratch_project(&ws.id, std::path::Path::new("/tmp/retention-scratch"))
+            .unwrap();
+        f.session("real", 30, None);
+        f.conn()
+            .execute(
+                "INSERT INTO sessions (id, project_id, title, provider_id, status,
+                                       pinned, archived, created_at, updated_at)
+                 VALUES ('chat', ?1, 'chat', 'claude', 'idle', 0, 0, ?2, ?2)",
+                params![scratch.id, ts(30, f.now)],
+            )
+            .unwrap();
+        f.conn()
+            .execute(
+                "INSERT INTO quests (id, project_id, title, status, created_at, updated_at)
+                 VALUES ('sq', ?1, 'sq', 'completed', ?2, ?2)",
+                params![scratch.id, ts(30, f.now)],
+            )
+            .unwrap();
+        f.sweep(f.now, &[]);
+        let listed = f.storage.list_archived().unwrap();
+        let by_id = |id: &str| listed.iter().find(|i| i.id == id).unwrap();
+        assert!(!by_id("real").project_scratch);
+        assert!(by_id("chat").project_scratch);
+        assert!(by_id("sq").project_scratch);
+        assert_eq!(by_id("sq").kind, ArchivedKind::Quest);
     }
 
     #[test]

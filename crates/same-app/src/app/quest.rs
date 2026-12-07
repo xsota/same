@@ -745,7 +745,16 @@ impl SameAppView {
                     .as_ref()
                     .filter(|w| !w.path.is_empty())
                     .map(|w| w.path.clone())
-                    .or_else(|| self.current_project().map(|p| p.workdir.clone()));
+                    .or_else(|| {
+                        // The Quest's root: the project folder, or for
+                        // "No project" the Quest's own scratch folder (shared
+                        // with its Party Members), recorded so the leader
+                        // keeps it even if the Quest is later deleted.
+                        self.project_by_id(pid).map(|p| {
+                            let dir = Self::quest_root_dir(&p, &quest.id);
+                            same_core::paths::simplify_path(&dir.to_string_lossy())
+                        })
+                    });
                 if let Some(wd_path) = leader_workdir_path {
                     let branch = inherited_workdir
                         .as_ref()
@@ -874,17 +883,54 @@ impl SameAppView {
             ContextManager::sanitize_text(&lines.join("\n"))
         };
 
-        let inherited_workdir = self
-            .session_workdirs
-            .get(&session.id)
-            .filter(|w| w.is_worktree || w.mode == same_core::WorkdirMode::ReadOnly)
-            .cloned();
+        let project = self.project_by_id(&pid);
+        let scratch_root = project
+            .as_ref()
+            .filter(|p| p.scratch)
+            .map(|p| std::path::PathBuf::from(&p.workdir));
+        // A "No project" Quest works in its own folder, shared by its leader
+        // and members; it starts as a copy of the session's folder (below),
+        // so the session's own binding is not inherited.
+        let inherited_workdir = if scratch_root.is_some() {
+            None
+        } else {
+            self.session_workdirs
+                .get(&session.id)
+                .filter(|w| w.is_worktree || w.mode == same_core::WorkdirMode::ReadOnly)
+                .cloned()
+        };
+        let source_dir = scratch_root
+            .as_ref()
+            .and_then(|_| self.effective_workdir_for_session(&session.id));
 
         match self
             .storage
             .create_quest_clarifying(&pid, &title, &initial_request, &context_summary)
         {
             Ok(quest) => {
+                if let Some(root) = scratch_root.as_deref() {
+                    let quest_dir = same_core::scratch::scratch_quest_dir(root, &quest.id);
+                    if let Some(src) = source_dir
+                        .as_deref()
+                        .filter(|src| src.starts_with(root) && *src != root && src.is_dir())
+                    {
+                        if same_core::scratch::dir_is_empty(&quest_dir) {
+                            if let Err(e) = same_core::scratch::copy_dir_contents(src, &quest_dir) {
+                                self.note(
+                                    NoteKind::Warning,
+                                    format!(
+                                        "{}: {e}",
+                                        t(
+                                            lang,
+                                            "セッションのファイルをクエストへコピーできませんでした",
+                                            "Could not copy the session's files to the Quest",
+                                        )
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 if self
                     .create_quest_leader_session(&pid, &quest, inherited_workdir, window, cx)
                     .is_some()
@@ -907,6 +953,13 @@ impl SameAppView {
                     self.prefill_prompt_input(kickoff, window, cx);
                 } else {
                     let _ = self.storage.delete_quest(&quest.id);
+                    if let Some(root) = scratch_root.as_deref() {
+                        let _ = same_core::scratch::remove_scratch_dir(
+                            root,
+                            same_core::scratch::SCRATCH_QUESTS_DIR,
+                            &quest.id,
+                        );
+                    }
                     self.refresh_active_quest_state();
                 }
             }
@@ -1354,7 +1407,7 @@ impl SameAppView {
             .filter(|_| run_is_cancellable(run))
             .map(|r| r.id.clone());
         let can_extract = quest.status == QuestStatus::Completed
-            && self.config.memory.is_project_enabled(&quest.project_id);
+            && self.is_project_memory_enabled(&quest.project_id);
         let extracting = self.quest_ui.consolidating_quest_ids.contains(&quest.id);
         let can_inherit = from_board
             || matches!(
