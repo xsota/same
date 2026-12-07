@@ -7537,8 +7537,10 @@ impl SameAppView {
             self.setup_command_preview(p, ProviderSetup::InstallCli)
         );
         // Offer the installer once the check says the CLI is missing.
-        let show_install =
-            AgentManager::install_script(p).is_some() && check.is_some_and(|c| !c.available);
+        // Signing in needs the CLI, so drop that button while it is missing.
+        let cli_missing = check.is_some_and(|c| !c.available);
+        let show_install = AgentManager::install_script(p).is_some() && cli_missing;
+        let show_login = !cli_missing;
         let armed_delete =
             self.confirm_delete.as_deref() == Some(format!("prov:{}", p.id).as_str());
 
@@ -7892,32 +7894,37 @@ impl SameAppView {
                                 })),
                         )
                     })
-                    .child({
+                    .when(show_login, |el| {
                         let in_app_login = AgentManager::supports_in_app_login(p);
-                        Button::new(SharedString::from(format!("login-{}", p.id)))
-                            .small()
-                            .ghost()
-                            .disabled(setup_running)
-                            .tooltip(login_preview)
-                            .label(if setup_running {
-                                if in_app_login {
-                                    t(lang, "ログイン中…", "Signing in…")
+                        el.child(
+                            Button::new(SharedString::from(format!("login-{}", p.id)))
+                                .small()
+                                .ghost()
+                                .disabled(setup_running)
+                                .tooltip(login_preview)
+                                .label(if setup_running {
+                                    if in_app_login {
+                                        t(lang, "ログイン中…", "Signing in…")
+                                    } else {
+                                        t(lang, "ターミナルで操作中…", "Waiting for terminal…")
+                                    }
+                                } else if in_app_login {
+                                    t(lang, "ログイン", "Sign in")
                                 } else {
-                                    t(lang, "ターミナルで操作中…", "Waiting for terminal…")
-                                }
-                            } else if in_app_login {
-                                t(lang, "ログイン", "Sign in")
-                            } else {
-                                t(lang, "ログイン (ターミナル)", "Sign in (terminal)")
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if in_app_login {
-                                    this.start_in_app_login(p_login.clone(), window, cx);
-                                } else {
-                                    this.run_provider_setup(p_login.clone(), ProviderSetup::Login);
-                                }
-                                cx.notify();
-                            }))
+                                    t(lang, "ログイン (ターミナル)", "Sign in (terminal)")
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if in_app_login {
+                                        this.start_in_app_login(p_login.clone(), window, cx);
+                                    } else {
+                                        this.run_provider_setup(
+                                            p_login.clone(),
+                                            ProviderSetup::Login,
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                        )
                     })
                     .child(
                         Button::new(SharedString::from(format!("edit-{}", p.id)))

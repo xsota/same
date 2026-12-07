@@ -1241,12 +1241,51 @@ impl AgentManager {
                 windows: "irm https://x.ai/cli/install.ps1 | iex".to_string(),
             });
         }
-        let is_antigravity =
-            provider.id == "antigravity" || command_name(&provider.command) == "agy";
-        is_antigravity.then(|| ConsoleScript {
-            unix: "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
-            windows: "irm https://antigravity.google/cli/install.ps1 | iex".to_string(),
-        })
+        let script = |unix: &str, windows: &str| ConsoleScript {
+            unix: unix.to_string(),
+            windows: windows.to_string(),
+        };
+        let base = command_name(&provider.command);
+        let base = if provider.id == "antigravity" {
+            "agy"
+        } else {
+            base.as_str()
+        };
+        match base {
+            "agy" => Some(script(
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                "irm https://antigravity.google/cli/install.ps1 | iex",
+            )),
+            "claude" => Some(script(
+                "curl -fsSL https://claude.ai/install.sh | bash",
+                "irm https://claude.ai/install.ps1 | iex",
+            )),
+            "codex" => Some(script(
+                "npm install -g @openai/codex",
+                "npm install -g @openai/codex",
+            )),
+            "opencode" => Some(script(
+                "curl -fsSL https://opencode.ai/install | bash",
+                "npm install -g opencode-ai",
+            )),
+            _ => None,
+        }
+    }
+
+    /// Where a native Windows installer puts the CLI when that directory may
+    /// not be on this process's PATH until SAME restarts.
+    fn windows_installed_binary(provider: &ProviderConfig) -> Option<PathBuf> {
+        if crate::grok::is_grok(provider) {
+            return crate::grok::windows_install_path(provider);
+        }
+        let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let base = command_name(&provider.command);
+        if provider.id == "antigravity" || base == "agy" {
+            return env_dir("LOCALAPPDATA").map(|d| d.join(r"agy\bin\agy.exe"));
+        }
+        (base == "claude")
+            .then(|| env_dir("USERPROFILE"))?
+            .map(|d| d.join(r".local\bin\claude.exe"))
     }
 
     /// The sign-in command for a provider's CLI.
@@ -1471,16 +1510,9 @@ impl AgentManager {
             // On Windows the new directory isn't on this process's PATH until
             // restart; point the provider at the installed binary instead.
             if target == ExecTarget::Host && cfg!(windows) {
-                if crate::grok::is_grok(provider) {
-                    installed_command = crate::grok::windows_install_path(provider)
-                        .filter(|path| path.is_file())
-                        .map(|path| path.to_string_lossy().into_owned());
-                } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                    let exe = PathBuf::from(local).join(r"agy\bin\agy.exe");
-                    if exe.exists() {
-                        installed_command = Some(exe.to_string_lossy().to_string());
-                    }
-                }
+                installed_command = Self::windows_installed_binary(provider)
+                    .filter(|path| path.is_file())
+                    .map(|path| path.to_string_lossy().into_owned());
             }
         }
         Ok(SetupOutcome {
@@ -3274,7 +3306,16 @@ mod tests {
             "agy acp --login"
         );
         assert!(AgentManager::install_script(&get("antigravity")).is_some());
-        assert!(AgentManager::install_script(&get("claude")).is_none());
+        for id in ["claude", "codex", "opencode", "grok"] {
+            assert!(
+                AgentManager::install_script(&get(id)).is_some(),
+                "{id} should offer an installer"
+            );
+        }
+        let mut custom = get("claude");
+        custom.id = "custom".into();
+        custom.command = "my-agent".into();
+        assert!(AgentManager::install_script(&custom).is_none());
         assert!(AgentManager::supports_in_app_login(&get("antigravity")));
         assert!(!AgentManager::supports_in_app_login(&get("claude")));
 
