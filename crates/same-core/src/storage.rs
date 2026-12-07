@@ -966,6 +966,39 @@ impl Storage {
                 )?;
             }
         }
+        // Party Members remember their folder too (direct follow-ups use it).
+        let members: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.workdir_path, m.quest_id
+                 FROM party_members m JOIN quests q ON q.id = m.quest_id
+                 WHERE q.project_id = ?1 AND m.is_worktree = 0 AND m.workdir_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (member_id, path, quest_id) in members {
+            let path = crate::paths::simplify_path(&path);
+            let rebased = if old_root != new_root {
+                crate::scratch::rebase_scratch_path(&path, old_root, new_root)
+                    .unwrap_or_else(|| path.clone())
+            } else {
+                path.clone()
+            };
+            let fixed = if Path::new(&rebased) == new_root_path {
+                let dir = crate::scratch::scratch_quest_dir(new_root_path, &quest_id);
+                crate::paths::simplify_path(&dir.to_string_lossy())
+            } else {
+                rebased
+            };
+            if fixed != path {
+                conn.execute(
+                    "UPDATE party_members SET workdir_path = ?2 WHERE id = ?1",
+                    params![member_id, fixed],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -5431,22 +5464,44 @@ mod tests {
         ))?;
         // Recorded by an earlier build that shared one folder.
         storage.upsert_session_workdir(&record(&legacy.id, "/old/scratch"))?;
+        // A Party Member row of the Quest (its run and plan are not needed
+        // for the path, so foreign keys are relaxed for the fixture).
+        {
+            let conn = storage.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            conn.execute(
+                "INSERT INTO party_members (id, run_id, quest_id, planned_member_id, name, role,
+                     workdir_path, updated_at)
+                 VALUES ('pm1', 'run1', ?1, 'p1', 'm', 'member', ?2, ?3)",
+                params![
+                    quest.id,
+                    format!("/old/scratch/quests/{}", quest.id),
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        }
 
         storage.ensure_scratch_project(&ws.id, Path::new("/new/scratch"))?;
-        let path_of =
-            |sid: &str| -> Result<String> { Ok(storage.get_session_workdir(sid)?.unwrap().path) };
-        assert_eq!(
-            path_of(&member.id)?,
-            format!("/new/scratch/quests/{}", quest.id)
-        );
-        assert_eq!(
-            path_of(&solo.id)?,
-            format!("/new/scratch/sessions/{}", solo.id)
-        );
+        let path_of = |sid: &str| -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                storage.get_session_workdir(sid)?.unwrap().path,
+            ))
+        };
+        let new_root = Path::new("/new/scratch");
+        let quest_dir = new_root.join("quests").join(&quest.id);
+        assert_eq!(path_of(&member.id)?, quest_dir);
+        assert_eq!(path_of(&solo.id)?, new_root.join("sessions").join(&solo.id));
         assert_eq!(
             path_of(&legacy.id)?,
-            format!("/new/scratch/sessions/{}", legacy.id)
+            new_root.join("sessions").join(&legacy.id)
         );
+        let member_path: String = storage.conn.lock().unwrap().query_row(
+            "SELECT workdir_path FROM party_members WHERE id = 'pm1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(PathBuf::from(member_path), quest_dir);
         Ok(())
     }
 
