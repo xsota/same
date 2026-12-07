@@ -459,6 +459,12 @@ impl SameAppView {
 
     /// Deletes a Quest after the confirmation dialog.
     fn delete_quest_confirmed(&mut self, qid: &str) {
+        let scratch_root = self
+            .storage
+            .get_quest(qid)
+            .ok()
+            .flatten()
+            .and_then(|q| self.scratch_root_of_project(&q.project_id));
         if let Err(e) = self.storage.delete_quest(qid) {
             self.note(
                 super::NoteKind::Error,
@@ -468,6 +474,11 @@ impl SameAppView {
                 },
             );
             return;
+        }
+        // Its chats keep working in the Quest's "No project" folder; it goes
+        // once none does.
+        if let Some(root) = scratch_root {
+            self.remove_scratch_quest_dir_if_unused(&root, qid);
         }
         self.quests.retain(|q| q.id != qid);
         self.quest_board_ui.quests.retain(|q| q.id != qid);
