@@ -892,6 +892,18 @@ impl SameAppView {
             );
             return;
         }
+        // "No project" sessions stay in their own folder, as when creating one.
+        if self.scratch_root_of_session(sid).is_some() {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "「プロジェクトなし」のセッションでは Worktree を使えません（Shared / Read Only は利用可能です）",
+                    "\"No project\" sessions cannot use a worktree (Shared / Read Only are available)",
+                ),
+            );
+            return;
+        }
         let base_branch = self
             .current_project()
             .and_then(|p| current_branch(Path::new(&p.workdir)));

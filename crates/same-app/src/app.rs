@@ -2363,16 +2363,21 @@ impl SameAppView {
         }
         self.workspace_git_generation = self.workspace_git_generation.wrapping_add(1);
         let generation = self.workspace_git_generation;
+        // "No project" never lists worktrees: its folder may sit inside an
+        // unrelated repository whose worktrees are none of its business.
         let project_workdir = if include_worktrees {
-            self.current_project().map(|p| PathBuf::from(&p.workdir))
+            self.current_project()
+                .map(|p| (!p.scratch).then(|| PathBuf::from(&p.workdir)))
         } else {
             None
         };
         let tx = self.ui_tx.clone();
         self.rt.spawn_blocking(move || {
             let git_info = load_git_info(&root);
-            let worktrees =
-                project_workdir.map(|pw| same_core::list_worktrees(&pw).unwrap_or_default());
+            let worktrees = project_workdir.map(|pw| {
+                pw.map(|pw| same_core::list_worktrees(&pw).unwrap_or_default())
+                    .unwrap_or_default()
+            });
             let _ = tx.send(UiAsyncMsg::WorkspaceGitLoaded {
                 generation,
                 root,
