@@ -2849,9 +2849,16 @@ impl SameAppView {
         self.session_workdirs.remove(&sid);
         self.background_alerts.retain(|a| a.session_id != sid);
         let scratch_root = self.scratch_root_of_session(&sid);
+        let recorded = scratch_root.as_ref().and_then(|_| {
+            self.storage
+                .get_session_workdir(&sid)
+                .ok()
+                .flatten()
+                .map(|w| w.path)
+        });
         if self.storage.delete_session(&sid).is_ok() {
             if let Some(root) = scratch_root {
-                self.remove_scratch_session_dir(&root, &sid);
+                self.remove_scratch_dirs_of_deleted_session(&root, &sid, recorded.as_deref());
             }
         }
         self.sessions.retain(|x| x.id != sid);

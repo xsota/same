@@ -450,6 +450,15 @@ impl SameAppView {
             }
             _ => Vec::new(),
         };
+        let recorded_workdir = match (&scratch_root, item.kind) {
+            (Some(_), ArchivedKind::Session) => self
+                .storage
+                .get_session_workdir(&item.id)
+                .ok()
+                .flatten()
+                .map(|w| w.path),
+            _ => None,
+        };
         let result = match item.kind {
             ArchivedKind::Session => {
                 self.agent_manager.release_session(&item.id);
@@ -461,7 +470,11 @@ impl SameAppView {
             Ok(true) => {
                 if let Some(root) = scratch_root.as_deref() {
                     match item.kind {
-                        ArchivedKind::Session => self.remove_scratch_session_dir(root, &item.id),
+                        ArchivedKind::Session => self.remove_scratch_dirs_of_deleted_session(
+                            root,
+                            &item.id,
+                            recorded_workdir.as_deref(),
+                        ),
                         ArchivedKind::Quest => {
                             for sid in &quest_session_ids {
                                 self.remove_scratch_session_dir(root, sid);

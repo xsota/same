@@ -360,6 +360,29 @@ impl SameAppView {
         }
     }
 
+    /// After a "No project" session was deleted: removes its own folder and,
+    /// when it worked in a Quest's folder (`recorded`) whose Quest is gone,
+    /// that folder too unless another session still uses it.
+    pub(super) fn remove_scratch_dirs_of_deleted_session(
+        &mut self,
+        root: &Path,
+        sid: &str,
+        recorded: Option<&str>,
+    ) {
+        self.remove_scratch_session_dir(root, sid);
+        let quests_dir = root.join(same_core::scratch::SCRATCH_QUESTS_DIR);
+        let quest_id = recorded
+            .and_then(|p| Path::new(p).strip_prefix(&quests_dir).ok())
+            .and_then(|rel| rel.components().next())
+            .and_then(|c| c.as_os_str().to_str())
+            .map(str::to_string);
+        if let Some(qid) = quest_id {
+            if self.storage.get_quest(&qid).ok().flatten().is_none() {
+                self.remove_scratch_quest_dir_if_unused(root, &qid);
+            }
+        }
+    }
+
     /// Removes a deleted "No project" Quest's folder unless some remaining
     /// session still works in it.
     pub(super) fn remove_scratch_quest_dir_if_unused(&mut self, root: &Path, quest_id: &str) {
