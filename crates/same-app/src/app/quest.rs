@@ -948,6 +948,11 @@ impl SameAppView {
                             let copy_error = copying.await;
                             let _ = this.update_in(cx, |view, window, cx| {
                                 view.quest_ui.promoting_session_ids.remove(&session_id);
+                                // The leader joins this project's chats: come
+                                // back to it if the user moved on meanwhile.
+                                if view.selected_project_id.as_deref() != Some(pid.as_str()) {
+                                    view.select_project(pid.clone(), window, cx);
+                                }
                                 view.finish_session_promotion(
                                     &pid,
                                     quest,
