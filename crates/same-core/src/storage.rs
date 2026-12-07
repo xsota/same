@@ -882,42 +882,42 @@ impl Storage {
     /// refreshed if the data directory moved.
     pub fn ensure_scratch_project(&self, workspace_id: &str, workdir: &Path) -> Result<Project> {
         let workdir_str = crate::paths::simplify_path(&workdir.to_string_lossy());
-        let existing: Option<String> = {
-            let conn = self.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT id FROM projects WHERE workspace_id = ?1 AND scratch = 1
-                 ORDER BY created_at ASC LIMIT 1",
-                params![workspace_id],
-                |r| r.get(0),
-            )
-            .optional()?
-        };
-        let id = match existing {
-            Some(id) => {
-                let mut conn = self.conn.lock().unwrap();
-                let tx = conn.transaction()?;
-                let old_root: String = tx.query_row(
-                    "SELECT workdir FROM projects WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )?;
-                tx.execute(
-                    "UPDATE projects SET workdir = ?2, archived = 0 WHERE id = ?1",
-                    params![id, workdir_str],
-                )?;
-                Self::rebase_scratch_workdirs(&tx, &id, &old_root, &workdir_str)?;
-                tx.commit()?;
-                id
-            }
-            None => {
-                let project = self.create_project(workspace_id, "No project", &workdir_str, "")?;
-                let conn = self.conn.lock().unwrap();
-                conn.execute(
-                    "UPDATE projects SET scratch = 1 WHERE id = ?1",
-                    params![project.id],
-                )?;
-                project.id
-            }
+        let id = {
+            let mut conn = self.conn.lock().unwrap();
+            // IMMEDIATE takes the write lock before the lookup, so two SAME
+            // instances starting together cannot both create one.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT id, workdir FROM projects WHERE workspace_id = ?1 AND scratch = 1
+                     ORDER BY created_at ASC LIMIT 1",
+                    params![workspace_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let id = match existing {
+                Some((id, old_root)) => {
+                    tx.execute(
+                        "UPDATE projects SET workdir = ?2, archived = 0 WHERE id = ?1",
+                        params![id, workdir_str],
+                    )?;
+                    Self::rebase_scratch_workdirs(&tx, &id, &old_root, &workdir_str)?;
+                    id
+                }
+                None => {
+                    let id = Uuid::new_v4().to_string();
+                    let now = Utc::now().to_rfc3339();
+                    tx.execute(
+                        "INSERT INTO projects (id, workspace_id, name, description, workdir,
+                             instructions, pinned, archived, created_at, updated_at, scratch)
+                         VALUES (?1, ?2, 'No project', '', ?3, '', 0, 0, ?4, ?4, 1)",
+                        params![id, workspace_id, workdir_str, now],
+                    )?;
+                    id
+                }
+            };
+            tx.commit()?;
+            id
         };
         self.get_project(&id)?
             .context("built-in No project row vanished")
