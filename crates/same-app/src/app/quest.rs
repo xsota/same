@@ -64,6 +64,9 @@ pub(super) struct QuestUiState {
     pub quota_pause_guidance: HashMap<String, String>,
     /// Quest IDs currently executing async `QuestExtracted` Project Memory consolidation.
     pub consolidating_quest_ids: HashSet<String>,
+    /// "No project" sessions whose files are being copied into their new
+    /// Quest's folder; promoting them again is ignored until it is done.
+    pub promoting_session_ids: HashSet<String>,
     /// Editable per-plan copies of `party_members` keyed by `plan.id`, preserved across
     /// session switches until the plan is approved or superseded.
     pub draft_members_by_plan: HashMap<String, Vec<PlannedPartyMember>>,
@@ -110,6 +113,7 @@ impl QuestUiState {
             startup_recovery_report: None,
             quota_pause_guidance: HashMap::new(),
             consolidating_quest_ids: HashSet::new(),
+            promoting_session_ids: HashSet::new(),
             draft_members_by_plan: HashMap::new(),
             answering_question_id: None,
             question_answer_input,
@@ -811,7 +815,7 @@ impl SameAppView {
         let Some(session) = self.current_session() else {
             return;
         };
-        if session.quest_id.is_some() {
+        if session.quest_id.is_some() || self.quest_ui.promoting_session_ids.contains(&session.id) {
             return;
         }
         let pid = session.project_id.clone();
@@ -908,62 +912,119 @@ impl SameAppView {
             .create_quest_clarifying(&pid, &title, &initial_request, &context_summary)
         {
             Ok(quest) => {
-                if let Some(root) = scratch_root.as_deref() {
+                let session_id = session.id.clone();
+                let copy = scratch_root.as_deref().and_then(|root| {
                     let quest_dir = same_core::scratch::scratch_quest_dir(root, &quest.id);
-                    if let Some(src) = source_dir
-                        .as_deref()
-                        .filter(|src| src.starts_with(root) && *src != root && src.is_dir())
-                    {
-                        if same_core::scratch::dir_is_empty(&quest_dir) {
-                            if let Err(e) = same_core::scratch::copy_dir_contents(src, &quest_dir) {
-                                self.note(
-                                    NoteKind::Warning,
-                                    format!(
-                                        "{}: {e}",
-                                        t(
-                                            lang,
-                                            "セッションのファイルをクエストへコピーできませんでした",
-                                            "Could not copy the session's files to the Quest",
-                                        )
-                                    ),
+                    source_dir
+                        .filter(|src| {
+                            src.starts_with(root) && src.as_path() != root && src.is_dir()
+                        })
+                        .filter(|_| same_core::scratch::dir_is_empty(&quest_dir))
+                        .map(|src| (src, quest_dir))
+                });
+                match copy {
+                    None => self.finish_session_promotion(
+                        &pid,
+                        quest,
+                        inherited_workdir,
+                        scratch_root,
+                        None,
+                        window,
+                        cx,
+                    ),
+                    Some((src, dst)) => {
+                        // The session's folder may hold a checkout or
+                        // dependencies: copy it off the UI thread and start
+                        // the Party Leader once it is done.
+                        self.quest_ui
+                            .promoting_session_ids
+                            .insert(session_id.clone());
+                        let copying = cx.background_executor().spawn(async move {
+                            same_core::scratch::copy_dir_contents(&src, &dst)
+                                .err()
+                                .map(|e| e.to_string())
+                        });
+                        cx.spawn_in(window, async move |this, cx| {
+                            let copy_error = copying.await;
+                            let _ = this.update_in(cx, |view, window, cx| {
+                                view.quest_ui.promoting_session_ids.remove(&session_id);
+                                view.finish_session_promotion(
+                                    &pid,
+                                    quest,
+                                    inherited_workdir,
+                                    scratch_root,
+                                    copy_error,
+                                    window,
+                                    cx,
                                 );
-                            }
-                        }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }
-                }
-                if self
-                    .create_quest_leader_session(&pid, &quest, inherited_workdir, window, cx)
-                    .is_some()
-                {
-                    self.quest_ui.inbox_open = true;
-                    self.note(
-                        NoteKind::Success,
-                        t(
-                            lang,
-                            "会話コンテキストを引き継いでクエストを作成しました",
-                            "Created Quest with inherited conversation context",
-                        ),
-                    );
-                    let kickoff = t(
-                        lang,
-                        "引き継いだ会話コンテキストとプロジェクトの現状を確認したうえで、このクエストの本来の意図・設計思想・優先事項や制約について認識を合わせるための確認を行ってください。方向性が揃ったら実行計画案（quest_propose_plan）を作成してください。",
-                        "Review the inherited conversation context and current project state, then align with me on the underlying intent, design philosophy, priorities, and constraints for this Quest. Once aligned, propose an execution plan (quest_propose_plan).",
-                    )
-                    .to_string();
-                    self.prefill_prompt_input(kickoff, window, cx);
-                } else {
-                    let _ = self.storage.delete_quest(&quest.id);
-                    if let Some(root) = scratch_root.as_deref() {
-                        let _ = same_core::scratch::remove_scratch_dir(
-                            root,
-                            same_core::scratch::SCRATCH_QUESTS_DIR,
-                            &quest.id,
-                        );
-                    }
-                    self.refresh_active_quest_state();
                 }
             }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
+        }
+    }
+
+    /// Starts the Party Leader of a Quest promoted from a session, once the
+    /// "No project" session's files (if any) were copied into its folder.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_session_promotion(
+        &mut self,
+        pid: &str,
+        quest: Quest,
+        inherited_workdir: Option<same_core::SessionWorkdir>,
+        scratch_root: Option<std::path::PathBuf>,
+        copy_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        if let Some(e) = copy_error {
+            self.note(
+                NoteKind::Warning,
+                format!(
+                    "{}: {e}",
+                    t(
+                        lang,
+                        "セッションのファイルをクエストへコピーできませんでした",
+                        "Could not copy the session's files to the Quest",
+                    )
+                ),
+            );
+        }
+        if self
+            .create_quest_leader_session(pid, &quest, inherited_workdir, window, cx)
+            .is_some()
+        {
+            self.quest_ui.inbox_open = true;
+            self.note(
+                NoteKind::Success,
+                t(
+                    lang,
+                    "会話コンテキストを引き継いでクエストを作成しました",
+                    "Created Quest with inherited conversation context",
+                ),
+            );
+            let kickoff = t(
+                lang,
+                "引き継いだ会話コンテキストとプロジェクトの現状を確認したうえで、このクエストの本来の意図・設計思想・優先事項や制約について認識を合わせるための確認を行ってください。方向性が揃ったら実行計画案（quest_propose_plan）を作成してください。",
+                "Review the inherited conversation context and current project state, then align with me on the underlying intent, design philosophy, priorities, and constraints for this Quest. Once aligned, propose an execution plan (quest_propose_plan).",
+            )
+            .to_string();
+            self.prefill_prompt_input(kickoff, window, cx);
+        } else {
+            let _ = self.storage.delete_quest(&quest.id);
+            if let Some(root) = scratch_root.as_deref() {
+                let _ = same_core::scratch::remove_scratch_dir(
+                    root,
+                    same_core::scratch::SCRATCH_QUESTS_DIR,
+                    &quest.id,
+                );
+            }
+            self.refresh_active_quest_state();
         }
     }
 
