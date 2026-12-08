@@ -995,18 +995,26 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) {
         let lang = self.config.language;
+        // A partial copy would leave the Quest working from incomplete
+        // files: undo the Quest instead and keep the chat as it was.
         if let Some(e) = copy_error {
             self.note(
-                NoteKind::Warning,
+                NoteKind::Error,
                 format!(
                     "{}: {e}",
                     t(
                         lang,
-                        "セッションのファイルをクエストへコピーできませんでした",
-                        "Could not copy the session's files to the Quest",
+                        "セッションのファイルをクエストへコピーできなかったため、クエスト化を取り消しました",
+                        "Could not copy the session's files to the Quest, so the promotion was undone",
                     )
                 ),
             );
+            let _ = self.storage.delete_quest(&quest.id);
+            if let Some(root) = scratch_root.as_deref() {
+                self.remove_scratch_quest_dir_if_unused(root, &quest.id);
+            }
+            self.refresh_active_quest_state();
+            return;
         }
         if self
             .create_quest_leader_session(pid, &quest, inherited_workdir, window, cx)
