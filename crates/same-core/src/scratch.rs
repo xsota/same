@@ -154,6 +154,7 @@ pub fn abandoned_promotion_dirs(root: &Path, now_secs: u64) -> Vec<PathBuf> {
                 .file_name()
                 .to_str()
                 .and_then(|n| n.split_once('-'))
+                .filter(|(_, id)| uuid::Uuid::parse_str(id).is_ok())
                 .and_then(|(ts, _)| ts.parse::<u64>().ok());
             // Unparsable names are no staging copy of ours: leave them.
             started.is_some_and(|ts| now_secs.saturating_sub(ts) > PROMOTION_MAX_AGE_SECS)
@@ -261,7 +262,8 @@ mod tests {
         let old = promotion_staging_dir(&root, now - PROMOTION_MAX_AGE_SECS - 1);
         let live = promotion_staging_dir(&root, now - 60);
         let other = root.join(SCRATCH_PROMOTING_DIR).join("notes");
-        for d in [&old, &live, &other] {
+        let lookalike = root.join(SCRATCH_PROMOTING_DIR).join("1-not-a-uuid");
+        for d in [&old, &live, &other, &lookalike] {
             std::fs::create_dir_all(d).unwrap();
         }
         assert_ne!(live, promotion_staging_dir(&root, now - 60));
