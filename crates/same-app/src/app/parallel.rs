@@ -351,12 +351,50 @@ impl SameAppView {
 
     /// Removes a deleted "No project" session's own folder.
     pub(super) fn remove_scratch_session_dir(&mut self, root: &Path, sid: &str) {
-        if let Err(e) = same_core::scratch::remove_scratch_dir(
-            root,
-            same_core::scratch::SCRATCH_SESSIONS_DIR,
-            sid,
-        ) {
-            tracing::warn!("failed to remove scratch folder of session {sid}: {e}");
+        self.remove_scratch_dir_in_background(root, same_core::scratch::SCRATCH_SESSIONS_DIR, sid);
+    }
+
+    /// Removes `<root>/<kind>/<id>` on a worker thread: the folder may hold a
+    /// checkout or dependencies that take a while to delete.
+    fn remove_scratch_dir_in_background(&self, root: &Path, kind: &'static str, id: &str) {
+        let root = root.to_path_buf();
+        let id = id.to_string();
+        self.rt.spawn_blocking(move || {
+            if let Err(e) = same_core::scratch::remove_scratch_dir(&root, kind, &id) {
+                tracing::warn!("failed to remove scratch folder {kind}/{id}: {e}");
+            }
+        });
+    }
+
+    /// Before a "No project" Quest is deleted: its chats that work in the
+    /// Quest's folder without a recorded binding (plain Shared chats) get
+    /// one, so they keep that folder once they lose their `quest_id`, and
+    /// the folder counts as in use.
+    pub(super) fn pin_scratch_quest_chats(&mut self, root: &Path, quest_id: &str) {
+        let dir = same_core::scratch::scratch_quest_dir(root, quest_id);
+        let path = simplify_path(&dir.to_string_lossy());
+        let sids = self.storage.quest_session_ids(quest_id).unwrap_or_default();
+        for sid in sids {
+            if self
+                .storage
+                .get_session_workdir(&sid)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                continue;
+            }
+            let sw = SessionWorkdir {
+                session_id: sid.clone(),
+                mode: WorkdirMode::Shared,
+                path: path.clone(),
+                base_branch: None,
+                branch_name: None,
+                is_worktree: false,
+                created_at: Utc::now(),
+            };
+            let _ = self.storage.upsert_session_workdir(&sw);
+            self.session_workdirs.insert(sid, sw);
         }
     }
 
@@ -396,13 +434,11 @@ impl SameAppView {
         if in_use {
             return;
         }
-        if let Err(e) = same_core::scratch::remove_scratch_dir(
+        self.remove_scratch_dir_in_background(
             root,
             same_core::scratch::SCRATCH_QUESTS_DIR,
             quest_id,
-        ) {
-            tracing::warn!("failed to remove scratch folder of Quest {quest_id}: {e}");
-        }
+        );
     }
 
     /// Creates a scratch folder before an agent or the file tree uses it.

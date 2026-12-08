@@ -465,6 +465,9 @@ impl SameAppView {
             .ok()
             .flatten()
             .and_then(|q| self.scratch_root_of_project(&q.project_id));
+        if let Some(root) = scratch_root.as_deref() {
+            self.pin_scratch_quest_chats(root, qid);
+        }
         if let Err(e) = self.storage.delete_quest(qid) {
             self.note(
                 super::NoteKind::Error,
