@@ -1864,6 +1864,7 @@ impl SameAppView {
                     task_id: Some(claimed_task.id.clone()),
                     attempt_id: Some(attempt.id.clone()),
                     allow_task_reporting_in_read_only: true,
+                    quest_extension_enabled: true,
                 }),
             });
 
@@ -2203,6 +2204,7 @@ impl SameAppView {
                     task_id: None,
                     attempt_id: None,
                     allow_task_reporting_in_read_only: false,
+                    quest_extension_enabled: true,
                 }),
             });
 
@@ -3247,6 +3249,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
+                quest_extension_enabled: true,
             }),
         });
 
@@ -3480,6 +3483,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
+                quest_extension_enabled: true,
             }),
         });
 

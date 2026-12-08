@@ -43,6 +43,8 @@ pub struct PromptMcpContext {
     pub attempt_id: Option<String>,
     /// Allow Read Only `PartyMember` sessions to report progress/completion/blockers on their own task.
     pub allow_task_reporting_in_read_only: bool,
+    /// Whether the `same.quest` Native Extension is enabled for this turn.
+    pub quest_extension_enabled: bool,
 }
 
 impl std::fmt::Debug for PromptMcpContext {
@@ -69,6 +71,7 @@ impl std::fmt::Debug for PromptMcpContext {
                 "allow_task_reporting_in_read_only",
                 &self.allow_task_reporting_in_read_only,
             )
+            .field("quest_extension_enabled", &self.quest_extension_enabled)
             .finish()
     }
 }
@@ -231,6 +234,7 @@ pub async fn prepare_mcp_delivery(
         task_id: ctx.task_id.clone(),
         attempt_id: ctx.attempt_id.clone(),
         allow_task_reporting_in_read_only: ctx.allow_task_reporting_in_read_only,
+        quest_extension_enabled: ctx.quest_extension_enabled,
     };
     let mut policy = resolve_mcp_policy(&ctx.storage, &scope_ctx)?;
     policy.agent_target = Some(same_mcp::encode_exec_target(target));
@@ -450,6 +454,7 @@ mod tests {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -523,6 +528,7 @@ mod tests {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
@@ -598,6 +604,7 @@ mod tests {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         };
         let ctx_b = PromptMcpContext {
             project_id: Some("proj-b".into()),
@@ -693,5 +700,67 @@ mod tests {
         .unwrap();
         assert_ne!(plan_acp_a.mcp_hash, plan_acp_b.mcp_hash);
         assert_ne!(plan_acp_a.profile_id, plan_acp_b.profile_id);
+    }
+
+    #[tokio::test]
+    async fn quest_extension_toggle_changes_delivery_hash_and_persisted_policy() {
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let ctx_enabled = PromptMcpContext {
+            storage: storage.clone(),
+            db_path: PathBuf::from("/tmp/test.db"),
+            workspace_id: Some("ws1".into()),
+            project_id: Some("proj-a".into()),
+            quest_id: Some("quest-1".into()),
+            native_mcp_enabled: true,
+            allow_project_memory: true,
+            allow_personal_memory_read: false,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            task_id: None,
+            attempt_id: None,
+            allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
+        };
+        let ctx_disabled = PromptMcpContext {
+            quest_extension_enabled: false,
+            ..ctx_enabled.clone()
+        };
+
+        let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
+        let plan_on = prepare_mcp_delivery(
+            &ctx_enabled,
+            &acp,
+            "s1",
+            Path::new("/tmp"),
+            true,
+            &ExecTarget::Host,
+        )
+        .await
+        .unwrap();
+        let plan_off = prepare_mcp_delivery(
+            &ctx_disabled,
+            &acp,
+            "s1",
+            Path::new("/tmp"),
+            true,
+            &ExecTarget::Host,
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(plan_on.mcp_hash, plan_off.mcp_hash);
+        assert_ne!(plan_on.profile_id, plan_off.profile_id);
+        // Memory tools remain enabled even when same.quest is disabled.
+        assert!(plan_off.native_tools_enabled);
+
+        let loaded = storage
+            .get_mcp_profile(plan_off.profile_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let parsed: same_mcp::ResolvedMcpPolicy =
+            serde_json::from_str(&loaded.policy_json).unwrap();
+        assert!(!parsed.native.quest_extension_enabled);
+        assert!(!parsed.native.has_quest_tools());
+        assert!(parsed.native.allow_memory_read);
     }
 }

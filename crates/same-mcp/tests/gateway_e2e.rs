@@ -961,6 +961,7 @@ async fn party_member_read_only_task_reporting_and_authority_boundaries() {
             disable_project_memory: false,
             allow_personal_memory_read: false,
             allow_quest_planning_mutations: false,
+            quest_extension_enabled: true,
         },
     )
     .unwrap();
@@ -1394,4 +1395,362 @@ async fn party_leader_dynamic_runtime_tools_and_autonomy_boundaries_e2e() {
     client.cancel().await.unwrap();
     let _ = h.await;
     gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn quest_extension_disable_hides_and_rejects_live_and_policy_while_memory_stays_ok() {
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let ws = storage.create_workspace("WS-Ext").unwrap();
+    let proj = storage
+        .create_project(&ws.id, "ProjExt", "/tmp/proj-ext", "")
+        .unwrap();
+    let leader = storage
+        .create_session(&proj.id, None, "Leader Ext", "claude", None)
+        .unwrap();
+    let member_sess = storage
+        .create_session(&proj.id, None, "Member Ext", "claude", None)
+        .unwrap();
+    let quest = storage
+        .create_quest_clarifying(&proj.id, "Ext Gate Quest", "Test live MCP gating", "")
+        .unwrap();
+    storage
+        .set_quest_leader_session(&quest.id, &proj.id, &leader.id)
+        .unwrap();
+    let plan = storage
+        .propose_quest_plan(
+            &quest.id,
+            &proj.id,
+            Some(&leader.id),
+            "Plan v1".into(),
+            vec![same_core::PlannedPartyMember {
+                id: "dev-1".into(),
+                name: "Dev 1".into(),
+                role: "developer".into(),
+                description: "Core".into(),
+                provider_id: Some("claude".into()),
+                model: None,
+                skills: vec![],
+                approval_mode: Some(same_core::ApprovalMode::AcceptEdits),
+                constraints: vec![],
+            }],
+            vec![same_core::PlannedTask {
+                id: "t1".into(),
+                title: "Do work".into(),
+                description: "".into(),
+                assigned_member_id: "dev-1".into(),
+                depends_on: vec![],
+                can_run_parallel: true,
+                acceptance_criteria: vec![],
+            }],
+        )
+        .unwrap();
+    storage
+        .approve_quest_plan(&quest.id, &proj.id, &plan.id, plan.revision, None)
+        .unwrap();
+    let (run, _, tasks) = storage
+        .start_quest_run(&quest.id, &proj.id, &plan.id, plan.revision, None, 1, 1)
+        .unwrap();
+    let (task, attempt, _) = storage
+        .claim_task_attempt(
+            &run.id,
+            &tasks[0].id,
+            &member_sess.id,
+            Some("/tmp/proj-ext".into()),
+            None,
+            false,
+        )
+        .unwrap();
+
+    // Part A: Policy constructed with `quest_extension_enabled = false` hides all Quest tools
+    // and rejects calls while `memory_*` remains visible and callable.
+    let disabled_policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader.id.clone()),
+            read_only: false,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            quest_extension_enabled: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gw_disabled = McpGatewayServer::new(
+        "prof-quest-disabled".into(),
+        Some(leader.id.clone()),
+        disabled_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+    let (c_dis, s_dis) = tokio::io::duplex(64 * 1024);
+    let h_dis = tokio::spawn({
+        let gw = gw_disabled.clone();
+        async move {
+            let r = gw.serve(s_dis).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let client_dis = TestClient.serve(c_dis).await.unwrap();
+    let dis_tools: Vec<String> = client_dis
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(dis_tools.contains(&"memory_list".to_string()));
+    assert!(
+        !dis_tools
+            .iter()
+            .any(|n| same_mcp::is_quest_native_tool_name(n)),
+        "expected zero quest tools when policy disables same.quest, got: {dis_tools:?}"
+    );
+    let dis_q_call = client_dis
+        .peer()
+        .call_tool(CallToolRequestParams::new("quest_get"))
+        .await
+        .unwrap();
+    assert_eq!(dis_q_call.is_error, Some(true));
+    let dis_mem_call = client_dis
+        .peer()
+        .call_tool(CallToolRequestParams::new("memory_list"))
+        .await
+        .unwrap();
+    assert_ne!(dis_mem_call.is_error, Some(true));
+    client_dis.cancel().await.unwrap();
+    let _ = h_dis.await;
+    gw_disabled.shutdown().await;
+
+    // Part B: Stale long-running PartyLeader & PartyMember gateways started while `same.quest`
+    // was enabled must immediately hide and reject quest_*/party_*/task_* after live SQLite disable.
+    let leader_policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            quest_extension_enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let member_policy = resolve_mcp_policy(
+        &storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(member_sess.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyMember,
+            task_id: Some(task.id.clone()),
+            attempt_id: Some(attempt.id.clone()),
+            allow_task_reporting_in_read_only: true,
+            quest_extension_enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let gw_leader = McpGatewayServer::new(
+        "prof-live-leader".into(),
+        Some(leader.id.clone()),
+        leader_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+    let gw_member = McpGatewayServer::new(
+        "prof-live-member".into(),
+        Some(member_sess.id.clone()),
+        member_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(storage.clone()),
+        None,
+    );
+
+    let (cl, sl) = tokio::io::duplex(64 * 1024);
+    let hl = tokio::spawn({
+        let gw = gw_leader.clone();
+        async move {
+            let r = gw.serve(sl).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let leader_client = TestClient.serve(cl).await.unwrap();
+
+    let (cm, sm) = tokio::io::duplex(64 * 1024);
+    let hm = tokio::spawn({
+        let gw = gw_member.clone();
+        async move {
+            let r = gw.serve(sm).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let member_client = TestClient.serve(cm).await.unwrap();
+
+    // Initially enabled: both gateways expose their quest/task tools + memory_list and allow calls.
+    let leader_tools_before: Vec<String> = leader_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(leader_tools_before.contains(&"quest_get".to_string()));
+    assert!(leader_tools_before.contains(&"party_get_status".to_string()));
+    assert!(leader_tools_before.contains(&"memory_list".to_string()));
+
+    let member_tools_before: Vec<String> = member_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(member_tools_before.contains(&"task_get".to_string()));
+    assert!(member_tools_before.contains(&"task_complete".to_string()));
+    assert!(member_tools_before.contains(&"memory_list".to_string()));
+
+    assert_ne!(
+        leader_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("quest_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+    assert_ne!(
+        member_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("task_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+
+    // Disable `same.quest` in live SQLite without restarting either gateway.
+    storage
+        .set_extension_enabled(same_core::QUEST_EXTENSION_ID, false)
+        .unwrap();
+
+    // Immediately hidden from tools/list on BOTH already-running gateways (memory_list stays visible).
+    let leader_tools_after: Vec<String> = leader_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(leader_tools_after.contains(&"memory_list".to_string()));
+    assert!(
+        !leader_tools_after
+            .iter()
+            .any(|n| same_mcp::is_quest_native_tool_name(n)),
+        "stale leader gateway must hide quest tools after live DB disable: {leader_tools_after:?}"
+    );
+
+    let member_tools_after: Vec<String> = member_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(member_tools_after.contains(&"memory_list".to_string()));
+    assert!(
+        !member_tools_after
+            .iter()
+            .any(|n| same_mcp::is_quest_native_tool_name(n)),
+        "stale member gateway must hide task tools after live DB disable: {member_tools_after:?}"
+    );
+
+    // Immediately rejected by call_tool on BOTH already-running gateways.
+    for tool in ["quest_get", "party_get_status", "task_create"] {
+        let res = leader_client
+            .peer()
+            .call_tool(CallToolRequestParams::new(tool))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true), "leader {tool} must be rejected");
+    }
+    for tool in ["task_get", "task_report_progress", "task_complete"] {
+        let res = member_client
+            .peer()
+            .call_tool(CallToolRequestParams::new(tool))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true), "member {tool} must be rejected");
+    }
+
+    // Kernel memory_* tools stay unaffected on both gateways.
+    assert_ne!(
+        leader_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("memory_list"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+    assert_ne!(
+        member_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("memory_list"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+
+    // Re-enabling `same.quest` in live SQLite restores visibility and execution.
+    storage
+        .set_extension_enabled(same_core::QUEST_EXTENSION_ID, true)
+        .unwrap();
+    let leader_tools_restored: Vec<String> = leader_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(leader_tools_restored.contains(&"quest_get".to_string()));
+    assert_ne!(
+        leader_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("quest_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+
+    leader_client.cancel().await.unwrap();
+    member_client.cancel().await.unwrap();
+    let _ = hl.await;
+    let _ = hm.await;
+    gw_leader.shutdown().await;
+    gw_member.shutdown().await;
 }

@@ -6,8 +6,8 @@
 
 use crate::lifecycle::UpstreamPool;
 use crate::native::{
-    call_native_tool, is_native_tool_name, list_native_tools, NativeMcpPolicy, NATIVE_SERVER_ID,
-    NATIVE_SERVER_NAME,
+    call_native_tool, is_native_tool_name, is_quest_native_tool_name, list_native_tools,
+    NativeMcpPolicy, NATIVE_SERVER_ID, NATIVE_SERVER_NAME,
 };
 use crate::permissions::{evaluate_tool_permission, ToolDecision};
 use crate::resolver::{decode_exec_target, ResolvedMcpPolicy};
@@ -262,6 +262,39 @@ impl McpGatewayServer {
         self.inner.pool.shutdown_all().await;
     }
 
+    /// Checks the live SQLite `extensions` table for `same.quest` when storage is attached.
+    /// Fails closed (`false`) on any DB query error or worker panic so stale long-running
+    /// `same mcp serve` processes immediately hide Quest tools after disable.
+    async fn is_quest_extension_live_enabled(&self) -> bool {
+        if !self.inner.native.quest_extension_enabled {
+            return false;
+        }
+        let Some(storage) = self.inner.storage.clone() else {
+            return true;
+        };
+        match tokio::task::spawn_blocking(move || {
+            storage.is_extension_enabled(same_core::QUEST_EXTENSION_ID)
+        })
+        .await
+        {
+            Ok(Ok(enabled)) => enabled,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    "Failed to query live '{}' extension state during tools/list; failing closed: {err:#}",
+                    same_core::QUEST_EXTENSION_ID
+                );
+                false
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    "Worker panicked while querying live '{}' extension state; failing closed: {join_err}",
+                    same_core::QUEST_EXTENSION_ID
+                );
+                false
+            }
+        }
+    }
+
     fn record_log(
         &self,
         server_id: &str,
@@ -325,11 +358,15 @@ impl ServerHandler for McpGatewayServer {
                 .values()
                 .any(|ts| ts.elapsed() >= FAILED_DISCOVERY_RETRY_BACKOFF)
         };
-        let (version, all_tools) = if needs_initial || should_retry_failed {
+        let (version, mut all_tools) = if needs_initial || should_retry_failed {
             self.refresh_tools().await
         } else {
             self.inner.cached_tools.read().await.clone()
         };
+
+        if !self.is_quest_extension_live_enabled().await {
+            all_tools.retain(|tool| !is_quest_native_tool_name(tool.name.as_ref()));
+        }
 
         let offset: usize = match request.and_then(|p| p.cursor) {
             None => 0,

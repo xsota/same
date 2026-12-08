@@ -5981,6 +5981,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
+                quest_extension_enabled: true,
             }),
         });
         if let Err(err) = start_res {

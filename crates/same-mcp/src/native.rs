@@ -81,6 +81,12 @@ pub struct NativeMcpPolicy {
     /// strictly on their own active task attempt.
     #[serde(default)]
     pub allow_task_reporting_in_read_only: bool,
+    /// Whether the `same.quest` Native Extension is enabled in this policy snapshot.
+    /// Defaults to `true` for backward compatibility with older persisted snapshots;
+    /// `McpGatewayServer` also checks the live SQLite `extensions` table on every
+    /// `tools/list` and `quest_*`/`party_*`/`task_*` call.
+    #[serde(default = "default_true")]
+    pub quest_extension_enabled: bool,
 }
 
 impl Default for NativeMcpPolicy {
@@ -99,6 +105,7 @@ impl Default for NativeMcpPolicy {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         }
     }
 }
@@ -114,7 +121,8 @@ impl NativeMcpPolicy {
     }
 
     pub fn has_quest_tools(&self) -> bool {
-        self.role == NativeMcpRole::PartyLeader
+        self.quest_extension_enabled
+            && self.role == NativeMcpRole::PartyLeader
             && self.project_id.is_some()
             && self.quest_id.is_some()
             && self.session_id.is_some()
@@ -125,7 +133,8 @@ impl NativeMcpPolicy {
     }
 
     pub fn has_task_tools(&self) -> bool {
-        self.role == NativeMcpRole::PartyMember
+        self.quest_extension_enabled
+            && self.role == NativeMcpRole::PartyMember
             && self.project_id.is_some()
             && self.quest_id.is_some()
             && self.session_id.is_some()
@@ -149,15 +158,12 @@ impl NativeMcpPolicy {
     }
 }
 
-pub fn is_native_tool_name(name: &str) -> bool {
+/// Returns true if `name` is one of the 15 `same.quest` Native MCP tools
+/// (`quest_*`, `party_*`, `task_*`). Kernel `memory_*` tools return false.
+pub fn is_quest_native_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "memory_list"
-            | "memory_search"
-            | "memory_get"
-            | "memory_propose"
-            | "memory_update_propose"
-            | "quest_get"
+        "quest_get"
             | "quest_update_objective"
             | "quest_propose_plan"
             | "quest_request_input"
@@ -173,6 +179,13 @@ pub fn is_native_tool_name(name: &str) -> bool {
             | "task_complete"
             | "task_report_blocked"
     )
+}
+
+pub fn is_native_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "memory_list" | "memory_search" | "memory_get" | "memory_propose" | "memory_update_propose"
+    ) || is_quest_native_tool_name(name)
 }
 
 fn make_tool(name: &str, description: &str, input_schema: Value) -> Tool {
@@ -822,6 +835,13 @@ pub async fn call_native_tool(
         let msg = "SAME Native MCP tools are disabled for this profile".to_string();
         return (err_text(&msg), "denied", Some(msg));
     }
+    if is_quest_native_tool_name(tool_name) && !policy.quest_extension_enabled {
+        let msg = format!(
+            "Native MCP tool '{tool_name}' is unavailable because the '{}' extension is disabled",
+            same_core::QUEST_EXTENSION_ID
+        );
+        return (err_text(&msg), "denied", Some(msg));
+    }
     let Some(storage) = storage else {
         let msg = "SAME storage is unavailable in this Gateway instance".to_string();
         return (err_text(&msg), "error", Some(msg));
@@ -852,6 +872,38 @@ fn execute_native_tool_blocking(
     read_only: bool,
     storage: &Storage,
 ) -> (CallToolResult, &'static str, Option<String>) {
+    if is_quest_native_tool_name(tool_name) {
+        if !policy.quest_extension_enabled {
+            let msg = format!(
+                "Native MCP tool '{tool_name}' is unavailable because the '{}' extension is disabled",
+                same_core::QUEST_EXTENSION_ID
+            );
+            return (err_text(&msg), "denied", Some(msg));
+        }
+        match storage.is_extension_enabled(same_core::QUEST_EXTENSION_ID) {
+            Ok(true) => {}
+            Ok(false) => {
+                let msg = format!(
+                    "Native MCP tool '{tool_name}' is unavailable because the '{}' extension is disabled",
+                    same_core::QUEST_EXTENSION_ID
+                );
+                return (err_text(&msg), "denied", Some(msg));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    tool = %tool_name,
+                    "Failed to query live '{}' extension state; failing closed: {err:#}",
+                    same_core::QUEST_EXTENSION_ID
+                );
+                let msg = format!(
+                    "Native MCP tool '{tool_name}' denied: failed to verify '{}' extension state",
+                    same_core::QUEST_EXTENSION_ID
+                );
+                return (err_text(&msg), "denied", Some(msg));
+            }
+        }
+    }
+
     match tool_name {
         "memory_list" => {
             if !policy.allow_memory_read {
@@ -2842,6 +2894,7 @@ mod tests {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         }
     }
 
@@ -3733,5 +3786,179 @@ mod tests {
             QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[], true);
         assert!(ro_guidance.contains("party_get_status"));
         assert!(ro_guidance.contains("Read Only"));
+    }
+
+    #[test]
+    fn quest_extension_disabled_policy_and_live_db_gating() {
+        const ALL_QUEST_TOOLS: [&str; 15] = [
+            "quest_get",
+            "quest_update_objective",
+            "quest_propose_plan",
+            "quest_request_input",
+            "quest_submit_evaluation",
+            "party_get_status",
+            "task_create",
+            "task_update",
+            "task_cancel",
+            "party_send_message",
+            "party_propose_member",
+            "task_get",
+            "task_report_progress",
+            "task_complete",
+            "task_report_blocked",
+        ];
+        const MEMORY_TOOLS: [&str; 5] = [
+            "memory_list",
+            "memory_search",
+            "memory_get",
+            "memory_propose",
+            "memory_update_propose",
+        ];
+
+        for name in ALL_QUEST_TOOLS {
+            assert!(
+                is_quest_native_tool_name(name),
+                "expected {name} to be quest tool"
+            );
+            assert!(
+                is_native_tool_name(name),
+                "expected {name} to be native tool"
+            );
+        }
+        for name in MEMORY_TOOLS {
+            assert!(
+                !is_quest_native_tool_name(name),
+                "{name} must not be quest tool"
+            );
+            assert!(
+                is_native_tool_name(name),
+                "expected {name} to be native tool"
+            );
+        }
+
+        // Backward compatibility: legacy JSON snapshot without `quest_extension_enabled` defaults to true.
+        let legacy_json = json!({
+            "enabled": true,
+            "project_id": "p1",
+            "quest_id": "q1",
+            "session_id": "s1",
+            "role": "party_leader"
+        });
+        let legacy_pol: NativeMcpPolicy = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy_pol.quest_extension_enabled);
+        assert!(legacy_pol.has_quest_tools());
+
+        let fx = setup_running_quest();
+
+        // 1. Policy-level denial: `quest_extension_enabled = false` hides all Quest/Task tools and denies calls,
+        //    even if role/quest_id/task_id/attempt_id are still populated on the policy struct.
+        let mut leader_disabled = leader_policy(&fx.project_id, &fx.quest_id, &fx.leader_id, true);
+        leader_disabled.quest_extension_enabled = false;
+        assert!(!leader_disabled.has_quest_tools());
+        assert!(!leader_disabled.can_mutate_quest(false));
+        assert!(leader_disabled.has_any_tools(false)); // memory_* still available
+
+        let leader_disabled_names: Vec<String> = list_native_tools(&leader_disabled, false)
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for name in ALL_QUEST_TOOLS {
+            assert!(
+                !leader_disabled_names.contains(&name.to_string()),
+                "{name} must be hidden when quest_extension_enabled=false"
+            );
+            let (res, status, _) = execute_native_tool_blocking(
+                name,
+                &Map::new(),
+                &leader_disabled,
+                false,
+                &fx.storage,
+            );
+            assert_eq!(res.is_error, Some(true), "{name} must error when disabled");
+            assert_eq!(status, "denied", "{name} must be denied when disabled");
+        }
+        assert!(leader_disabled_names.contains(&"memory_list".to_string()));
+        let (mem_res, mem_status, _) = execute_native_tool_blocking(
+            "memory_list",
+            &Map::new(),
+            &leader_disabled,
+            false,
+            &fx.storage,
+        );
+        assert_ne!(mem_res.is_error, Some(true));
+        assert_eq!(mem_status, "ok");
+
+        let member_disabled = NativeMcpPolicy {
+            enabled: true,
+            project_id: Some(fx.project_id.clone()),
+            quest_id: Some(fx.quest_id.clone()),
+            session_id: Some(fx.leader_id.clone()),
+            role: NativeMcpRole::PartyMember,
+            task_id: Some(fx.t1_id.clone()),
+            attempt_id: Some("att-1".into()),
+            allow_task_reporting_in_read_only: true,
+            allow_memory_read: true,
+            quest_extension_enabled: false,
+            ..Default::default()
+        };
+        assert!(!member_disabled.has_task_tools());
+        assert!(!member_disabled.can_report_task(true));
+        let member_disabled_names: Vec<String> = list_native_tools(&member_disabled, false)
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for name in ALL_QUEST_TOOLS {
+            assert!(!member_disabled_names.contains(&name.to_string()));
+        }
+        assert!(member_disabled_names.contains(&"memory_list".to_string()));
+
+        // 2. Live SQLite DB denial: policy snapshot has `quest_extension_enabled = true` (stale snapshot),
+        //    but SQLite `extensions` has `same.quest` disabled.
+        let stale_enabled_pol = leader_policy(&fx.project_id, &fx.quest_id, &fx.leader_id, true);
+        fx.storage
+            .set_extension_enabled(same_core::QUEST_EXTENSION_ID, false)
+            .unwrap();
+        for name in ALL_QUEST_TOOLS {
+            let (res, status, _) = execute_native_tool_blocking(
+                name,
+                &Map::new(),
+                &stale_enabled_pol,
+                false,
+                &fx.storage,
+            );
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "{name} must error when live DB disables same.quest"
+            );
+            assert_eq!(
+                status, "denied",
+                "{name} must be denied when live DB disables same.quest"
+            );
+        }
+        // memory_list remains unaffected while same.quest is disabled in live DB.
+        let (mem_res2, mem_status2, _) = execute_native_tool_blocking(
+            "memory_list",
+            &Map::new(),
+            &stale_enabled_pol,
+            false,
+            &fx.storage,
+        );
+        assert_ne!(mem_res2.is_error, Some(true));
+        assert_eq!(mem_status2, "ok");
+
+        // Re-enabling in live DB restores quest_get / party_get_status.
+        fx.storage
+            .set_extension_enabled(same_core::QUEST_EXTENSION_ID, true)
+            .unwrap();
+        let (q_res, q_status, _) = execute_native_tool_blocking(
+            "quest_get",
+            &Map::new(),
+            &stale_enabled_pol,
+            false,
+            &fx.storage,
+        );
+        assert_ne!(q_res.is_error, Some(true));
+        assert_eq!(q_status, "ok");
     }
 }
