@@ -1051,6 +1051,14 @@ impl SameAppView {
         let scratch_dir = paths.data_dir.join("scratch");
         std::fs::create_dir_all(&scratch_dir)?;
         let scratch = storage.ensure_scratch_project(&workspace.id, &scratch_dir)?;
+        // Copies left by a promotion that SAME quit during (none can be in
+        // flight yet): they belong to no Quest, so reclaim the space.
+        let abandoned = scratch_dir.join(".promoting");
+        if abandoned.is_dir() {
+            std::thread::spawn(move || {
+                let _ = std::fs::remove_dir_all(&abandoned);
+            });
+        }
         let mut projects = storage.list_projects(&workspace.id)?;
 
         // Without an explicit folder (`same <dir>`), start in the most recent

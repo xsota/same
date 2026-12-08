@@ -980,7 +980,13 @@ impl SameAppView {
                 let Some(quest) =
                     view.create_promoted_quest(&pid, &title, &initial_request, &context_summary)
                 else {
-                    let _ = std::fs::remove_dir_all(&staging);
+                    // A large copy takes a while to delete: not on the UI thread.
+                    let staging = staging.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = std::fs::remove_dir_all(&staging);
+                        })
+                        .detach();
                     cx.notify();
                     return;
                 };
@@ -990,7 +996,13 @@ impl SameAppView {
                     .map_or(Ok(()), std::fs::create_dir_all)
                     .and_then(|_| std::fs::rename(&staging, &quest_dir));
                 if let Err(e) = moved {
-                    let _ = std::fs::remove_dir_all(&staging);
+                    // A large copy takes a while to delete: not on the UI thread.
+                    let staging = staging.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = std::fs::remove_dir_all(&staging);
+                        })
+                        .detach();
                     let undone = view.storage.delete_quest(&quest.id).is_ok();
                     view.note(
                         NoteKind::Error,
