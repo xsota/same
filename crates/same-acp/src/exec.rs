@@ -442,6 +442,13 @@ impl ConsoleScript {
     }
 }
 
+/// `script` run with `PATH` set to `path` first, for `sh -lc`: the
+/// assignment runs after the login profile, so it wins over any PATH the
+/// profile sets while the profile's other exports stay.
+fn with_path_after_profile(path: &str, script: &str) -> String {
+    format!("PATH={}; export PATH; {script}", sh_quote(path))
+}
+
 /// Quotes `s` as one POSIX shell word.
 pub fn sh_quote(s: &str) -> String {
     if !s.is_empty()
@@ -515,18 +522,21 @@ pub async fn build_console_command(
         ExecTarget::Host => {
             let mut cmd = Command::new("sh");
             cmd.current_dir(cwd);
-            // `sh -l` skips interactive setup such as nvm (and its profile
-            // could reset PATH), so prefer the PATH the provider checks use.
-            match host_login_path().await {
+            // A login shell keeps the profile's exports (proxy, certificates,
+            // registries), but `sh -l` skips interactive setup such as nvm
+            // and its profile may reset PATH: set the PATH the provider
+            // checks use after the profile has run.
+            let script_text = match host_login_path().await {
                 Some(login_path) => {
                     let inherited = std::env::var("PATH").unwrap_or_default();
-                    cmd.env("PATH", merge_unix_paths(&inherited, &login_path))
-                        .args(["-c", &script.unix]);
+                    with_path_after_profile(
+                        &merge_unix_paths(&inherited, &login_path),
+                        &script.unix,
+                    )
                 }
-                None => {
-                    cmd.args(["-lc", &script.unix]);
-                }
-            }
+                None => script.unix.clone(),
+            };
+            cmd.args(["-lc", &script_text]);
             cmd
         }
     }
@@ -859,6 +869,12 @@ mod tests {
         assert!(!forwardable("PATH"));
         assert!(!forwardable("WSL_DISTRO_NAME"));
         assert!(!forwardable("BASH_FUNC_x%%"));
+    }
+
+    #[test]
+    fn path_is_set_after_the_login_profile() {
+        let cmd = with_path_after_profile("/a b:/usr/bin", "npm i -g x");
+        assert_eq!(cmd, "PATH='/a b:/usr/bin'; export PATH; npm i -g x");
     }
 
     #[test]
