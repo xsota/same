@@ -240,8 +240,14 @@ impl SameAppView {
     }
 
     pub(super) fn reload_archived_items(&mut self) {
+        let quest_enabled = self.is_quest_enabled();
         match self.storage.list_archived() {
-            Ok(items) => self.archived_items = items,
+            Ok(items) => {
+                self.archived_items = items
+                    .into_iter()
+                    .filter(|item| quest_enabled || item.kind != ArchivedKind::Quest)
+                    .collect();
+            }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
         }
     }

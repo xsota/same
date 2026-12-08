@@ -501,6 +501,9 @@ impl SameAppView {
 
     /// Centered confirmation dialog for deleting a Quest.
     pub(super) fn render_quest_delete_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_quest_enabled() {
+            return None;
+        }
         let qid = self.pending_quest_delete.clone()?;
         let theme = cx.theme().clone();
         let lang = self.config.language;
@@ -635,14 +638,18 @@ impl SameAppView {
     pub(super) fn render_sidebar_collapsed(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
-        let digests = self.project_digests(self.selected_project_id.as_deref());
-        let rows = self.render_grouped_quest_rows(
-            QuestRowSurface::Sidebar,
-            &digests,
-            self.selected_quest_filter.as_deref(),
-            true,
-            cx,
-        );
+        let rows = if self.is_quest_enabled() {
+            let digests = self.project_digests(self.selected_project_id.as_deref());
+            self.render_grouped_quest_rows(
+                QuestRowSurface::Sidebar,
+                &digests,
+                self.selected_quest_filter.as_deref(),
+                true,
+                cx,
+            )
+        } else {
+            Vec::new()
+        };
         div()
             .v_flex()
             .w(px(RAIL_COLLAPSED_WIDTH))

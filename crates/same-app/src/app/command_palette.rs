@@ -32,8 +32,9 @@ pub(super) struct PaletteEntry {
 }
 
 /// What the palette needs to know about the app (plain data, testable).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct PaletteContext {
+    pub quest_enabled: bool,
     pub on_board: bool,
     /// Title of the Quest run-control commands target.
     pub quest_title: Option<String>,
@@ -42,6 +43,20 @@ pub(super) struct PaletteContext {
     pub quest_busy: bool,
     pub plan_pending: bool,
     pub inbox_count: usize,
+}
+
+impl Default for PaletteContext {
+    fn default() -> Self {
+        Self {
+            quest_enabled: true,
+            on_board: false,
+            quest_title: None,
+            primary: None,
+            quest_busy: false,
+            plan_pending: false,
+            inbox_count: 0,
+        }
+    }
 }
 
 /// Every command available in `ctx`, in display order.
@@ -64,54 +79,58 @@ pub(super) fn palette_entries(ctx: &PaletteContext, lang: Language) -> Vec<Palet
         },
         true,
     );
-    if ctx.on_board {
-        push(
-            PaletteCommand::BackToChat,
-            t(lang, "チャットへ戻る", "Back to chat").into(),
-            "Esc".into(),
-            true,
-        );
-    } else {
-        push(
-            PaletteCommand::OpenBoard,
-            t(lang, "クエストボードを開く", "Open Quest Board").into(),
-            String::new(),
-            true,
-        );
-    }
-    let quest = ctx.quest_title.clone().unwrap_or_default();
-    if let Some(action) = ctx.primary {
-        let enabled = match action {
-            QuestPrimaryAction::Start | QuestPrimaryAction::ReviewClear => !ctx.quest_busy,
-            QuestPrimaryAction::Pausing => false,
-            QuestPrimaryAction::Pause | QuestPrimaryAction::Resume => true,
-        };
-        let label = match action {
-            QuestPrimaryAction::ReviewClear => t(lang, "完了確認を開く…", "Review Quest Clear…"),
-            other => other.label(lang),
-        };
-        push(
-            PaletteCommand::QuestPrimary(action),
-            format!("{}: {label}", t(lang, "クエスト", "Quest")),
-            quest.clone(),
-            enabled,
-        );
-    }
-    if ctx.plan_pending {
-        push(
-            PaletteCommand::ReviewPlan,
-            t(lang, "計画を確認して承認…", "Review & approve plan…").into(),
-            quest.clone(),
-            true,
-        );
-    }
-    for tab in QuestBoardTab::ALL {
-        push(
-            PaletteCommand::BoardTab(tab),
-            format!("{}: {}", t(lang, "ボード", "Board"), tab.label(lang)),
-            String::new(),
-            true,
-        );
+    if ctx.quest_enabled {
+        if ctx.on_board {
+            push(
+                PaletteCommand::BackToChat,
+                t(lang, "チャットへ戻る", "Back to chat").into(),
+                "Esc".into(),
+                true,
+            );
+        } else {
+            push(
+                PaletteCommand::OpenBoard,
+                t(lang, "クエストボードを開く", "Open Quest Board").into(),
+                String::new(),
+                true,
+            );
+        }
+        let quest = ctx.quest_title.clone().unwrap_or_default();
+        if let Some(action) = ctx.primary {
+            let enabled = match action {
+                QuestPrimaryAction::Start | QuestPrimaryAction::ReviewClear => !ctx.quest_busy,
+                QuestPrimaryAction::Pausing => false,
+                QuestPrimaryAction::Pause | QuestPrimaryAction::Resume => true,
+            };
+            let label = match action {
+                QuestPrimaryAction::ReviewClear => {
+                    t(lang, "完了確認を開く…", "Review Quest Clear…")
+                }
+                other => other.label(lang),
+            };
+            push(
+                PaletteCommand::QuestPrimary(action),
+                format!("{}: {label}", t(lang, "クエスト", "Quest")),
+                quest.clone(),
+                enabled,
+            );
+        }
+        if ctx.plan_pending {
+            push(
+                PaletteCommand::ReviewPlan,
+                t(lang, "計画を確認して承認…", "Review & approve plan…").into(),
+                quest.clone(),
+                true,
+            );
+        }
+        for tab in QuestBoardTab::ALL {
+            push(
+                PaletteCommand::BoardTab(tab),
+                format!("{}: {}", t(lang, "ボード", "Board"), tab.label(lang)),
+                String::new(),
+                true,
+            );
+        }
     }
     push(
         PaletteCommand::NewSession,
@@ -134,6 +153,7 @@ pub(super) fn palette_entries(ctx: &PaletteContext, lang: Language) -> Vec<Palet
     for section in [
         SettingsSection::General,
         SettingsSection::Memory,
+        SettingsSection::Extensions,
         SettingsSection::Usage,
         SettingsSection::Providers,
     ] {
@@ -203,6 +223,19 @@ impl SameAppView {
     /// chat's active Quest.
     fn palette_context(&self, cx: &App) -> (PaletteContext, Option<(Quest, Option<String>)>) {
         let _ = cx;
+        let quest_enabled = self.is_quest_enabled();
+        if !quest_enabled {
+            let ctx = PaletteContext {
+                quest_enabled: false,
+                on_board: false,
+                quest_title: None,
+                primary: None,
+                quest_busy: false,
+                plan_pending: false,
+                inbox_count: global_inbox::actionable_count(&self.collect_inbox_items()),
+            };
+            return (ctx, None);
+        }
         let (quest, run) = if self.active_view == MainView::QuestBoard {
             (
                 self.quest_board_selected_quest().cloned(),
@@ -225,6 +258,7 @@ impl SameAppView {
                 .is_some_and(|d| d.priority.has_pending_plan_approval)
         });
         let ctx = PaletteContext {
+            quest_enabled: true,
             on_board: self.active_view == MainView::QuestBoard,
             quest_title: quest.as_ref().map(|q| q.title.clone()),
             primary: quest
@@ -294,6 +328,9 @@ impl SameAppView {
         match command {
             PaletteCommand::OpenInbox => self.toggle_global_inbox(window, cx),
             PaletteCommand::OpenBoard => {
+                if !self.is_quest_enabled() {
+                    return;
+                }
                 let qid = self
                     .current_session()
                     .and_then(|s| s.quest_id.clone())
@@ -308,6 +345,9 @@ impl SameAppView {
                 }
             }
             PaletteCommand::BoardTab(tab) => {
+                if !self.is_quest_enabled() {
+                    return;
+                }
                 if self.active_view == MainView::QuestBoard {
                     self.quest_board_ui.active_tab = tab;
                     self.quest_board_ui.overlay = quest_board::QuestBoardOverlay::None;
@@ -320,6 +360,9 @@ impl SameAppView {
                 }
             }
             PaletteCommand::QuestPrimary(action) => {
+                if !self.is_quest_enabled() {
+                    return;
+                }
                 let Some((quest, run_id)) = target else {
                     return;
                 };
@@ -339,6 +382,9 @@ impl SameAppView {
                 }
             }
             PaletteCommand::ReviewPlan => {
+                if !self.is_quest_enabled() {
+                    return;
+                }
                 if let Some((quest, _)) = target {
                     self.open_quest_board_in(&quest.project_id, &quest.id);
                     self.open_plan_review(&quest.id);
@@ -557,6 +603,7 @@ mod tests {
     #[test]
     fn palette_offers_board_tabs_inbox_and_run_control() {
         let ctx = PaletteContext {
+            quest_enabled: true,
             on_board: false,
             quest_title: Some("Q".into()),
             primary: Some(QuestPrimaryAction::Start),
@@ -625,5 +672,34 @@ mod tests {
         );
         assert_eq!(filter_palette(entries.clone(), "  ").len(), entries.len());
         assert!(filter_palette(entries, "zzz-nothing").is_empty());
+    }
+
+    #[test]
+    fn palette_hides_quest_commands_when_quest_extension_disabled() {
+        let ctx = PaletteContext {
+            quest_enabled: false,
+            on_board: true,
+            quest_title: Some("Q".into()),
+            primary: Some(QuestPrimaryAction::Start),
+            quest_busy: false,
+            plan_pending: true,
+            inbox_count: 1,
+        };
+        let entries = palette_entries(&ctx, Language::En);
+        let has = |c: PaletteCommand| entries.iter().any(|e| e.command == c);
+        assert!(!has(PaletteCommand::OpenBoard));
+        assert!(!has(PaletteCommand::BackToChat));
+        assert!(!has(PaletteCommand::ReviewPlan));
+        assert!(!has(PaletteCommand::QuestPrimary(
+            QuestPrimaryAction::Start
+        )));
+        for tab in QuestBoardTab::ALL {
+            assert!(!has(PaletteCommand::BoardTab(tab)));
+        }
+        assert!(has(PaletteCommand::OpenInbox));
+        assert!(has(PaletteCommand::NewSession));
+        assert!(has(PaletteCommand::OpenSettings(
+            SettingsSection::Extensions
+        )));
     }
 }
