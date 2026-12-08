@@ -530,9 +530,18 @@ pub async fn build_console_command(
                     cmd.env("PATH", merge_unix_paths(&inherited, &login.path))
                         .args(["-c", &script.unix]);
                 }
-                None => {
-                    cmd.args(["-lc", &script.unix]);
-                }
+                // `env -0` failed but the PATH probe may still work: keep
+                // at least the PATH the provider checks use.
+                None => match host_login_path().await {
+                    Some(login_path) => {
+                        let inherited = std::env::var("PATH").unwrap_or_default();
+                        cmd.env("PATH", merge_unix_paths(&inherited, &login_path))
+                            .args(["-c", &script.unix]);
+                    }
+                    None => {
+                        cmd.args(["-lc", &script.unix]);
+                    }
+                },
             }
             cmd
         }
