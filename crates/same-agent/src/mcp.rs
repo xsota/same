@@ -413,11 +413,22 @@ mod tests {
     fn mock_codex_provider(json_payload: &str) -> ProviderConfig {
         #[cfg(windows)]
         {
-            test_provider(
+            let mut provider = test_provider(
                 ProviderKind::CodexCli,
                 "cmd.exe",
-                vec!["/C".into(), format!("echo {json_payload}& rem")],
-            )
+                vec![
+                    "/V:ON".into(),
+                    "/C".into(),
+                    "echo".into(),
+                    "!SAME_MOCK_CODEX_JSON!".into(),
+                    "&".into(),
+                    "rem".into(),
+                ],
+            );
+            provider
+                .env
+                .insert("SAME_MOCK_CODEX_JSON".into(), json_payload.into());
+            provider
         }
         #[cfg(not(windows))]
         {
@@ -436,9 +447,10 @@ mod tests {
     #[tokio::test]
     async fn read_only_with_zero_servers_locks_down_claude_and_codex() {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let tmp = std::env::temp_dir();
         let ctx = PromptMcpContext {
             storage,
-            db_path: PathBuf::from("/tmp/test.db"),
+            db_path: tmp.join("test.db"),
             workspace_id: None,
             project_id: None,
             quest_id: None,
@@ -457,7 +469,7 @@ mod tests {
             &ctx,
             &claude,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             true,
             &ExecTarget::Host,
         )
@@ -474,7 +486,7 @@ mod tests {
             &ctx,
             &codex_mock,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             true,
             &ExecTarget::Host,
         )
@@ -495,7 +507,7 @@ mod tests {
             &ctx,
             &codex_broken,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             true,
             &ExecTarget::Host,
         )
@@ -509,9 +521,10 @@ mod tests {
         let srv = McpServerConfig::new_stdio("github", "npx", vec!["gh".into()]);
         storage.upsert_mcp_server(&srv).unwrap();
 
+        let tmp = std::env::temp_dir();
         let ctx = PromptMcpContext {
             storage: storage.clone(),
-            db_path: PathBuf::from("/tmp/test.db"),
+            db_path: tmp.join("test.db"),
             workspace_id: None,
             project_id: None,
             quest_id: None,
@@ -530,7 +543,7 @@ mod tests {
             &ctx,
             &claude,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             false,
             &ExecTarget::Host,
         )
@@ -548,7 +561,7 @@ mod tests {
             &ctx,
             &codex,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             false,
             &ExecTarget::Host,
         )
@@ -562,7 +575,7 @@ mod tests {
             &ctx,
             &acp,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             false,
             &ExecTarget::Host,
         )
@@ -582,11 +595,12 @@ mod tests {
     #[tokio::test]
     async fn native_mcp_delivers_for_claude_codex_acp_and_invalidates_on_project_switch() {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let tmp = std::env::temp_dir();
 
         // Zero external MCP servers, Native MCP enabled for Project A.
         let ctx_a = PromptMcpContext {
             storage: storage.clone(),
-            db_path: PathBuf::from("/tmp/test.db"),
+            db_path: tmp.join("test.db"),
             workspace_id: Some("ws1".into()),
             project_id: Some("proj-a".into()),
             quest_id: None,
@@ -612,7 +626,7 @@ mod tests {
             &ctx_a,
             &claude,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             false,
             &ExecTarget::Host,
         )
@@ -639,7 +653,7 @@ mod tests {
             &ctx_a,
             &claude,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             true,
             &ExecTarget::Host,
         )
@@ -653,7 +667,7 @@ mod tests {
             &ctx_a,
             &codex,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             false,
             &ExecTarget::Host,
         )
@@ -669,7 +683,7 @@ mod tests {
             &ctx_a,
             &acp,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             false,
             &ExecTarget::Host,
         )
@@ -685,7 +699,7 @@ mod tests {
             &ctx_b,
             &acp,
             "s1",
-            Path::new("/tmp"),
+            &tmp,
             false,
             &ExecTarget::Host,
         )
