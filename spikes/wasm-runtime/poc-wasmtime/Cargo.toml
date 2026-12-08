@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "poc-wasmtime"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["trimmed"]
+trimmed = ["wasmtime/std", "wasmtime/runtime", "wasmtime/cranelift", "wasmtime/component-model", "wasmtime/anyhow", "wasmtime/wat"]
+full-default = ["wasmtime/default"]
+
+[dependencies]
+anyhow = "1.0"
+wasmtime = { version = "51.0.1", default-features = false }
+wat = "1.264.0"
