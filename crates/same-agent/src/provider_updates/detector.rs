@@ -665,7 +665,9 @@ mod tests {
         assert!(before.matches(&after));
     }
 
-    #[cfg(unix)]
+    // A 40-hop symlink chain matches Linux's SYMLOOP_MAX; macOS caps symlink
+    // traversal at MAXSYMLINKS (32), so `Path::exists()` returns ELOOP there.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn executable_identity_includes_final_target_at_symlink_limit() {
         use std::os::unix::fs::symlink;
