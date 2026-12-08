@@ -526,8 +526,11 @@ pub async fn build_console_command(
                     for (k, v) in &login.vars {
                         cmd.env(k, v);
                     }
+                    // The PATH snapshot the provider checks resolved the CLI
+                    // with, so setup finds the same one.
+                    let login_path = host_login_path().await.unwrap_or(login.path);
                     let inherited = std::env::var("PATH").unwrap_or_default();
-                    cmd.env("PATH", merge_unix_paths(&inherited, &login.path))
+                    cmd.env("PATH", merge_unix_paths(&inherited, &login_path))
                         .args(["-c", &script.unix]);
                 }
                 // `env -0` failed but the PATH probe may still work: keep
