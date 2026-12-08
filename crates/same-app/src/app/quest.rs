@@ -954,6 +954,13 @@ impl SameAppView {
                                 if view.selected_project_id.as_deref() != Some(pid.as_str()) {
                                     view.select_project(pid.clone(), window, cx);
                                 }
+                                // And to the promoted chat, whose agent, model
+                                // and effort the Party Leader takes over.
+                                if view.selected_session_id.as_deref() != Some(session_id.as_str())
+                                    && view.sessions.iter().any(|s| s.id == session_id)
+                                {
+                                    view.select_session(session_id.clone(), window, cx);
+                                }
                                 view.finish_session_promotion(
                                     &pid,
                                     quest,
