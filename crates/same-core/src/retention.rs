@@ -130,12 +130,15 @@ impl Storage {
     /// Archives items idle for `archive_after` days as of `now` (`None`
     /// archives nothing). `protected` are session ids the app is using (selected,
     /// running, waiting for the user); neither they nor their Quests are
-    /// touched.
+    /// touched. When `include_quests` is `false` (e.g. while `same.quest` is
+    /// disabled), Quests and Quest-linked sessions are skipped while standalone
+    /// sessions continue to be archived normally.
     pub fn apply_retention(
         &self,
         now: DateTime<Utc>,
         archive_after: Option<u32>,
         protected: &[String],
+        include_quests: bool,
     ) -> Result<RetentionReport> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -151,47 +154,50 @@ impl Storage {
                 "UPDATE sessions SET archived_at = ?1 WHERE archived = 1 AND archived_at IS NULL",
                 params![now_s],
             )?;
-            tx.execute(
-                "UPDATE quests SET archived_at = ?1 WHERE archived = 1 AND archived_at IS NULL",
-                params![now_s],
-            )?;
 
-            let quests = collect_ids(
-                &tx,
-                &format!(
-                    "SELECT q.id FROM quests q
-                     WHERE q.archived = 0 AND q.pinned = 0
-                       AND q.status IN ({FINISHED_QUEST_STATES})
-                       AND q.updated_at < ?
-                       AND NOT {QUEST_EXECUTING}
-                       AND NOT EXISTS (
-                         SELECT 1 FROM sessions s WHERE s.quest_id = q.id
-                           AND (s.updated_at >= ? OR s.pinned = 1 OR s.id IN ({prot_in})
-                                OR s.status IN ({ACTIVE_SESSION_STATES})))"
-                ),
-                params_from_iter(
-                    [cutoff.clone(), cutoff.clone()]
-                        .into_iter()
-                        .chain(prot.iter().cloned()),
-                ),
-            )?;
-            for id in &quests {
-                report.newly_archived_session_ids.extend(collect_ids(
+            if include_quests {
+                tx.execute(
+                    "UPDATE quests SET archived_at = ?1 WHERE archived = 1 AND archived_at IS NULL",
+                    params![now_s],
+                )?;
+
+                let quests = collect_ids(
                     &tx,
-                    "SELECT id FROM sessions WHERE quest_id = ?1 AND archived = 0",
-                    params![id],
-                )?);
-                tx.execute(
-                    "UPDATE quests SET archived = 1, archived_at = ?2 WHERE id = ?1",
-                    params![id, now_s],
+                    &format!(
+                        "SELECT q.id FROM quests q
+                         WHERE q.archived = 0 AND q.pinned = 0
+                           AND q.status IN ({FINISHED_QUEST_STATES})
+                           AND q.updated_at < ?
+                           AND NOT {QUEST_EXECUTING}
+                           AND NOT EXISTS (
+                             SELECT 1 FROM sessions s WHERE s.quest_id = q.id
+                               AND (s.updated_at >= ? OR s.pinned = 1 OR s.id IN ({prot_in})
+                                    OR s.status IN ({ACTIVE_SESSION_STATES})))"
+                    ),
+                    params_from_iter(
+                        [cutoff.clone(), cutoff.clone()]
+                            .into_iter()
+                            .chain(prot.iter().cloned()),
+                    ),
                 )?;
-                tx.execute(
-                    "UPDATE sessions SET archived = 1, archived_at = ?2
-                     WHERE quest_id = ?1 AND archived = 0",
-                    params![id, now_s],
-                )?;
+                for id in &quests {
+                    report.newly_archived_session_ids.extend(collect_ids(
+                        &tx,
+                        "SELECT id FROM sessions WHERE quest_id = ?1 AND archived = 0",
+                        params![id],
+                    )?);
+                    tx.execute(
+                        "UPDATE quests SET archived = 1, archived_at = ?2 WHERE id = ?1",
+                        params![id, now_s],
+                    )?;
+                    tx.execute(
+                        "UPDATE sessions SET archived = 1, archived_at = ?2
+                         WHERE quest_id = ?1 AND archived = 0",
+                        params![id, now_s],
+                    )?;
+                }
+                report.archived_quests = quests.len();
             }
-            report.archived_quests = quests.len();
 
             let sessions = collect_ids(
                 &tx,
@@ -546,7 +552,7 @@ mod tests {
         fn sweep(&self, at: DateTime<Utc>, protected: &[&str]) -> RetentionReport {
             let protected: Vec<String> = protected.iter().map(|s| s.to_string()).collect();
             self.storage
-                .apply_retention(at, Some(14), &protected)
+                .apply_retention(at, Some(14), &protected, true)
                 .unwrap()
         }
     }
@@ -729,7 +735,7 @@ mod tests {
     fn archiving_can_be_turned_off() {
         let f = Fixture::new();
         f.session("old", 400, None);
-        let r = f.storage.apply_retention(f.now, None, &[]).unwrap();
+        let r = f.storage.apply_retention(f.now, None, &[], true).unwrap();
         assert!(r.is_empty());
         assert!(!f.archived("sessions", "old"));
     }
@@ -917,5 +923,23 @@ mod tests {
         assert!(!f.archived("quests", "q2"));
         assert!(!f.archived("sessions", "q2-a"));
         assert!(!f.archived("sessions", "q2-b"));
+    }
+
+    #[test]
+    fn include_quests_false_skips_quests_while_archiving_standalone_sessions() {
+        let f = Fixture::new();
+        f.session("standalone-old", 20, None);
+        f.quest("q-old", "completed", 20);
+        f.session("q-session-old", 20, Some("q-old"));
+
+        let r = f
+            .storage
+            .apply_retention(f.now, Some(14), &[], false)
+            .unwrap();
+        assert_eq!(r.archived_sessions, 1);
+        assert_eq!(r.archived_quests, 0);
+        assert!(f.archived("sessions", "standalone-old"));
+        assert!(!f.archived("quests", "q-old"));
+        assert!(!f.archived("sessions", "q-session-old"));
     }
 }

@@ -2,12 +2,12 @@ use crate::context::ContextManager;
 use crate::models::{ApprovalMode, QuestStatus};
 use crate::quest::{QuestPlan, QuestPlanStatus};
 use crate::runtime::{
-    evaluate_dag_schedule, instantiate_run_entities, validate_runtime_task_dag, DynamicTaskAdd,
-    DynamicTaskUpdate, InstructionSender, LeaderEvent, LeaderEventKind, MemberInstruction,
-    PartyMemberModelOverride, PartyMemberRuntime, PartyMemberStatus, QuestCompletionReport,
-    QuestCompletionReportInput, QuestRun, QuestRunStatus, QuestTaskRuntime, QuestTaskStatus,
-    RecoveredRunSummary, StartupRecoveryReport, TaskArtifact, TaskAttempt, TaskAttemptStatus,
-    TaskFailureKind, TurnFinishOutcome,
+    evaluate_dag_schedule, instantiate_run_entities, validate_runtime_task_dag,
+    DisableQuestRunsReport, DynamicTaskAdd, DynamicTaskUpdate, InstructionSender, LeaderEvent,
+    LeaderEventKind, MemberInstruction, PartyMemberModelOverride, PartyMemberRuntime,
+    PartyMemberStatus, QuestCompletionReport, QuestCompletionReportInput, QuestRun, QuestRunStatus,
+    QuestTaskRuntime, QuestTaskStatus, RecoveredRunSummary, StartupRecoveryReport, TaskArtifact,
+    TaskAttempt, TaskAttemptStatus, TaskFailureKind, TurnFinishOutcome,
 };
 use crate::storage::Storage;
 use anyhow::{bail, Result};
@@ -2443,60 +2443,15 @@ impl Storage {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
 
-        let mut run_stmt = tx.prepare(
-            "SELECT id, quest_id FROM quest_runs WHERE status IN ('running', 'pausing')",
-        )?;
-        let interrupted_runs: Vec<(String, String)> = run_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(run_stmt);
-
-        let mut task_stmt = tx.prepare(
-            "SELECT id, run_id, planned_task_id FROM quest_tasks
-             WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
-        )?;
-        let interrupted_tasks: Vec<(String, String, String)> = task_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(task_stmt);
-
-        tx.execute(
-            "UPDATE quest_runs SET status = 'paused', updated_at = ?1
-             WHERE status IN ('running', 'pausing')",
-            params![now_str],
-        )?;
-        tx.execute(
-            "UPDATE quests SET status = 'paused', updated_at = ?1
-             WHERE status = 'running'",
-            params![now_str],
-        )?;
-        let interrupted_tasks_count = tx.execute(
-            "UPDATE quest_tasks
-             SET status = 'interrupted', active_attempt_id = NULL,
-                 attempt_count = MAX(attempt_count - 1, 0), updated_at = ?1
-             WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
-            params![now_str],
-        )?;
-        let interrupted_attempts_count = tx.execute(
-            "UPDATE task_attempts
-             SET status = 'interrupted', finished_at = COALESCE(finished_at, ?1)
-             WHERE status IN ('running', 'completion_reported') OR finished_at IS NULL",
-            params![now_str],
-        )?;
-        tx.execute(
-            "UPDATE party_members
-             SET status = 'paused', current_task_id = NULL, current_attempt_id = NULL, updated_at = ?1
-             WHERE status IN ('working', 'waiting_approval') OR current_attempt_id IS NOT NULL",
-            params![now_str],
-        )?;
+        let out = pause_active_quest_runs_tx(&tx, &now_str)?;
 
         let mut tasks_by_run: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for (tid, rid, ptid) in interrupted_tasks {
+        for (tid, rid, ptid) in out.interrupted_tasks {
             tasks_by_run.entry(rid).or_default().push((tid, ptid));
         }
 
-        let mut recovered_runs = Vec::with_capacity(interrupted_runs.len());
-        for (rid, qid) in interrupted_runs {
+        let mut recovered_runs = Vec::with_capacity(out.interrupted_runs.len());
+        for (rid, qid) in out.interrupted_runs {
             let pairs = tasks_by_run.remove(&rid).unwrap_or_default();
             let interrupted_task_ids: Vec<String> =
                 pairs.iter().map(|(id, _)| id.clone()).collect();
@@ -2531,8 +2486,57 @@ impl Storage {
         tx.commit()?;
         Ok(StartupRecoveryReport {
             recovered_runs,
-            interrupted_tasks_count,
-            interrupted_attempts_count,
+            interrupted_tasks_count: out.interrupted_tasks_count,
+            interrupted_attempts_count: out.interrupted_attempts_count,
+        })
+    }
+
+    /// Atomically pauses all active Quest runs across all projects when disabling the `same.quest`
+    /// extension, reusing the exact transition semantics of [`Self::recover_interrupted_runs_detailed`].
+    /// Never leaves any run stranded in `Pausing` and never deletes Quest data or worktrees.
+    /// Returns all active Party Member and Party Leader session IDs that should be cancelled.
+    pub fn pause_all_active_quest_runs_for_disable(&self) -> Result<DisableQuestRunsReport> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        let out = pause_active_quest_runs_tx(&tx, &now_str)?;
+
+        let mut tasks_by_run: HashMap<String, Vec<String>> = HashMap::new();
+        for (_tid, rid, ptid) in out.interrupted_tasks {
+            tasks_by_run.entry(rid).or_default().push(ptid);
+        }
+
+        let paused_runs_count = out.interrupted_runs.len();
+        for (rid, qid) in out.interrupted_runs {
+            let interrupted_planned_task_ids = tasks_by_run.remove(&rid).unwrap_or_default();
+            let summary = if interrupted_planned_task_ids.is_empty() {
+                "Quest extension was disabled while Quest run was active; run was paused safely for manual resume."
+                    .to_string()
+            } else {
+                format!(
+                    "Quest extension was disabled while Quest run was active; interrupted task(s) [{}] were marked interrupted and run was paused for manual resume.",
+                    interrupted_planned_task_ids.join(", ")
+                )
+            };
+            insert_leader_event_tx(
+                &tx,
+                &rid,
+                &qid,
+                LeaderEventKind::RunInterrupted,
+                None,
+                &summary,
+                now,
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(DisableQuestRunsReport {
+            paused_runs_count,
+            interrupted_tasks_count: out.interrupted_tasks_count,
+            interrupted_attempts_count: out.interrupted_attempts_count,
+            session_ids_to_cancel: out.active_session_ids,
         })
     }
 
@@ -2850,6 +2854,112 @@ fn verify_active_member_attempt(
         bail!("Session '{acting_session_id}' is not authorized for attempt '{acting_attempt_id}'");
     }
     Ok((task, attempt))
+}
+
+struct PauseActiveRunsTxOutput {
+    interrupted_runs: Vec<(String, String)>,
+    interrupted_tasks: Vec<(String, String, String)>,
+    interrupted_tasks_count: usize,
+    interrupted_attempts_count: usize,
+    active_session_ids: Vec<String>,
+}
+
+/// Shared SQL state-transition helper used by both [`Storage::recover_interrupted_runs_detailed`]
+/// and [`Storage::pause_all_active_quest_runs_for_disable`] so status and attempt-count semantics
+/// remain strictly identical.
+fn pause_active_quest_runs_tx(
+    tx: &rusqlite::Transaction<'_>,
+    now_str: &str,
+) -> Result<PauseActiveRunsTxOutput> {
+    let mut run_stmt =
+        tx.prepare("SELECT id, quest_id FROM quest_runs WHERE status IN ('running', 'pausing')")?;
+    let interrupted_runs: Vec<(String, String)> = run_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(run_stmt);
+
+    let mut task_stmt = tx.prepare(
+        "SELECT id, run_id, planned_task_id FROM quest_tasks
+         WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
+    )?;
+    let interrupted_tasks: Vec<(String, String, String)> = task_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(task_stmt);
+
+    // Collect active Party Member and Party Leader session IDs BEFORE mutating row statuses.
+    let mut active_session_ids = Vec::new();
+    let mut seen_sessions = std::collections::HashSet::new();
+
+    let mut member_sess_stmt = tx.prepare(
+        "SELECT DISTINCT session_id FROM party_members
+         WHERE session_id IS NOT NULL
+           AND (status IN ('working', 'waiting_approval')
+                OR current_attempt_id IS NOT NULL
+                OR (run_id IN (SELECT id FROM quest_runs WHERE status IN ('running', 'pausing'))
+                    AND session_id IN (
+                        SELECT id FROM sessions WHERE status IN ('running', 'waiting_approval', 'waiting_input')
+                    )))",
+    )?;
+    for row in member_sess_stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let sid = row?;
+        if seen_sessions.insert(sid.clone()) {
+            active_session_ids.push(sid);
+        }
+    }
+    drop(member_sess_stmt);
+
+    let mut leader_sess_stmt = tx.prepare(
+        "SELECT DISTINCT q.leader_session_id FROM quests q
+         WHERE q.leader_session_id IS NOT NULL
+           AND (q.status = 'running'
+                OR q.id IN (SELECT quest_id FROM quest_runs WHERE status IN ('running', 'pausing')))",
+    )?;
+    for row in leader_sess_stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let sid = row?;
+        if seen_sessions.insert(sid.clone()) {
+            active_session_ids.push(sid);
+        }
+    }
+    drop(leader_sess_stmt);
+
+    tx.execute(
+        "UPDATE quest_runs SET status = 'paused', updated_at = ?1
+         WHERE status IN ('running', 'pausing')",
+        params![now_str],
+    )?;
+    tx.execute(
+        "UPDATE quests SET status = 'paused', updated_at = ?1
+         WHERE status = 'running'",
+        params![now_str],
+    )?;
+    let interrupted_tasks_count = tx.execute(
+        "UPDATE quest_tasks
+         SET status = 'interrupted', active_attempt_id = NULL,
+             attempt_count = MAX(attempt_count - 1, 0), updated_at = ?1
+         WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
+        params![now_str],
+    )?;
+    let interrupted_attempts_count = tx.execute(
+        "UPDATE task_attempts
+         SET status = 'interrupted', finished_at = COALESCE(finished_at, ?1)
+         WHERE status IN ('running', 'completion_reported') OR finished_at IS NULL",
+        params![now_str],
+    )?;
+    tx.execute(
+        "UPDATE party_members
+         SET status = 'paused', current_task_id = NULL, current_attempt_id = NULL, updated_at = ?1
+         WHERE status IN ('working', 'waiting_approval') OR current_attempt_id IS NOT NULL",
+        params![now_str],
+    )?;
+
+    Ok(PauseActiveRunsTxOutput {
+        interrupted_runs,
+        interrupted_tasks,
+        interrupted_tasks_count,
+        interrupted_attempts_count,
+        active_session_ids,
+    })
 }
 
 fn insert_leader_event_tx(

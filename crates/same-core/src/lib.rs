@@ -2,6 +2,7 @@ pub mod config;
 pub mod consolidation;
 pub mod context;
 pub mod events;
+pub mod extensions;
 pub mod mcp;
 pub mod memory;
 pub mod models;
@@ -33,6 +34,10 @@ pub use context::{
     DEFAULT_SMART_BUDGET_TOKENS,
 };
 pub use events::{EventBus, SameEvent};
+pub use extensions::{
+    ExtensionDescriptor, ExtensionEntry, ExtensionId, ExtensionKind, ExtensionRegistry,
+    ExtensionState, LocalizedText, OFFICIAL_EXTENSION_NAMESPACE, QUEST_EXTENSION_ID,
+};
 pub use mcp::{
     export_mcp_servers_json, looks_like_secret_key, parse_mcp_servers_json, McpAuthType,
     McpCallLog, McpExecMode, McpImportedServer, McpPermissionMode, McpProfile, McpScope,
@@ -66,12 +71,13 @@ pub use quest::{
 pub use retention::{ArchivedItem, ArchivedKind, RetentionReport};
 pub use runtime::{
     evaluate_dag_schedule, instantiate_run_entities, is_dependency_blocked,
-    select_dispatchable_tasks, validate_runtime_task_dag, DagEvaluation, DynamicTaskAdd,
-    DynamicTaskUpdate, InstructionSender, LeaderEvent, LeaderEventKind, LeaderEventPromptBuilder,
-    MemberInstruction, PartyMemberModelOverride, PartyMemberRuntime, PartyMemberStatus,
-    QuestCompletionReport, QuestCompletionReportInput, QuestRun, QuestRunStatus, QuestTaskRuntime,
-    QuestTaskStatus, RecoveredRunSummary, StartupRecoveryReport, TaskArtifact, TaskArtifactKind,
-    TaskAttempt, TaskAttemptStatus, TaskContextBuilder, TaskFailureKind, TurnFinishOutcome,
+    select_dispatchable_tasks, validate_runtime_task_dag, DagEvaluation, DisableQuestRunsReport,
+    DynamicTaskAdd, DynamicTaskUpdate, InstructionSender, LeaderEvent, LeaderEventKind,
+    LeaderEventPromptBuilder, MemberInstruction, PartyMemberModelOverride, PartyMemberRuntime,
+    PartyMemberStatus, QuestCompletionReport, QuestCompletionReportInput, QuestRun, QuestRunStatus,
+    QuestTaskRuntime, QuestTaskStatus, RecoveredRunSummary, StartupRecoveryReport, TaskArtifact,
+    TaskArtifactKind, TaskAttempt, TaskAttemptStatus, TaskContextBuilder, TaskFailureKind,
+    TurnFinishOutcome,
 };
 pub use skills::{
     EffectiveSkillState, ExternalSkill, ImportCandidate, ImportConflictPolicy, ImportPreview,

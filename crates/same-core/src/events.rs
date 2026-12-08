@@ -207,6 +207,10 @@ pub enum SameEvent {
         run_id: String,
         task_id: String,
     },
+    ExtensionStateChanged {
+        extension_id: String,
+        enabled: bool,
+    },
 }
 
 #[derive(Clone)]

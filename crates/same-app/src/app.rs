@@ -4827,6 +4827,7 @@ impl SameAppView {
             | SameEvent::QuestTaskUpdated { quest_id, .. } => {
                 self.refresh_quest_state_for_quest(&quest_id);
             }
+            SameEvent::ExtensionStateChanged { .. } => {}
         }
         (true, false)
     }
