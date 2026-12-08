@@ -908,136 +908,160 @@ impl SameAppView {
             .as_ref()
             .and_then(|_| self.effective_workdir_for_session(&session.id));
 
+        let session_id = session.id.clone();
+        let copy = scratch_root.clone().zip(source_dir).filter(|(root, src)| {
+            src.starts_with(root) && src.as_path() != root.as_path() && src.is_dir()
+        });
+        let Some((root, src)) = copy else {
+            if let Some(quest) =
+                self.create_promoted_quest(&pid, &title, &initial_request, &context_summary)
+            {
+                self.finish_session_promotion(
+                    &pid,
+                    quest,
+                    inherited_workdir,
+                    scratch_root,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        };
+        // The session's folder may hold a checkout or dependencies: copy it
+        // off the UI thread into a staging folder, and only then create the
+        // Quest and move the copy in, so a half-made Quest never shows up and
+        // a failed copy leaves nothing to undo.
+        let staging = root.join(".promoting").join(&session_id);
+        self.quest_ui
+            .promoting_session_ids
+            .insert(session_id.clone());
+        let copying = {
+            let staging = staging.clone();
+            cx.background_executor().spawn(async move {
+                let _ = std::fs::remove_dir_all(&staging);
+                let result = same_core::scratch::copy_dir_contents(&src, &staging);
+                if result.is_err() {
+                    let _ = std::fs::remove_dir_all(&staging);
+                }
+                result.err().map(|e| e.to_string())
+            })
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let copy_error = copying.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.quest_ui.promoting_session_ids.remove(&session_id);
+                let lang = view.config.language;
+                if let Some(e) = copy_error {
+                    view.note(
+                        NoteKind::Error,
+                        format!(
+                            "{}: {e}",
+                            t(
+                                lang,
+                                "セッションのファイルをコピーできなかったため、クエストを作成しませんでした",
+                                "Could not copy the session's files, so no Quest was created",
+                            )
+                        ),
+                    );
+                    cx.notify();
+                    return;
+                }
+                // The leader joins this project's chats and takes over the
+                // promoted chat's agent, model and effort: come back to both
+                // if the user moved on meanwhile.
+                if view.selected_project_id.as_deref() != Some(pid.as_str()) {
+                    view.select_project(pid.clone(), window, cx);
+                }
+                if view.selected_session_id.as_deref() != Some(session_id.as_str())
+                    && view.sessions.iter().any(|s| s.id == session_id)
+                {
+                    view.select_session(session_id.clone(), window, cx);
+                }
+                let Some(quest) =
+                    view.create_promoted_quest(&pid, &title, &initial_request, &context_summary)
+                else {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    cx.notify();
+                    return;
+                };
+                let quest_dir = same_core::scratch::scratch_quest_dir(&root, &quest.id);
+                let moved = quest_dir
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| std::fs::rename(&staging, &quest_dir));
+                if let Err(e) = moved {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    let undone = view.storage.delete_quest(&quest.id).is_ok();
+                    view.note(
+                        NoteKind::Error,
+                        format!(
+                            "{}: {e}",
+                            if undone {
+                                t(
+                                    lang,
+                                    "コピーしたファイルをクエストへ移せなかったため、クエストを作成しませんでした",
+                                    "Could not move the copied files to the Quest, so no Quest was created",
+                                )
+                            } else {
+                                t(
+                                    lang,
+                                    "コピーしたファイルをクエストへ移せませんでした。作成されたクエストを手動で削除してください",
+                                    "Could not move the copied files to the Quest. Delete the new Quest manually",
+                                )
+                            }
+                        ),
+                    );
+                    view.refresh_active_quest_state();
+                    cx.notify();
+                    return;
+                }
+                view.finish_session_promotion(
+                    &pid,
+                    quest,
+                    inherited_workdir,
+                    Some(root),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Creates the Quest a session is promoted to, reporting a failure.
+    fn create_promoted_quest(
+        &mut self,
+        pid: &str,
+        title: &str,
+        initial_request: &str,
+        context_summary: &str,
+    ) -> Option<Quest> {
         match self
             .storage
-            .create_quest_clarifying(&pid, &title, &initial_request, &context_summary)
+            .create_quest_clarifying(pid, title, initial_request, context_summary)
         {
-            Ok(quest) => {
-                let session_id = session.id.clone();
-                let copy = scratch_root.as_deref().and_then(|root| {
-                    let quest_dir = same_core::scratch::scratch_quest_dir(root, &quest.id);
-                    source_dir
-                        .filter(|src| {
-                            src.starts_with(root) && src.as_path() != root && src.is_dir()
-                        })
-                        .filter(|_| same_core::scratch::dir_is_empty(&quest_dir))
-                        .map(|src| (src, quest_dir))
-                });
-                match copy {
-                    None => self.finish_session_promotion(
-                        &pid,
-                        quest,
-                        inherited_workdir,
-                        scratch_root,
-                        None,
-                        window,
-                        cx,
-                    ),
-                    Some((src, dst)) => {
-                        // The session's folder may hold a checkout or
-                        // dependencies: copy it off the UI thread and start
-                        // the Party Leader once it is done.
-                        self.quest_ui
-                            .promoting_session_ids
-                            .insert(session_id.clone());
-                        let copying = cx.background_executor().spawn(async move {
-                            same_core::scratch::copy_dir_contents(&src, &dst)
-                                .err()
-                                .map(|e| e.to_string())
-                        });
-                        cx.spawn_in(window, async move |this, cx| {
-                            let copy_error = copying.await;
-                            let _ = this.update_in(cx, |view, window, cx| {
-                                view.quest_ui.promoting_session_ids.remove(&session_id);
-                                // The leader joins this project's chats: come
-                                // back to it if the user moved on meanwhile
-                                // (not for a failed copy, which is undone
-                                // without disturbing their current work).
-                                let copied = copy_error.is_none();
-                                if copied
-                                    && view.selected_project_id.as_deref() != Some(pid.as_str())
-                                {
-                                    view.select_project(pid.clone(), window, cx);
-                                }
-                                // And to the promoted chat, whose agent, model
-                                // and effort the Party Leader takes over.
-                                if copied
-                                    && view.selected_session_id.as_deref()
-                                        != Some(session_id.as_str())
-                                    && view.sessions.iter().any(|s| s.id == session_id)
-                                {
-                                    view.select_session(session_id.clone(), window, cx);
-                                }
-                                view.finish_session_promotion(
-                                    &pid,
-                                    quest,
-                                    inherited_workdir,
-                                    scratch_root,
-                                    copy_error,
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    }
-                }
+            Ok(quest) => Some(quest),
+            Err(e) => {
+                self.note(NoteKind::Error, format!("{e:#}"));
+                None
             }
-            Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
         }
     }
 
-    /// Starts the Party Leader of a Quest promoted from a session, once the
-    /// "No project" session's files (if any) were copied into its folder.
-    #[allow(clippy::too_many_arguments)]
+    /// Starts the Party Leader of a Quest promoted from a session (for a
+    /// "No project" session, once its files were moved into the Quest's
+    /// folder).
     fn finish_session_promotion(
         &mut self,
         pid: &str,
         quest: Quest,
         inherited_workdir: Option<same_core::SessionWorkdir>,
         scratch_root: Option<std::path::PathBuf>,
-        copy_error: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lang = self.config.language;
-        // A partial copy would leave the Quest working from incomplete
-        // files: undo the Quest instead and keep the chat as it was.
-        if let Some(e) = copy_error {
-            match self.storage.delete_quest(&quest.id) {
-                Ok(()) => {
-                    self.note(
-                        NoteKind::Error,
-                        format!(
-                            "{}: {e}",
-                            t(
-                                lang,
-                                "セッションのファイルをクエストへコピーできなかったため、クエスト化を取り消しました",
-                                "Could not copy the session's files to the Quest, so the promotion was undone",
-                            )
-                        ),
-                    );
-                    if let Some(root) = scratch_root.as_deref() {
-                        self.remove_scratch_quest_dir_if_unused(root, &quest.id);
-                    }
-                }
-                // The Quest is still there: keep its folder and say so.
-                Err(del) => self.note(
-                    NoteKind::Error,
-                    format!(
-                        "{}: {e} / {del:#}",
-                        t(
-                            lang,
-                            "セッションのファイルをクエストへコピーできず、作成したクエストの取り消しにも失敗しました。クエストを手動で削除してください",
-                            "Could not copy the session's files to the Quest, and undoing the new Quest failed too. Delete the Quest manually",
-                        )
-                    ),
-                ),
-            }
-            self.refresh_active_quest_state();
-            return;
-        }
         if self
             .create_quest_leader_session(pid, &quest, inherited_workdir, window, cx)
             .is_some()
