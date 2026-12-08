@@ -950,13 +950,20 @@ impl SameAppView {
                             let _ = this.update_in(cx, |view, window, cx| {
                                 view.quest_ui.promoting_session_ids.remove(&session_id);
                                 // The leader joins this project's chats: come
-                                // back to it if the user moved on meanwhile.
-                                if view.selected_project_id.as_deref() != Some(pid.as_str()) {
+                                // back to it if the user moved on meanwhile
+                                // (not for a failed copy, which is undone
+                                // without disturbing their current work).
+                                let copied = copy_error.is_none();
+                                if copied
+                                    && view.selected_project_id.as_deref() != Some(pid.as_str())
+                                {
                                     view.select_project(pid.clone(), window, cx);
                                 }
                                 // And to the promoted chat, whose agent, model
                                 // and effort the Party Leader takes over.
-                                if view.selected_session_id.as_deref() != Some(session_id.as_str())
+                                if copied
+                                    && view.selected_session_id.as_deref()
+                                        != Some(session_id.as_str())
                                     && view.sessions.iter().any(|s| s.id == session_id)
                                 {
                                     view.select_session(session_id.clone(), window, cx);
