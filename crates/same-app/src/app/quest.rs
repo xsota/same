@@ -931,14 +931,16 @@ impl SameAppView {
         // off the UI thread into a staging folder, and only then create the
         // Quest and move the copy in, so a half-made Quest never shows up and
         // a failed copy leaves nothing to undo.
-        let staging = root.join(".promoting").join(&session_id);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let staging = same_core::scratch::promotion_staging_dir(&root, now_secs);
         self.quest_ui
             .promoting_session_ids
             .insert(session_id.clone());
         let copying = {
             let staging = staging.clone();
             cx.background_executor().spawn(async move {
-                let _ = std::fs::remove_dir_all(&staging);
                 let result = same_core::scratch::copy_dir_contents(&src, &staging);
                 if result.is_err() {
                     let _ = std::fs::remove_dir_all(&staging);

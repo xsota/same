@@ -1051,12 +1051,17 @@ impl SameAppView {
         let scratch_dir = paths.data_dir.join("scratch");
         std::fs::create_dir_all(&scratch_dir)?;
         let scratch = storage.ensure_scratch_project(&workspace.id, &scratch_dir)?;
-        // Copies left by a promotion that SAME quit during (none can be in
-        // flight yet): they belong to no Quest, so reclaim the space.
-        let abandoned = scratch_dir.join(".promoting");
-        if abandoned.is_dir() {
+        // Copies left by a promotion that SAME quit during belong to no
+        // Quest: reclaim the space (only day-old ones, never a live copy).
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let abandoned = same_core::scratch::abandoned_promotion_dirs(&scratch_dir, now_secs);
+        if !abandoned.is_empty() {
             std::thread::spawn(move || {
-                let _ = std::fs::remove_dir_all(&abandoned);
+                for dir in abandoned {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
             });
         }
         let mut projects = storage.list_projects(&workspace.id)?;
