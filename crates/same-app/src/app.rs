@@ -2863,6 +2863,19 @@ impl SameAppView {
     }
 
     fn delete_session(&mut self, sid: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Its folder is being copied into a new Quest; deleting it now would
+        // remove the files mid-copy.
+        if self.quest_ui.promoting_session_ids.contains(&sid) {
+            self.note(
+                NoteKind::Info,
+                t(
+                    self.config.language,
+                    "クエストへのファイルのコピー中は削除できません。完了後にもう一度お試しください",
+                    "Cannot delete while its files are being copied to the Quest. Try again when it is done",
+                ),
+            );
+            return;
+        }
         if self.is_session_running(&sid) {
             let mgr = self.agent_manager.clone();
             let s = sid.clone();
