@@ -442,11 +442,17 @@ impl ConsoleScript {
     }
 }
 
-/// `script` run with `PATH` set to `path` first, for `sh -lc`: the
-/// assignment runs after the login profile, so it wins over any PATH the
-/// profile sets while the profile's other exports stay.
-fn with_path_after_profile(path: &str, script: &str) -> String {
-    format!("PATH={}; export PATH; {script}", sh_quote(path))
+/// `script` for `sh -lc`, run in `cwd` and (when known) with `PATH` set to
+/// `path`: both are applied after the login profile, so they win over a
+/// profile that changes directory or resets PATH, while its other exports
+/// stay.
+fn after_login_profile(cwd: &Path, path: Option<&str>, script: &str) -> String {
+    let mut out = format!("cd {} || exit 1; ", sh_quote(&cwd.to_string_lossy()));
+    if let Some(path) = path {
+        out.push_str(&format!("PATH={}; export PATH; ", sh_quote(path)));
+    }
+    out.push_str(script);
+    out
 }
 
 /// Quotes `s` as one POSIX shell word.
@@ -524,18 +530,13 @@ pub async fn build_console_command(
             cmd.current_dir(cwd);
             // A login shell keeps the profile's exports (proxy, certificates,
             // registries), but `sh -l` skips interactive setup such as nvm
-            // and its profile may reset PATH: set the PATH the provider
-            // checks use after the profile has run.
-            let script_text = match host_login_path().await {
-                Some(login_path) => {
-                    let inherited = std::env::var("PATH").unwrap_or_default();
-                    with_path_after_profile(
-                        &merge_unix_paths(&inherited, &login_path),
-                        &script.unix,
-                    )
-                }
-                None => script.unix.clone(),
-            };
+            // and its profile may reset PATH or change directory: restore
+            // both after the profile has run.
+            let path = host_login_path().await.map(|login_path| {
+                let inherited = std::env::var("PATH").unwrap_or_default();
+                merge_unix_paths(&inherited, &login_path)
+            });
+            let script_text = after_login_profile(cwd, path.as_deref(), &script.unix);
             cmd.args(["-lc", &script_text]);
             cmd
         }
@@ -872,9 +873,14 @@ mod tests {
     }
 
     #[test]
-    fn path_is_set_after_the_login_profile() {
-        let cmd = with_path_after_profile("/a b:/usr/bin", "npm i -g x");
-        assert_eq!(cmd, "PATH='/a b:/usr/bin'; export PATH; npm i -g x");
+    fn cwd_and_path_are_set_after_the_login_profile() {
+        let cmd = after_login_profile(Path::new("/w d"), Some("/a b:/usr/bin"), "npm i -g x");
+        assert_eq!(
+            cmd,
+            "cd '/w d' || exit 1; PATH='/a b:/usr/bin'; export PATH; npm i -g x"
+        );
+        let cmd = after_login_profile(Path::new("/w"), None, "agy login");
+        assert_eq!(cmd, "cd /w || exit 1; agy login");
     }
 
     #[test]
