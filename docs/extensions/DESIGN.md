@@ -1,7 +1,7 @@
 # SAME Extension System — Phase 0 設計書
 
 - **対象バージョン基準**: SAME `v0.17.0` (`aa79f75`)
-- **ステータス**: Phase 0 設計（`t5a` レビュー反映済み・チェックポイント承認用）
+- **ステータス**: Phase 0 設計（`t5` レビュー・`t2`/`t3` PoC 結果反映済み・チェックポイント承認用）
 - **適用スコープ**: 本 Quest は **Phase 0（設計・PoC）+ Phase 1（最小スライス実装）** まで。Phase 2 以降は後続 Quest で段階実施する。
 - **基本原則**: ローカルファースト・テレメトリなし・アカウント不要・Windows/macOS/Linux 対応・`t(lang, ja, en)` i18n・WCAG AA・**Human in Control** 厳守。
 
@@ -18,9 +18,14 @@ Phase 1 実装（`t6`〜`t9`）へ進む前に、以下の設計判断につい�
 2. **将来の Sandboxed Extension ランタイム選定（Phase 4 向け、`docs/extensions/poc-wasm-runtime.md` on `quest/ext-t2-wasm-poc` の実測結果）**
    - **`wasmtime 51.0.1`（trimmed features, Component Model + WIT）— 推奨**: 型付き WIT 契約による多言語対応、**epoch interruption（wall-clock タイムアウト）+ fuel** の二重制御、Cranelift JIT によるゲーム等への十分な実行性能が強み。トレードオフは stripped バイナリ **+14.50 MiB**・クリーンリリースビルド **+134.5s**（Phase 4 で独立 crate 化しインクリメンタルビルドへの影響を隔離する前提）。
    - **`wasmi 2.0.5`（Core WASM インタプリタ）— フォールバック候補**: stripped バイナリ **+2.31 MiB**・クリーンリリースビルド **+17.3s**・純 Rust で軽量だが、WIT/Component Model 非対応かつ fuel のみ（wall-clock epoch 中断なし）。バイナリ増加を `< +3 MiB` に厳格制限したい場合に選択する。
-3. **Phase 1 実装スコープ・永続化方針の確認**
-   - Extension 有効状態の単一の真実の源（SoT）は SQLite `extensions` テーブル（`user_version` 7→8）とし、`same mcp serve` も毎回の `quest_*`/`party_*`/`task_*` 呼び出し時にライブ DB 状態を参照して拒否する（`config.toml` には持たない）。
-   - Phase 1 の TOML マニフェストパーサーは同梱 `same.quest` 記述子用の最小スキーマ（`id` / `name` / `version` / `kind` / `official`）に限定し、Phase 4+ の `[runtime]` / `[capabilities]` 等は後続 Phase へ延期する。
+3. **将来の Sandboxed Extension UI サーフェス選定（Phase 4 向け、`docs/extensions/poc-gpui-canvas.md` on `quest/ext-t3-gpui-canvas` の実測結果）**
+   - **二層ネイティブ GPUI モデル — 推奨**:
+     - **デフォルト（標準パネル・設定・ダッシュボード・フォーム等）**: **Declarative UI Tree（`WASM → gpui-component`）**。SAME のテーマ・フォント・`t(lang, ja, en)`・WCAG AA・キーボード操作を自動継承し、イベント駆動でアイドル時 CPU `0%`。
+     - **2D 描画・ゲーム・カスタム可視化向け**: **Batched GPUI `canvas` 描画コマンド**（パックドバイナリ `list<u8>`）。実測 WASM コストは `2.64 µs/frame`（headless）/ `15.8 µs/frame`（60 FPS 実機ループ、`~0.10%` CPU）で、非アクティブ 2 FPS・非表示 0 FPS（`0.00%` CPU）へ確実にスロットリング可能。
+   - **Embedded WebView（`wry` / WebView2 / WebKitGTK）— 不採用**: 3OS 固有ランタイム依存と GPUI ウィンドウ埋め込み/z-order 問題（特に Wayland/WebKitGTK）、ブラウザエンジン起因のメモリ増・サンドボックス攻撃面拡大、テーマ・フォーカス/a11y 分断のため採用しない。
+4. **Phase 1 実装スコープ・永続化方針の確認**
+   - Extension 有効状態の単一の真実の源（SoT）は SQLite `extensions` テーブル（`user_version` 7→8）とし、`same mcp serve` も `list_tools()` および毎回の `quest_*`/`party_*`/`task_*` `call_native_tool()` 呼び出し時にライブ DB 状態を参照して非公開・拒否する（`config.toml` には持たない）。
+   - Phase 1 の TOML マニフェストパーサーは同梱 `same.quest` 記述子用の単一・最小構造体 `ExtensionDescriptor`（`id` / `name.{ja,en}` / `description.{ja,en}` / `version` / `kind` / `official` / `default_enabled`）に限定し、Phase 4+ の `[runtime]` / `[capabilities]` 等は後続 Phase へ延期する。
    - GUI 実機確認はユーザー側で隔離した `XDG_DATA_HOME` / `XDG_CONFIG_HOME` 上にて実施する（本番 `same.db` には触れない）。
 
 ---
@@ -146,21 +151,21 @@ SAME をマイクロカーネル型 AI ワークスペースへ段階移行す�
 
 | 区分 | 内容 |
 | --- | --- |
-| **Phase 1 でやること（最小スライス）** | 1. `same-core` に最小の Extension Registry 基盤を追加（`QUEST_EXTENSION_ID`, `ExtensionKind::Native`, Settings 画面用の最小 `ExtensionDescriptor`, 同梱 `same.quest` 記述子用の最小 TOML マニフェストパーサー, `ExtensionRegistry::{builtin, is_enabled, list, set_enabled}`）。<br>2. SQLite マイグレーション `user_version` 7→8 で `extensions` テーブル（有効状態の唯一の永続化先、`same.quest = enabled` を初期シード）と `extension_migrations` メタテーブルを導入（既存 Quest 9 テーブル・既存データは一切変更しない）。<br>3. Quest の全入口（UI Shell / `MainView` / `nav` / `global_inbox` / `command_palette` / `handle_same_event` / 起動時リカバリ / `send_prompt` / `PromptMcpContext` / `same-mcp` ポリシー＋ライブ DB ガード / `Storage::apply_retention`）を `is_enabled("same.quest")` ゲート経由にする。<br>4. Settings → **Extensions** セクションを追加し、`same.quest` の有効/無効切替 UI（無効化時は明示的確認ダイアログ必須、`t(lang, ja, en)`・WCAG AA 準拠）を提供。<br>5. 無効化時のアトミック一時停止（`Storage::pause_all_active_quest_runs_for_disable()`）・メンバー＋リーダーセッションキャンセル・インメモリキュー掃除・Fail-Closed 保護・データ非削除・再有効化復帰を実装し、ユニット/統合テストおよび 3OS CI で検証。 |
+| **Phase 1 でやること（最小スライス）** | 1. `same-core` に最小の Extension Registry 基盤を追加（`QUEST_EXTENSION_ID`, `ExtensionKind::Native`, 同梱 `same.quest` 記述子兼 Settings 画面表示用の単一・最小 `ExtensionDescriptor` と最小 TOML パーサー, `ExtensionRegistry::{builtin, is_enabled, list, set_enabled}`）。<br>2. SQLite マイグレーション `user_version` 7→8 で `extensions` テーブル（有効状態の唯一の永続化先、`same.quest = enabled` を初期シード）と `extension_migrations` メタテーブルを導入（既存 Quest 9 テーブル・既存データは一切変更しない）。<br>3. Quest の全入口（UI Shell / `MainView` / `nav` / `global_inbox` / `command_palette` / `handle_same_event` / 起動時リカバリ / `send_prompt` / `PromptMcpContext` / `same-mcp` ポリシー＋ライブ DB ガード / `Storage::apply_retention`）を `is_enabled("same.quest")` ゲート経由にする。<br>4. Settings → **Extensions** セクションを追加し、`same.quest` の有効/無効切替 UI（無効化時は明示的確認ダイアログ必須、`t(lang, ja, en)`・WCAG AA 準拠）を提供。<br>5. 無効化時のアトミック一時停止（`Storage::pause_all_active_quest_runs_for_disable()`）・メンバー＋リーダーセッションキャンセル・インメモリキュー掃除・Fail-Closed 保護・データ非削除・再有効化復帰を実装し、ユニット/統合テストおよび 3OS CI で検証。 |
 | **Phase 1 でやらないこと（対象外・後続 Quest）** | - Quest コードの別 crate（`same-ext-quest` 等）への物理分離。<br>- `sessions.quest_id` 外部キーの撤去や Quest 9 テーブルのデータマイグレーション/テーブル名変更。<br>- `ExtensionContribution` / `active_contributions()` の動的ディスパッチや `ExtensionMigrationRunner`、Phase 4+ のフル `extension.toml` フィールド（`[runtime]`, `[capabilities]`, `wit_world` 等）。<br>- `MainView` / `SettingsSection` / `PaletteCommand` / `InboxKind` の動的プラグイン trait 化や動的 UI レンダリングエンジン。<br>- WASM ランタイムの本実装・第三者 Extension の読み込み/実行・ゲーム実装・マーケットプレイス/配布・SDK/CLI。<br>- `EventBus` の汎用トピック/JSON 化や Event Gateway 構築。<br>- 利用例（Quest）のない汎用 Extension API の先行実装。 |
 
 #### Phase 1 具体的実装スコープ（`t6`–`t9`）
 
 - **`t6`（`same-core`）**:
-  - `extensions.rs`: `QUEST_EXTENSION_ID`, `ExtensionKind::Native`, 最小 `ExtensionDescriptor`（Settings 画面表示用）, 同梱 `same.quest` 用最小 TOML マニフェストパーサー（`id` / `name` / `version` / `kind` / `official`）, `ExtensionState`, `ExtensionRegistry::{builtin, is_enabled, list, set_enabled}`（SQLite 経由）。
+  - `extensions.rs`: `QUEST_EXTENSION_ID`, `ExtensionKind::Native`, 単一・最小 `ExtensionDescriptor`（同梱 `same.quest` TOML パースと Settings 画面表示を兼用: `id` / `name.{ja,en}` / `description.{ja,en}` / `version` / `kind` / `official` / `default_enabled`）, `ExtensionEntry`, `ExtensionRegistry::{builtin, is_enabled, list, set_enabled}`（SQLite 経由）。
   - `Storage::migrate()` `user_version` 7→8（`TransactionBehavior::Immediate` + `current_ver < 8` 二重チェック）: `extensions` テーブル作成＋`INSERT OR IGNORE` で `same.quest` を有効シード、`extension_migrations` テーブル作成＋`INSERT OR IGNORE` で `('same.quest', 1)` をシード。
   - `Storage` API: `is_extension_enabled(&self, id: &str)`, `set_extension_enabled(&self, id: &str, enabled: bool)`, `list_extension_states(&self)`。
-  - `Storage::pause_all_active_quest_runs_for_disable(&self)`（`recover_interrupted_runs_detailed()` の遷移意味論を再利用し、キャンセル対象のアクティブな Party Member＋Party Leader セッション ID 一覧を返却）。
+  - `Storage::pause_all_active_quest_runs_for_disable(&self)`（`recover_interrupted_runs_detailed()` と共通の SQL 状態遷移ヘルパーを共有し、キャンセル対象のアクティブな Party Member＋Party Leader セッション ID 一覧を返却）。
   - `Storage::apply_retention()` へ `include_quests: bool` ゲートを追加。ユニットテスト一式。
 - **`t7`（`same-mcp` + `same-agent`）**:
   - `quest_extension_enabled: bool`（`#[serde(default = "default_true")]`）を `PromptMcpContext`, `McpScopeContext`, `NativeMcpPolicy` に追加（自動的に `ResolvedMcpPolicy::fingerprint()` へ組み込まれる）。
   - `McpScope::Quest` を `quest_extension_enabled == false` 時にスキップ。
-  - `same-mcp`: `has_quest_tools()` / `has_task_tools()` でのリスト非公開、トップレベル `is_quest_native_tool_name(name)` ガードによる `call_native_tool()` での即時拒否、さらに **`same mcp serve` が毎回の `quest_*` / `party_*` / `task_*` 呼び出し時に SQLite `extensions` テーブルのライブ状態を確認して無効なら拒否**（古い `mcp_profiles` スナップショット残留ギャップを完全に閉じる）。
+  - `same-mcp`: `has_quest_tools()` / `has_task_tools()` でのリスト非公開、トップレベル `is_quest_native_tool_name(name)` ガードによる `call_native_tool()` での即時拒否、さらに **`same mcp serve` が `list_tools()` および毎回の `quest_*` / `party_*` / `task_*` `call_native_tool()` 呼び出し時に SQLite `extensions` テーブルのライブ状態を確認して無効なら非公開・拒否**（古い `mcp_profiles` スナップショット残留ギャップを完全に閉じる）。
   - ユニットテスト（リスト非公開・ポリシー拒否・ライブ DB 拒否・`memory_*` 非影響）。
 - **`t8`（`same-app`）**:
   - Settings → Extensions セクション（`SettingsGroup::Connections`、`t(lang, ja, en)`、WCAG AA 準拠）および Human-in-Control 無効化確認ダイアログ。
@@ -188,29 +193,24 @@ pub enum ExtensionKind {
     // Phase 4+: SandboxedWasm
 }
 
-/// 同梱 `same.quest` 記述子向けの最小 TOML マニフェスト（Phase 1）
-/// Phase 4+ の [runtime], [capabilities], [contributions] 等は後続 Phase へ延期。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtensionManifest {
-    pub id: String,              // 例: "same.quest"
-    pub name: LocalizedText,     // { ja: String, en: String }
-    pub version: String,         // SAME 本体バージョンと同期
-    pub kind: ExtensionKind,     // "native"
-    pub official: bool,          // true
+pub struct LocalizedText {
+    pub ja: String,
+    pub en: String,
 }
 
-/// Settings -> Extensions 一覧描画用の最小記述子
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 同梱 `same.quest` 記述子の TOML パースと Settings -> Extensions 一覧描画を兼ねる
+/// 単一・最小構造体（Phase 1 では重複する別 Manifest 構造体を作らない）。
+/// Phase 4+ の [compatibility], [runtime], [capabilities], [contributions] 等は後続 Phase へ延期。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionDescriptor {
-    pub id: String,
-    pub name_ja: String,
-    pub name_en: String,
-    pub description_ja: String,
-    pub description_en: String,
-    pub version: String,
-    pub kind: ExtensionKind,
-    pub official: bool,
-    pub default_enabled: bool,
+    pub id: String,                 // 例: "same.quest"
+    pub name: LocalizedText,        // { ja: String, en: String }
+    pub description: LocalizedText, // { ja: String, en: String }
+    pub version: String,            // SAME 本体バージョンと同期
+    pub kind: ExtensionKind,        // "native"
+    pub official: bool,             // true
+    pub default_enabled: bool,      // true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ pub struct ExtensionEntry {
 ```
 
 - **最小 TOML マニフェストパーサー**:
-  - Phase 1 の成功基準を満たすため、同梱する `same.quest` 記述子（`id` / `name` / `version` / `kind` / `official` のみ）をパースする最小 TOML パーサー（`ExtensionManifest::from_toml_str(&str) -> Result<Self>`）を提供する。Phase 4+ 向けの `[compatibility]` / `[runtime]` / `[capabilities]` / `[contributions]` フィールドは Phase 1 ではパース対象外（後続 Phase へ延期）。
+  - Phase 1 では重複構造体（別個の `ExtensionManifest` 等）を置かず、同梱する `same.quest` 記述子 TOML を直接 `ExtensionDescriptor` へパースする最小パーサー（`ExtensionDescriptor::from_toml_str(&str) -> Result<Self>`）のみを提供する。Phase 4+ 向けの `[compatibility]` / `[runtime]` / `[capabilities]` / `[contributions]` フィールドは Phase 1 ではパース対象外（後続 Phase へ延期）。
 - **有効/無効の永続化（SQLite `extensions` テーブル、`AppConfig` は使わない）**:
   - 成功基準に従い、Extension レジストリの有効状態は `config.toml`（`AppConfig`）ではなく **SQLite `extensions` テーブル**に永続化する。これにより、GUI プロセス（`same-app`）と子プロセス（`same mcp serve`）が同一の SQLite DB を単一の真実の源（SoT）としてリアルタイムに共有できる。
 - **Phase 1 最小 Registry API**:
@@ -281,7 +281,8 @@ pub struct ExtensionEntry {
 4. **`same mcp serve` でのライブ SQLite DB 検証（決定的なサーバー側境界）**:
    - `McpGatewayServer` は既に `Option<Arc<Storage>>` を保持し `call_native_tool()` へ渡している（`crates/same-mcp/src/gateway.rs:380-387,560`）。
    - `call_native_tool()` は `is_quest_native_tool_name(name)` に一致する**毎回の呼び出し時**に、SQLite `extensions` テーブルから `storage.is_extension_enabled(QUEST_EXTENSION_ID)` をライブ照会し、無効（または DB 照会失敗時は Fail-Closed）であれば即座に拒否する。
-   - これにより、万一古い `mcp_profiles` スナップショット（`quest_extension_enabled` 未記載で `true` にデシリアライズされる行）や無効化前に起動した `same mcp serve` プロセスが残存していても、サーバー側境界は破られない。
+   - さらに `McpGatewayServer::list_tools()` でも `storage` が `Some` の場合は同様に `storage.is_extension_enabled(QUEST_EXTENSION_ID)` をライブ照会し（DB 照会失敗時は Fail-Closed）、無効時は `tools/list` 応答から `quest_*`/`party_*`/`task_*` 15 ツールを即座に除外する。
+   - これにより、万一古い `mcp_profiles` スナップショット（`quest_extension_enabled` 未記載で `true` にデシリアライズされる行）や無効化前に起動した長寿命 `same mcp serve` プロセスが残存していても、ツール一覧・実行の双方でサーバー側境界は破られない。
 
 ---
 
@@ -304,7 +305,7 @@ Quest の無効化は実行中オーケストレーションの停止を伴う�
 
 1. **実行中 Run のアトミック一時停止（全プロジェクト横断）**:
    - 新設する `Storage::pause_all_active_quest_runs_for_disable(&self)` を単一の `TransactionBehavior::Immediate` トランザクションで実行する。
-   - `recover_interrupted_runs_detailed()`（`crates/same-core/src/storage_runtime.rs:2440`）と同一の状態遷移意味論を再利用し、以下を一括確定する（**`Pausing` に残留する Run を一切作らない**）:
+   - `recover_interrupted_runs_detailed()`（`crates/same-core/src/storage_runtime.rs:2440`）と**単一の共通 SQL 状態遷移ヘルパーを共有**して状態・attempt 遷移の意味論の乖離を構造的に防ぎ、以下を一括確定する（**`Pausing` に残留する Run を一切作らない**）:
      - `quest_runs`: `status IN ('running', 'pausing')` → `paused`
      - `quests`: `status = 'running'` → `paused`
      - `quest_tasks`: `status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL` → `interrupted`、`active_attempt_id = NULL`、`attempt_count = MAX(attempt_count - 1, 0)`（retry 回数を消費しない）
@@ -364,7 +365,7 @@ Quest の無効化は実行中オーケストレーションの停止を伴う�
 
 | Capability ID | 対象操作 | リスク | デフォルト | Native (`same.*`) | Sandboxed (WASM) | ユーザー承認要件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `ui.view` | メインビュー / パネル描画の登録 | Low | 拒否 | 許可（Manifest 宣言） | 宣言的 UI / 制限 Canvas のみ | インストール時に提示 |
+| `ui.view` | メインビュー / パネル描画の登録 | Low | 拒否 | 許可（Manifest 宣言） | 二層ネイティブ GPUI のみ（デフォルト: 宣言的 UI `WASM → gpui-component`、2D/ゲーム向け: `ContentMask` 制約付き Batched GPUI `canvas`）。WebView は不採用 | インストール時に提示 |
 | `ui.navigation` | Command Palette / Global Inbox への**ナビゲーション専用**エントリ登録 | Low | 拒否 | 許可 | 許可（Kernel がナビゲーションのみ実行） | インストール時に提示 |
 | `storage.extension_kv` | 自 Extension 専用名前空間の KV / SQLite 読み書き | Low | 拒否 | 許可 | 許可（クォータ制限付き） | インストール時に提示 |
 | `events.subscribe` | 許可された Kernel イベント（サニタイズ済み）の購読 | Medium | 拒否 | 許可 | ホワイトリスト指定のみ | インストール時に明示同意 |
@@ -377,6 +378,12 @@ Quest の無効化は実行中オーケストレーションの停止を伴う�
 | `network.egress` | 外部ネットワーク通信 | Critical | 拒否 | **禁止**（ローカルファースト原則） | **デフォルト完全禁止**（明示オプトイン＋ドメイン許可リスト） | インストール時・変更時に明示確認 |
 | `secrets.read` | OS 資格情報ストア（MCP トークン等）の読み取り | Critical | 拒否 | **禁止**（`same-mcp` 専管） | **完全禁止** | — |
 
+**UI サーフェス選定と描画境界（`t3` `poc-gpui-canvas.md` 結論の反映）**:
+- Phase 4 以降の Sandboxed Extension の UI サーフェスは**二層ネイティブ GPUI モデル**を採用する:
+  1. **デフォルト（標準ツール・パネル・ダッシュボード・フォーム）**: **Declarative UI Tree（`WASM → gpui-component`）**。ホストが全ノード/プロパティを検証して描画し、SAME のテーマ・`t(lang, ja, en)`・WCAG AA・フォーカス管理を自動継承する（イベント駆動でアイドル時 CPU `0%`）。
+  2. **2D 描画・ゲーム向け**: **Batched GPUI `canvas` 描画コマンド**（パックドバイナリ `list<u8>`）。宣言的 capability を持つ Extension に限定し、§4.3 の `ContentMask` クリッピングおよびバッファ/コマンド上限を強制する。
+- **Embedded WebView（`wry` / WebView2 / WebKitGTK）は不採用**: 3OS 固有依存・ウィンドウ埋め込み摩擦・ブラウザ攻撃面拡大・テーマ/a11y 分断のため採用しない。
+
 ### 4.2 ID なりすまし（ID Spoofing）対策
 
 1. **予約名前空間の強制**: `same.*` プレフィックスは本体バイナリに組み込まれた公式 Native Extension にのみ許可する。外部ディレクトリ（`$XDG_DATA_HOME/same/extensions/`）から読み込んだ Manifest が `same.*` を名乗った場合、ローダーが即座に拒否する。
@@ -386,16 +393,31 @@ Quest の無効化は実行中オーケストレーションの停止を伴う�
    - 第三者 Extension: MCP ツールは `ext__<sanitized_ext_id>__<tool_name>`、イベントは `ext.<ext_id>.<event_name>` に Kernel が強制プレフィックスし、Kernel 組み込み名（`memory_*`, `quest_*`, `task_*`, `party_*`）との衝突・乗っ取りを不可能にする。
 4. **改ざん検知（Phase 4+）**: インストール時に `extension.toml` とバイナリ（`.wasm`）の SHA-256 をローカル DB に記録し、起動時に検証する。
 
-### 4.3 リソース制限（Sandboxed Extension 向け基準）
+### 4.3 リソース制限・描画隔離・フレームスロットリング（Sandboxed Extension 向け基準）
 
-ローカルワークスペースの応答性（GPUI のフレームレート）と安定性を守るため、WASM 等の Sandboxed Extension には以下の上限を Kernel で強制する（値は Phase 4 PoC 結果に基づき最終調整）:
+ローカルワークスペースの応答性（GPUI のフレームレート）と安定性を守るため、WASM 等の Sandboxed Extension には以下の上限と隔離を Kernel で強制する（数値基準は完了した Phase 0 PoC — `t2`: `poc-wasm-runtime.md`、`t3`: `poc-gpui-canvas.md` — の実測結果に基づく）:
 
-- **UI スレッド非ブロック**: すべての Extension 実行は専用バックグラウンドスレッド/Tokio プールで行い、GPUI メインスレッドを絶対にブロックしない。
-- **CPU / 実行時間**: Wasmtime の **fuel（命令数上限）** + **epoch interruption（wall-clock タイムアウト: 1 ハンドラ呼び出し最大 5 秒、UI フレーム更新は 8ms 以内）**。
-- **メモリ上限**: インスタンスあたりリニアメモリ最大 **64 MiB**（ゲーム等の描画系でも明示オプトイン上限 128 MiB）。
+- **UI スレッド非ブロック（専用バックグラウンドワーカー + ダブルバッファリング）**:
+  - すべての Extension 実行は専用バックグラウンドワーカー/Tokio プールで行い、**GPUI メインスレッドを絶対にブロックしない**。
+  - Phase 4 本実装の Canvas Extension では、WASM の `tick()` / `on_input()` を専用バックグラウンドワーカー上で実行し、検証済みの `Vec<DrawCmd>` スナップショットを**ダブルバッファリング**で GPUI `canvas` ペインタへ公開する。なお、`t3` PoC（`spikes/gpui-canvas`）の `Render` スレッド同期 `tick()` 実行は検証用プロトタイプ上の簡略化であり、**Phase 4 の本番モデルではない**。
+- **フレームスロットリングとライフサイクル制御（`t3` 実測に基づく 3 段階制御）**:
+  - GPUI の 3 シグナル（`window_visible`, `window_active`, `!panel_hidden`）を合成し、以下の 3 モードで描画頻度と共有 `EpochTicker` を制御する:
+    1. **Active（表示中・フォーカスあり）**: vsync（~60 FPS）で更新。
+    2. **Unfocused / Throttled（非フォーカス）**: **2 FPS** へスロットリングし、`on_mouse_move` イベントの転送・再描画トリガーをゲート遮断する（非フォーカス時のホバーによる高頻度再描画を防止）。
+    3. **Hidden（`!window_visible || panel_hidden`）**: **0 FPS** に完全停止し、共有 `EpochTicker` スレッドを `Condvar` でパークしてアイドル時 CPU を完全にゼロ化する。
+  - `t3` PoC（10 秒定常計測、WSLg `llvmpipe` 環境）の実測では、**Active `110.80%`（60.5 FPS; うち WASM 実行自体は `15.8 µs/frame`・`0.10%` CPU、残余 >99% はソフトウェアラスタライザ）→ Unfocused/Throttled `5.20%`（2.0 FPS、`-95.3%`）→ Hidden `0.00%`（0.0 FPS、`-100.0%`、`EpochTicker` パーク済み）** を確認済み。
+- **Canvas セキュリティ不変条件（UI Redressing / 描画 DoS 防止）**:
+  - **必須 `ContentMask` クリッピング**: すべての Canvas 描画は Extension に割り当てられたキャンバス領域（`bounds`）に対する GPUI `ContentMask` クリッピング内で実行することをホスト側で強制し、SAME 本体クロームや承認ダイアログ上への描画はみ出し・なりすまし（UI Redressing）を構造的に不可能にする。
+  - **描画バッファ・コマンド上限**: ホスト側デコーダで描画コマンドバッファのバイト長上限（例: **256 KiB**）、最大コマンド数（**`4096`**）、有限浮動小数点（`is_finite()`）検証、および `font_size` / `stroke_width` の安全な範囲へのクランプを強制する。
+- **CPU / 実行時間**: Wasmtime の **fuel（命令数上限）** + **epoch interruption（wall-clock タイムアウト: 1 ハンドラ呼び出し最大 5 秒、Canvas フレーム更新は 8 ms 以内 — `t3` で無限ループ `stall-frame` を `8.49 ms` で `Trap::Interrupt` 中断確認）**。
+- **メモリ上限と WIT ホストペイロード上限**:
+  - WASM インスタンスあたりリニアメモリ最大 **64 MiB**（ゲーム等の描画系でも明示オプトイン上限 128 MiB、`StoreLimits` で静的・動的双方を強制）。
+  - `StoreLimits` はゲスト側リニアメモリのみを制限するため、Canonical ABI 経由でホストヒープへコピーされる WIT `string` / `list<u8>` による DoS を防ぐべく、Phase 4 の全 WIT ホスト関数・デコーダは**呼び出し単位のペイロードバイト数上限**（例: 描画バッファ最大 **256 KiB**、`host.log` / KV キー・値の最大バイト長）および**有界なホスト側リングバッファ**を強制する。
 - **ストレージクォータ**: Extension 専用 KV/DB 上限 **32 MiB**。
 - **イベント / 通知レート制限**: 1 秒あたりイベント発行最大 60 件、Inbox/OS 通知はバースト抑制（例: 10 秒あたり最大 3 件）。
-- **同時実行・クラッシュ隔離**: Extension がパニック/トラップしても Kernel および他 Extension を落とさず、当該 Extension のみを `Faulted` 状態へ遷移させユーザーに通知する。
+- **同時実行・クラッシュ隔離と `Faulted` 遷移**:
+  - Extension がパニック・トラップ・タイムアウトを起こしても Kernel および他 Extension を落とさない。
+  - トラップ / タイムアウト回数が所定の閾値を超えた場合は当該 Extension を **`Faulted` 状態へ遷移させ、ユーザーへ通知して実行を停止する**（`t3` PoC のような単発デモ復帰と異なり、本番ホストでは**暗黙の再インスタンス化ループを絶対に行わない**）。
 
 ### 4.4 Inbox / Approval 非委譲と Human in Control 整合性
 
@@ -427,7 +449,7 @@ SAME の最重要不変原則である **Human in Control** との完全な整�
 
 ### 5.2 Manifest (`extension.toml`) ドラフト仕様
 
-- **Phase 1 の実装範囲**: §3.2(a) で定義した同梱 `same.quest` 記述子向けの**最小 TOML スキーマ**（`id`, `name.{ja,en}`, `version`, `kind`, `official` のみ）のみを実装・パースする。
+- **Phase 1 の実装範囲**: §3.2(a) で定義した同梱 `same.quest` 記述子向けの**単一・最小構造体 `ExtensionDescriptor`**（`id`, `name.{ja,en}`, `description.{ja,en}`, `version`, `kind`, `official`, `default_enabled` のみ）のみを実装・パースする。
 - **Phase 4+ の完全仕様（以下ドラフト）**: 第三者 Sandboxed Extension 導入時に `[compatibility]`, `[runtime]`, `[capabilities]`, `[contributions]` を段階的に追加する。Phase 1 では以下の完全構造体は実装しない。
 
 ```toml
@@ -488,9 +510,9 @@ event_hooks = ["quest_runtime_hooks"]
 
 | Phase | 目標 | 主な内容・技術課題 | 完了条件（出口基準） |
 | --- | --- | --- | --- |
-| **Phase 0（本 Quest 前半）** | 設計と技術検証 | 本設計書 (`docs/extensions/DESIGN.md`)、WASM ランタイム PoC (`spikes/`、ワークスペース外)、3OS CI 整備。 | 設計合意・PoC 評価結果の文書化・3OS CI 稼働。 |
+| **Phase 0（本 Quest 前半）** | 設計と技術検証 | 本設計書 (`docs/extensions/DESIGN.md`)、WASM ランタイム PoC (`docs/extensions/poc-wasm-runtime.md`)、GPUI Canvas / UI サーフェス PoC (`docs/extensions/poc-gpui-canvas.md`)、`spikes/` 検証コード（ワークスペース外）、3OS CI 整備。 | 設計合意・PoC 評価結果の文書化・3OS CI 稼働。 |
 | **Phase 1（本 Quest 後半）** | 最小拡張点と `same.quest` 有効/無効化 | `same-core::extensions` 最小レジストリ＋最小 TOML パーサー、SQLite `extensions` / `extension_migrations`（v7→v8）、全 Quest 入口＋`same mcp serve` ライブ DB ゲート、Settings → Extensions UI、アトミック一時停止/Fail-Closed/データ保護/無音起動時リカバリ。 | `same.quest` の ON/OFF 切替が安全に動作し、既存 Quest 統合テスト全通過・データ非破壊・3OS CI グリーン。 |
 | **Phase 2** | Quest の crate 物理分離とデータ境界整理 | `crates/same-ext-quest`（および UI 側分離）を切り出し。`same-core` / `same-mcp` / `same-agent` から Quest 固有型・ツール・プロンプトを移動。`sessions.quest_id` の扱い整理（疎結合リンクまたは拡張リンクテーブルへの無停止マイグレーション検証）。UI 登録口（`MainView` / `SettingsSection` / `PaletteCommand` / `InboxKind`）を enum 直書きから登録テーブルへ段階移行。 | `same-core` / `same-mcp` / `same-agent` に Quest 固有シンボルが残らない。既存 DB の無停止移行テスト通過。 |
 | **Phase 3** | Event Gateway & Storage Namespace | `SameEvent` のうち外部公開可能なイベントをサニタイズ・トピック化し、購読フィルタ・レート制限を備えた Event Gateway を導入。Extension 単位の隔離ストレージ（専用 SQLite ファイルまたはプレフィックス付き KV）を実装。 | Native Extension が Kernel 内部構造体へ直接アクセスせず、Event Gateway と Storage API のみで動作。 |
-| **Phase 4** | Sandboxed Extension Runtime (WASM) | Phase 0 PoC の結果を踏まえ、Wasmtime Component Model + WIT ベースのホストランタイムを実装。Manifest ローダー、Capability 承認 UI、fuel/epoch/メモリ制限、クラッシュ隔離を導入。 | 本体再ビルドなしでローカル `.wasm` Extension をロード・有効化・無効化・アンインストール可能。 |
+| **Phase 4** | Sandboxed Extension Runtime (WASM) | Phase 0 PoC（`t2`/`t3`）の結論を踏まえ、Wasmtime Component Model + WIT ベースのホストランタイム（独立 crate）および**二層ネイティブ GPUI UI サーフェス**（Declarative UI `WASM → gpui-component` + `ContentMask` 制約付き Batched GPUI `canvas`、WebView 不採用）を実装。専用バックグラウンドワーカー＋ダブルバッファリング、3 段階フレームスロットリング、Manifest ローダー、Capability 承認 UI、fuel/epoch/メモリ/WIT ペイロード上限、`Faulted` 隔離を導入。 | 本体再ビルドなしでローカル `.wasm` Extension をロード・有効化・無効化・アンインストール可能。 |
 | **Phase 5** | 第三者事例（ゲーム等）・SDK/CLI・ローカル配布 | サンプル Sandboxed Extension（例: 休憩用ローカルミニゲーム、カスタムワークスペースパネル）の実装で API の実用性を検証。Extension 作成用テンプレート/CLI と、ローカルファイル/Git リリースからの手動導入フロー（テレメトリなし・アカウント不要）を整備。 | コミュニティ開発者がドキュメントとテンプレートのみで新規 Extension を作成・導入可能。 |
