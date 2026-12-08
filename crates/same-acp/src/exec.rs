@@ -442,35 +442,6 @@ impl ConsoleScript {
     }
 }
 
-/// Carries the PATH a Unix host setup script runs with past the login
-/// profile (which may reset PATH); see [`apply_console_env`].
-const SETUP_PATH_VAR: &str = "SAME_SETUP_PATH";
-
-/// `script` for `sh -lc`, run in `cwd` (absolute) and, with
-/// `restore_path`, with `PATH` taken from [`SETUP_PATH_VAR`]: both are
-/// applied after the login profile, so they win over a profile that
-/// changes directory or resets PATH, while its other exports stay.
-fn after_login_profile(cwd: &Path, restore_path: bool, script: &str) -> String {
-    let mut out = format!("cd {} || exit 1; ", sh_quote(&cwd.to_string_lossy()));
-    if restore_path {
-        out.push_str(&format!("PATH=\"${SETUP_PATH_VAR}\"; export PATH; "));
-    }
-    out.push_str(script);
-    out
-}
-
-/// Applies a provider's environment to a command from
-/// [`build_console_command`]. An explicit `PATH` also replaces the one the
-/// setup script restores after the login profile, so it still wins.
-pub fn apply_console_env(cmd: &mut Command, env: &std::collections::BTreeMap<String, String>) {
-    for (k, v) in env {
-        cmd.env(k, v);
-        if k == "PATH" {
-            cmd.env(SETUP_PATH_VAR, v);
-        }
-    }
-}
-
 /// Quotes `s` as one POSIX shell word.
 pub fn sh_quote(s: &str) -> String {
     if !s.is_empty()
@@ -544,21 +515,25 @@ pub async fn build_console_command(
         ExecTarget::Host => {
             let mut cmd = Command::new("sh");
             cmd.current_dir(cwd);
-            // A login shell keeps the profile's exports (proxy, certificates,
-            // registries), but `sh -l` skips interactive setup such as nvm
-            // and its profile may reset PATH or change directory: restore
-            // both after the profile has run.
-            let restore_path = match host_login_path().await {
-                Some(login_path) => {
+            // Run with what the login shell sets up (profile exports such as
+            // proxy or certificate settings, and the PATH the provider checks
+            // use, including interactive setup like nvm), captured once, in
+            // a plain `sh -c`: the profile cannot reset PATH or change
+            // directory, and the provider's own env (applied by the caller
+            // afterwards) still wins.
+            match host_login_env().await {
+                Some(login) => {
+                    for (k, v) in &login.vars {
+                        cmd.env(k, v);
+                    }
                     let inherited = std::env::var("PATH").unwrap_or_default();
-                    cmd.env(SETUP_PATH_VAR, merge_unix_paths(&inherited, &login_path));
-                    true
+                    cmd.env("PATH", merge_unix_paths(&inherited, &login.path))
+                        .args(["-c", &script.unix]);
                 }
-                None => false,
-            };
-            let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let script_text = after_login_profile(&cwd, restore_path, &script.unix);
-            cmd.args(["-lc", &script_text]);
+                None => {
+                    cmd.args(["-lc", &script.unix]);
+                }
+            }
             cmd
         }
     }
@@ -865,11 +840,69 @@ pub async fn host_login_path() -> Option<String> {
     path
 }
 
+fn host_env_cache() -> &'static Mutex<Option<Option<LoginEnv>>> {
+    static CACHE: OnceLock<Mutex<Option<Option<LoginEnv>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// The environment of the user's login + interactive shell on a Unix host:
+/// its PATH and the variables it adds or changes compared with this
+/// process (see [`login_env`] for WSL). Single-flight and cached until
+/// [`clear_path_cache`].
+async fn host_login_env() -> Option<LoginEnv> {
+    if !cfg!(unix) {
+        return None;
+    }
+    if let Some(cached) = host_env_cache().lock().unwrap().as_ref() {
+        return cached.clone();
+    }
+    let _guard = host_path_probe_lock().lock().await;
+    if let Some(cached) = host_env_cache().lock().unwrap().as_ref() {
+        return cached.clone();
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    let probe = format!("printf '\\n{ENV_MARKER}\\n'; env -0");
+    let fut = Command::new(&shell)
+        .args(["-lic", &probe])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let env = match tokio::time::timeout(std::time::Duration::from_secs(5), fut).await {
+        Ok(Ok(out)) => {
+            let marker = format!("\n{ENV_MARKER}\n");
+            out.stdout
+                .windows(marker.len())
+                .position(|w| w == marker.as_bytes())
+                .map(|p| parse_env0(&out.stdout[p + marker.len()..]))
+        }
+        _ => None,
+    };
+    let login = env.and_then(|vars| {
+        let path = vars
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .filter(|p| !p.is_empty())?;
+        let vars = vars
+            .into_iter()
+            .filter(|(k, v)| forwardable(k) && std::env::var(k).ok().as_ref() != Some(v))
+            .collect();
+        Some(LoginEnv { path, vars })
+    });
+    *host_env_cache().lock().unwrap() = Some(login.clone());
+    login
+}
+
 /// Forgets cached login-shell environments, e.g. after installing a CLI whose
 /// installer added a directory to the shell profile.
 pub fn clear_path_cache() {
     path_cache().lock().unwrap().clear();
     *host_path_cache().lock().unwrap() = None;
+    *host_env_cache().lock().unwrap() = None;
 }
 
 #[cfg(test)]
@@ -891,17 +924,6 @@ mod tests {
         assert!(!forwardable("PATH"));
         assert!(!forwardable("WSL_DISTRO_NAME"));
         assert!(!forwardable("BASH_FUNC_x%%"));
-    }
-
-    #[test]
-    fn cwd_and_path_are_set_after_the_login_profile() {
-        let cmd = after_login_profile(Path::new("/w d"), true, "npm i -g x");
-        assert_eq!(
-            cmd,
-            "cd '/w d' || exit 1; PATH=\"$SAME_SETUP_PATH\"; export PATH; npm i -g x"
-        );
-        let cmd = after_login_profile(Path::new("/w"), false, "agy login");
-        assert_eq!(cmd, "cd /w || exit 1; agy login");
     }
 
     #[test]
