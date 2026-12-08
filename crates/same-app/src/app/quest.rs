@@ -998,20 +998,35 @@ impl SameAppView {
         // A partial copy would leave the Quest working from incomplete
         // files: undo the Quest instead and keep the chat as it was.
         if let Some(e) = copy_error {
-            self.note(
-                NoteKind::Error,
-                format!(
-                    "{}: {e}",
-                    t(
-                        lang,
-                        "セッションのファイルをクエストへコピーできなかったため、クエスト化を取り消しました",
-                        "Could not copy the session's files to the Quest, so the promotion was undone",
-                    )
+            match self.storage.delete_quest(&quest.id) {
+                Ok(()) => {
+                    self.note(
+                        NoteKind::Error,
+                        format!(
+                            "{}: {e}",
+                            t(
+                                lang,
+                                "セッションのファイルをクエストへコピーできなかったため、クエスト化を取り消しました",
+                                "Could not copy the session's files to the Quest, so the promotion was undone",
+                            )
+                        ),
+                    );
+                    if let Some(root) = scratch_root.as_deref() {
+                        self.remove_scratch_quest_dir_if_unused(root, &quest.id);
+                    }
+                }
+                // The Quest is still there: keep its folder and say so.
+                Err(del) => self.note(
+                    NoteKind::Error,
+                    format!(
+                        "{}: {e} / {del:#}",
+                        t(
+                            lang,
+                            "セッションのファイルをクエストへコピーできず、作成したクエストの取り消しにも失敗しました。クエストを手動で削除してください",
+                            "Could not copy the session's files to the Quest, and undoing the new Quest failed too. Delete the Quest manually",
+                        )
+                    ),
                 ),
-            );
-            let _ = self.storage.delete_quest(&quest.id);
-            if let Some(root) = scratch_root.as_deref() {
-                self.remove_scratch_quest_dir_if_unused(root, &quest.id);
             }
             self.refresh_active_quest_state();
             return;
