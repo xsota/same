@@ -687,14 +687,15 @@ impl SameAppView {
             .current_session()
             .map(|s| (s.provider_id.clone(), s.model.clone(), s.effort.clone()))
             .unwrap_or_else(|| (self.config.default_provider_id.clone(), None, None));
+        let ws_providers = self.workspace_providers();
         let is_planning_compatible = |id: &str| {
-            self.config.find_provider(id).is_some_and(|p| {
+            ws_providers.iter().find(|p| p.id == id).is_some_and(|p| {
                 p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only
             })
         };
         if !is_planning_compatible(&provider_id) {
             let lang = self.config.language;
-            if let Some(fallback) = self.config.providers.iter().find(|p| {
+            if let Some(fallback) = ws_providers.iter().find(|p| {
                 p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only
             }) {
                 provider_id = fallback.id.clone();
@@ -1755,22 +1756,21 @@ impl SameAppView {
     }
 
     pub(super) fn cycle_draft_member_provider(&mut self, plan_id: &str, member_idx: usize) {
+        let ids: Vec<String> = self
+            .workspace_providers()
+            .into_iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
         let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
             return;
         };
         let Some(member) = members.get_mut(member_idx) else {
             return;
         };
-        let ids: Vec<String> = self
-            .config
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
         let next = match member.provider_id.as_deref() {
             None => Some(ids[0].clone()),
             Some(cur) => match ids.iter().position(|id| id == cur) {

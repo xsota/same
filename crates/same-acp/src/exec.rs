@@ -36,6 +36,10 @@ pub enum ExecTarget {
 }
 
 impl ExecTarget {
+    pub fn is_wsl(&self) -> bool {
+        matches!(self, ExecTarget::Wsl { .. })
+    }
+
     pub fn label(&self) -> String {
         match self {
             ExecTarget::Host => {
@@ -175,6 +179,11 @@ pub fn predicted_target(pref: ExecPreference, cwd: &Path) -> Option<ExecTarget> 
         (ExecPreference::Auto, None) => Some(ExecTarget::Host),
         (ExecPreference::Wsl, None) => None,
     }
+}
+
+/// Whether `predicted_target(pref, cwd)` resolves to WSL.
+pub fn predicted_is_wsl(pref: ExecPreference, cwd: &Path) -> bool {
+    !matches!(predicted_target(pref, cwd), Some(ExecTarget::Host))
 }
 
 fn wsl_command() -> Command {

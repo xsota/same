@@ -162,7 +162,8 @@ impl SameAppView {
         if mode == ApprovalMode::Plan
             && self
                 .config
-                .find_provider(&session.provider_id)
+                .provider_for_scope(&session.provider_id, self.session_provider_scope(session))
+                .as_ref()
                 .is_some_and(|provider| {
                     !same_agent::AgentManager::provider_capabilities(provider).supports_read_only
                 })
@@ -279,12 +280,13 @@ impl SameAppView {
                 ))
                 .into_any_element();
         }
-        let supports_plan =
-            self.config
-                .find_provider(&session.provider_id)
-                .is_none_or(|provider| {
-                    same_agent::AgentManager::provider_capabilities(provider).supports_read_only
-                });
+        let supports_plan = self
+            .config
+            .provider_for_scope(&session.provider_id, self.session_provider_scope(session))
+            .as_ref()
+            .is_none_or(|provider| {
+                same_agent::AgentManager::provider_capabilities(provider).supports_read_only
+            });
         let current = self.session_mode(session);
         let view = cx.entity().downgrade();
         let sid = session.id.clone();

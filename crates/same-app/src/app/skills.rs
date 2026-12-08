@@ -607,11 +607,9 @@ impl SameAppView {
         self.skills_ui.syncing = true;
         let synchronizer = self.skills_ui.synchronizer.clone();
         let providers: Vec<ProviderConfig> = self
-            .config
-            .providers
-            .iter()
+            .workspace_providers()
+            .into_iter()
             .filter(|p| p.enabled)
-            .cloned()
             .collect();
         let project_id = self.selected_project_id.clone();
         let resolution = self.skills_ui.resolution.clone();
@@ -783,28 +781,25 @@ impl SameAppView {
     }
 
     fn selected_ai_provider(&self) -> Option<ProviderConfig> {
-        let is_selectable = |p: &&ProviderConfig| {
+        let is_selectable = |p: &ProviderConfig| {
             self.is_provider_visible_in_workspace(p)
                 && same_agent::AgentManager::provider_capabilities(p).supports_read_only
                 && !self
                     .provider_quota_summary(&p.id)
                     .is_some_and(|q| q.exhausted)
         };
+        let ws_providers = self.workspace_providers();
         if let Some(explicit) = self.skills_ui.ai_provider_id.as_deref() {
-            return self
-                .config
-                .providers
-                .iter()
-                .find(|p| p.id == explicit && is_selectable(p))
-                .cloned();
+            return ws_providers
+                .into_iter()
+                .find(|p| p.id == explicit && is_selectable(p));
         }
         let default_id = &self.config.default_provider_id;
-        self.config
-            .providers
+        ws_providers
             .iter()
             .find(|p| p.id == *default_id && is_selectable(p))
-            .or_else(|| self.config.providers.iter().find(is_selectable))
             .cloned()
+            .or_else(|| ws_providers.into_iter().find(is_selectable))
     }
 
     fn trigger_ai_skill_generation(&mut self, cx: &mut Context<Self>) {
@@ -1418,14 +1413,12 @@ impl SameAppView {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let enabled_providers: Vec<ProviderConfig> = self
-            .config
-            .providers
-            .iter()
+            .workspace_providers()
+            .into_iter()
             .filter(|p| {
                 self.is_provider_visible_in_workspace(p)
                     && same_agent::AgentManager::provider_capabilities(p).supports_read_only
             })
-            .cloned()
             .collect();
         let active_provider_id = self
             .selected_ai_provider()
@@ -2772,9 +2765,9 @@ impl SameAppView {
                                         "AGENT DEPLOYMENT STATUS",
                                     )),
                             )
-                            .children(self.config.providers.iter().map(|provider| {
+                            .children(self.workspace_providers().into_iter().map(|provider| {
                                 let dep = deployments.iter().find(|d| d.provider_id == provider.id);
-                                let method = provider_skill_method(provider);
+                                let method = provider_skill_method(&provider);
                                 let (st_label, st_color): (&str, Hsla) = match dep.map(|d| d.status)
                                 {
                                     Some(SkillDeploymentStatus::Synced) => {

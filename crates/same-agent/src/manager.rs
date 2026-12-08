@@ -17,8 +17,8 @@ use same_acp::{
 };
 use same_core::{
     ApprovalMode, EventBus, ModelInfo, PermissionOption, PermissionRequest, ProviderCapabilities,
-    ProviderConfig, ProviderKind, SameEvent, SessionStatus, SlashCommandInfo, ToolCallRecord,
-    ToolCallStatus, MAX_CONCURRENT_SESSIONS, MIN_CONCURRENT_SESSIONS,
+    ProviderConfig, ProviderEnvScope, ProviderKind, SameEvent, SessionStatus, SlashCommandInfo,
+    ToolCallRecord, ToolCallStatus, MAX_CONCURRENT_SESSIONS, MIN_CONCURRENT_SESSIONS,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -94,6 +94,7 @@ pub enum ProviderSetup {
 
 #[derive(Debug, Clone)]
 pub struct SetupOutcome {
+    pub scope: ProviderEnvScope,
     pub message: String,
     /// Absolute path of a freshly installed CLI the app should use, when
     /// it is not on the app's PATH yet.
@@ -903,8 +904,9 @@ impl AgentManager {
         exec: ExecPreference,
         cwd: &Path,
     ) -> ProviderCheckResult {
-        let caps = Self::provider_capabilities(provider);
         let target = resolve_target(exec, cwd).await;
+        let provider = &provider.for_scope(crate::env_scope_for_target(&target));
+        let caps = Self::provider_capabilities(provider);
         let mut cmd = build_command(
             &target,
             &provider.command,
@@ -961,15 +963,23 @@ impl AgentManager {
                     target: target.label(),
                 }
             }
-            Err(e) => ProviderCheckResult {
-                provider_id: provider.id.clone(),
-                available: false,
-                cli_missing: e.kind() == std::io::ErrorKind::NotFound,
-                auth_status: ProviderAuthStatus::Unknown,
-                detail: format!("Not found ({}): {e}", provider.command),
-                capabilities: caps,
-                target: target.label(),
-            },
+            Err(e) => {
+                let cli_missing = e.kind() == std::io::ErrorKind::NotFound;
+                let detail = if cli_missing {
+                    format!("Not found ({}): {e}", provider.command)
+                } else {
+                    format!("Failed to run ({}): {e}", provider.command)
+                };
+                ProviderCheckResult {
+                    provider_id: provider.id.clone(),
+                    available: false,
+                    cli_missing,
+                    auth_status: ProviderAuthStatus::Unknown,
+                    detail,
+                    capabilities: caps,
+                    target: target.label(),
+                }
+            }
         }
     }
 
@@ -1139,7 +1149,8 @@ impl AgentManager {
         cwd: &Path,
     ) -> (String, Result<crate::discovery::Discovered>) {
         let target = resolve_target(exec, cwd).await;
-        let res = crate::discovery::discover_models(provider, &target, cwd).await;
+        let provider = provider.for_scope(crate::env_scope_for_target(&target));
+        let res = crate::discovery::discover_models(&provider, &target, cwd).await;
         if let Ok(found) = &res {
             if let Some(state) = &found.acp_defaults {
                 self.record_acp_defaults(&provider.id, state).await;
@@ -1157,7 +1168,8 @@ impl AgentManager {
         cwd: &Path,
     ) -> (String, Result<same_core::QuotaReport>) {
         let target = resolve_target(exec, cwd).await;
-        let res = crate::quota::fetch_quota(provider, &target, cwd).await;
+        let provider = provider.for_scope(crate::env_scope_for_target(&target));
+        let res = crate::quota::fetch_quota(&provider, &target, cwd).await;
         (target.label(), res)
     }
 
@@ -1171,7 +1183,8 @@ impl AgentManager {
         days: u32,
     ) -> (String, Result<(same_core::StatsReport, Option<PathBuf>)>) {
         let target = resolve_target(exec, cwd).await;
-        let res = crate::stats::fetch_stats(provider, &target, cwd, days).await;
+        let provider = provider.for_scope(crate::env_scope_for_target(&target));
+        let res = crate::stats::fetch_stats(&provider, &target, cwd, days).await;
         (target.label(), res)
     }
 
@@ -1197,12 +1210,13 @@ impl AgentManager {
         cwd: PathBuf,
     ) -> Result<String> {
         let target = resolve_target(exec, &cwd).await;
+        let provider = provider.for_scope(crate::env_scope_for_target(&target));
         let (client, _rx) = AcpClient::spawn(crate::acp_profile::client_config(
-            provider, &cwd, &target, true,
+            &provider, &cwd, &target, true,
         ))
         .await?;
 
-        if crate::grok::is_grok(provider) && client.authenticated_with.is_none() {
+        if crate::grok::is_grok(&provider) && client.authenticated_with.is_none() {
             client.shutdown().await;
             anyhow::bail!("Grok authentication required. Run `grok login` or set XAI_API_KEY.");
         }
@@ -1333,6 +1347,8 @@ impl AgentManager {
         self.runtime.spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+            let target = resolve_target(exec, &cwd).await;
+            let provider = provider.for_scope(crate::env_scope_for_target(&target));
             let args: Vec<String> = match command_name(&provider.command).as_str() {
                 "claude" => vec!["auth".into(), "login".into()],
                 "codex" => vec!["login".into()],
@@ -1340,8 +1356,6 @@ impl AgentManager {
                 "agy" => vec!["acp".into(), "--login".into()],
                 _ => vec!["login".into()],
             };
-
-            let target = resolve_target(exec, &cwd).await;
             let mut cmd =
                 build_command(&target, &provider.command, &args, &cwd, &provider.env).await;
             cmd.stdin(Stdio::piped())
@@ -1468,12 +1482,14 @@ impl AgentManager {
         exec: ExecPreference,
         cwd: &Path,
     ) -> Result<SetupOutcome> {
+        let target = resolve_target(exec, cwd).await;
+        let scope = crate::env_scope_for_target(&target);
+        let provider = &provider.for_scope(scope);
         let script = match action {
             ProviderSetup::InstallCli => Self::install_script(provider)
                 .ok_or_else(|| anyhow::anyhow!("No installer is known for {}", provider.name))?,
             ProviderSetup::Login => Self::login_script(provider),
         };
-        let target = resolve_target(exec, cwd).await;
         let message = if cfg!(windows) {
             let mut cmd = build_console_command(&target, cwd, &script, true).await;
             for (k, v) in &provider.env {
@@ -1525,6 +1541,7 @@ impl AgentManager {
             }
         }
         Ok(SetupOutcome {
+            scope,
             message,
             installed_command,
         })
@@ -1549,7 +1566,10 @@ impl AgentManager {
     /// Starts a prompt turn on the given session, rejecting duplicate runs on
     /// the same session or runs exceeding `max_concurrent_sessions`.
     pub fn try_start_prompt(&self, req: PromptRequest) -> Result<()> {
-        Self::validate_prompt_mode(&req.provider, req.mode, req.read_only)?;
+        let predicted_provider = req
+            .provider
+            .for_scope(crate::predicted_env_scope(req.exec, &req.cwd));
+        Self::validate_prompt_mode(&predicted_provider, req.mode, req.read_only)?;
         {
             let mut state = self.active_state.lock().unwrap();
             if state.updating_providers.contains(&req.provider.id) {
@@ -1620,7 +1640,7 @@ impl AgentManager {
 
             let mut req = req;
             req.mode = effective_mode;
-            let (target, executable) = tokio::select! {
+            let (target, scoped_provider, executable) = tokio::select! {
                 _ = &mut cancel_rx => {
                     manager.cancellers.lock().await.remove(&sid);
                     manager.events.publish(SameEvent::SessionCancelled {
@@ -1634,10 +1654,13 @@ impl AgentManager {
                 }
                 result = async {
                     let target = resolve_target(req.exec, &req.cwd).await;
-                    let executable = executable_identity(&req.provider, &target, &req.cwd).await;
-                    (target, executable)
+                    let scope = crate::env_scope_for_target(&target);
+                    let scoped_provider = req.provider.for_scope(scope);
+                    let executable = executable_identity(&scoped_provider, &target, &req.cwd).await;
+                    (target, scoped_provider, executable)
                 } => result,
             };
+            req.provider = scoped_provider;
 
             let blocked = executable.is_some_and(|executable| {
                 let mut state = manager.active_state.lock().unwrap();
@@ -3276,6 +3299,7 @@ mod tests {
             command: "python3".into(),
             args: vec![fake],
             env: BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![],
@@ -3659,6 +3683,7 @@ mod tests {
             command: "sh".into(),
             args: vec!["-c".into(), "sleep 30".into()],
             env: std::collections::BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![],
@@ -3704,5 +3729,77 @@ mod tests {
         mgr.cancel_session("s1").await;
         mgr.cancel_session("s2").await;
         mgr.shutdown_all().await;
+    }
+
+    #[test]
+    fn env_scope_for_target_selects_host_or_wsl_overrides() {
+        let mut cfg = default_providers()
+            .into_iter()
+            .find(|p| p.id == "codex")
+            .unwrap();
+        cfg.set_connection_for_scope(
+            ProviderEnvScope::Host,
+            Some(r"C:\tools\codex.exe".into()),
+            vec!["--win".into()],
+            std::collections::BTreeMap::new(),
+            true,
+        );
+        cfg.set_connection_for_scope(
+            ProviderEnvScope::Wsl,
+            Some("/usr/local/bin/codex".into()),
+            vec!["--wsl".into()],
+            std::collections::BTreeMap::new(),
+            true,
+        );
+
+        let host_scope = crate::env_scope_for_target(&ExecTarget::Host);
+        let wsl_scope = crate::env_scope_for_target(&ExecTarget::Wsl {
+            distro: "Ubuntu".into(),
+        });
+        assert_eq!(host_scope, ProviderEnvScope::Host);
+        assert_eq!(wsl_scope, ProviderEnvScope::Wsl);
+        assert_eq!(cfg.for_scope(host_scope).command, r"C:\tools\codex.exe");
+        assert_eq!(cfg.for_scope(host_scope).args, vec!["--win"]);
+        assert_eq!(cfg.for_scope(wsl_scope).command, "/usr/local/bin/codex");
+        assert_eq!(cfg.for_scope(wsl_scope).args, vec!["--wsl"]);
+    }
+
+    #[tokio::test]
+    async fn check_provider_distinguishes_not_found_from_other_launch_errors() {
+        let mgr = AgentManager::new(EventBus::new(8), tokio::runtime::Handle::current());
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = ProviderConfig {
+            id: "missing-test".into(),
+            name: "Missing".into(),
+            kind: ProviderKind::Acp,
+            enabled: true,
+            command: "same-definitely-nonexistent-binary-xyz".into(),
+            args: vec![],
+            env: std::collections::BTreeMap::new(),
+            wsl: None,
+            default_model: None,
+            default_effort: None,
+            models: vec![],
+            description: String::new(),
+        };
+        let res_missing = mgr
+            .check_provider(&missing, ExecPreference::Host, dir.path())
+            .await;
+        assert!(!res_missing.available);
+        assert!(res_missing.cli_missing);
+        assert!(res_missing.detail.starts_with("Not found ("));
+
+        // Existing non-executable path (a directory) triggers a launch error other than NotFound.
+        let non_exec = ProviderConfig {
+            command: dir.path().to_string_lossy().into_owned(),
+            ..missing
+        };
+        let res_err = mgr
+            .check_provider(&non_exec, ExecPreference::Host, dir.path())
+            .await;
+        assert!(!res_err.available);
+        assert!(!res_err.cli_missing);
+        assert!(res_err.detail.starts_with("Failed to run ("));
     }
 }

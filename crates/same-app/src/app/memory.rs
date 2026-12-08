@@ -318,8 +318,10 @@ impl SameAppView {
 
     pub(super) fn resolve_consolidation_provider(
         &self,
+        scope: same_core::ProviderEnvScope,
     ) -> Result<(ProviderConfig, Option<String>), String> {
         let lang = self.config.language;
+        let scoped_providers = self.config.providers_for_scope(scope);
         let eligible = |p: &&ProviderConfig| {
             p.enabled && same_agent::AgentManager::provider_capabilities(p).supports_read_only
         };
@@ -331,9 +333,7 @@ impl SameAppView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match self
-                .config
-                .providers
+            match scoped_providers
                 .iter()
                 .find(|p| eligible(p) && p.id == explicit_id)
             {
@@ -352,11 +352,10 @@ impl SameAppView {
                 }
             }
         } else {
-            self.config
-                .providers
+            scoped_providers
                 .iter()
                 .find(|p| eligible(p) && p.id == self.config.default_provider_id)
-                .or_else(|| self.config.providers.iter().find(eligible))
+                .or_else(|| scoped_providers.iter().find(eligible))
                 .cloned()
                 .ok_or_else(|| {
                     t(
@@ -404,7 +403,8 @@ impl SameAppView {
         if self.memory_ui.consolidating {
             return;
         }
-        let (provider, model) = match self.resolve_consolidation_provider() {
+        let scope = self.project_provider_scope(&project_id);
+        let (provider, model) = match self.resolve_consolidation_provider(scope) {
             Ok(pair) => pair,
             Err(msg) => {
                 self.note(NoteKind::Warning, msg);
@@ -445,7 +445,8 @@ impl SameAppView {
         if self.memory_ui.consolidating {
             return;
         }
-        let (provider, model) = match self.resolve_consolidation_provider() {
+        let scope = self.project_provider_scope(&project_id);
+        let (provider, model) = match self.resolve_consolidation_provider(scope) {
             Ok(pair) => pair,
             Err(msg) => {
                 self.note(NoteKind::Warning, msg);
@@ -1156,15 +1157,19 @@ impl SameAppView {
             let selected_prov = self.config.memory.consolidation_provider_id.clone();
             let busy = self.memory_ui.consolidating;
             let pid_for_consolidate = viewing_project_id.clone();
+            let scope = viewing_project_id
+                .as_deref()
+                .map(|pid| self.project_provider_scope(pid))
+                .unwrap_or_else(|| self.workspace_provider_scope());
             let enabled_providers: Vec<(String, String)> = self
                 .config
-                .providers
-                .iter()
+                .providers_for_scope(scope)
+                .into_iter()
                 .filter(|p| {
                     p.enabled
                         && same_agent::AgentManager::provider_capabilities(p).supports_read_only
                 })
-                .map(|p| (p.id.clone(), p.name.clone()))
+                .map(|p| (p.id, p.name))
                 .collect();
 
             div()

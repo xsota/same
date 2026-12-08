@@ -557,7 +557,8 @@ impl SameAppView {
         if self.quest_ui.consolidating_quest_ids.contains(&quest_id) {
             return false;
         }
-        let (provider, model) = match self.resolve_consolidation_provider() {
+        let scope = self.project_provider_scope(&project_id);
+        let (provider, model) = match self.resolve_consolidation_provider(scope) {
             Ok(pair) => pair,
             Err(msg) => {
                 self.logs.push(format!(
@@ -890,9 +891,10 @@ impl SameAppView {
         if let Some(Some(ref new_provider_id)) =
             model_override.as_ref().and_then(|o| o.provider_id.as_ref())
         {
+            let scope = self.project_provider_scope(&pid);
             if !self
                 .config
-                .find_provider(new_provider_id)
+                .provider_for_scope(new_provider_id, scope)
                 .is_some_and(|p| p.enabled)
             {
                 self.note(
@@ -966,10 +968,11 @@ impl SameAppView {
         };
         if let Some(Some(ref new_provider_id)) = provider_id {
             let trimmed = new_provider_id.trim();
+            let scope = self.project_provider_scope(&pid);
             if !trimmed.is_empty()
                 && !self
                     .config
-                    .find_provider(trimmed)
+                    .provider_for_scope(trimmed, scope)
                     .is_some_and(|p| p.enabled)
             {
                 self.note(
@@ -1472,7 +1475,8 @@ impl SameAppView {
                 continue;
             };
 
-            let provider = match self.resolve_member_provider(member) {
+            let quest_scope = self.project_provider_scope(&project.id);
+            let provider = match self.resolve_member_provider(member, quest_scope) {
                 Ok(p) => p,
                 Err(msg) => {
                     let _ = self.storage.record_task_setup_error(&task.id, &msg);
@@ -2024,7 +2028,8 @@ impl SameAppView {
                 continue;
             }
 
-            let provider = match self.resolve_member_provider(member) {
+            let quest_scope = self.project_provider_scope(&project.id);
+            let provider = match self.resolve_member_provider(member, quest_scope) {
                 Ok(p) => p,
                 Err(msg) => {
                     self.logs.push(format!(
@@ -2592,21 +2597,21 @@ impl SameAppView {
         // provider intentionally surfaced even in FullAccess mode) to the Party Leader for
         // first-line triage before escalating to the human user. Routine FullAccess tool calls
         // are already auto-allowed inside same-agent's provider adapters before reaching here.
+        let quest_scope = self.project_provider_scope(&quest.project_id);
         let leader_provider_and_model = quest
             .leader_session_id
             .as_deref()
             .and_then(|lsid| self.storage.get_session(lsid).ok().flatten())
             .and_then(|ls| {
                 self.config
-                    .find_provider(&ls.provider_id)
+                    .provider_for_scope(&ls.provider_id, quest_scope)
                     .filter(|p| {
                         p.enabled
                             && same_agent::AgentManager::provider_capabilities(p).supports_read_only
                     })
-                    .cloned()
                     .map(|p| (p, ls.model))
             })
-            .or_else(|| self.resolve_consolidation_provider().ok());
+            .or_else(|| self.resolve_consolidation_provider(quest_scope).ok());
 
         let Some((leader_provider, leader_model)) = leader_provider_and_model else {
             // No available Leader provider -> fall back to asking the user directly.
@@ -3074,11 +3079,11 @@ impl SameAppView {
         let Some(leader_session) = leader_session else {
             return false;
         };
+        let quest_scope = self.project_provider_scope(&project.id);
         let Some(provider) = self
             .config
-            .find_provider(&leader_session.provider_id)
+            .provider_for_scope(&leader_session.provider_id, quest_scope)
             .filter(|p| p.enabled)
-            .cloned()
         else {
             return false;
         };
@@ -3311,11 +3316,11 @@ impl SameAppView {
         let Some(leader_session) = leader_session else {
             return;
         };
+        let quest_scope = self.project_provider_scope(&project.id);
         let Some(provider) = self
             .config
-            .find_provider(&leader_session.provider_id)
+            .provider_for_scope(&leader_session.provider_id, quest_scope)
             .filter(|p| p.enabled)
-            .cloned()
         else {
             return;
         };
@@ -3529,6 +3534,7 @@ impl SameAppView {
     fn resolve_member_provider(
         &self,
         member: &PartyMemberRuntime,
+        scope: same_core::ProviderEnvScope,
     ) -> Result<same_core::ProviderConfig, String> {
         if let Some(pid) = member
             .provider_id
@@ -3538,9 +3544,8 @@ impl SameAppView {
         {
             return self
                 .config
-                .find_provider(pid)
+                .provider_for_scope(pid, scope)
                 .filter(|p| p.enabled)
-                .cloned()
                 .ok_or_else(|| {
                     format!(
                         "Approved provider '{}' for member '{}' is disabled or unavailable; re-enable it or override the member's provider.",
@@ -3548,11 +3553,12 @@ impl SameAppView {
                     )
                 });
         }
-        self.config
-            .find_provider(&self.config.default_provider_id)
-            .filter(|p| p.enabled)
+        let scoped_providers = self.config.providers_for_scope(scope);
+        scoped_providers
+            .iter()
+            .find(|p| p.id == self.config.default_provider_id && p.enabled)
             .cloned()
-            .or_else(|| self.config.providers.iter().find(|p| p.enabled).cloned())
+            .or_else(|| scoped_providers.into_iter().find(|p| p.enabled))
             .ok_or_else(|| format!("No enabled provider available for member '{}'", member.name))
     }
 }

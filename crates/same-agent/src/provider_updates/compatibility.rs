@@ -56,6 +56,7 @@ mod tests {
             command: "claude".into(),
             args: vec![],
             env: BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![],

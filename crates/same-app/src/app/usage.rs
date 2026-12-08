@@ -163,9 +163,8 @@ impl SameAppView {
         let context = self.exec_label();
         let now = Utc::now();
         let stale: Vec<ProviderConfig> = self
-            .config
-            .providers
-            .iter()
+            .workspace_providers()
+            .into_iter()
             .filter(|p| self.is_provider_visible_in_workspace(p) && reports_quota(p))
             .filter(|p| only.is_none_or(|id| p.id == id))
             .filter(|p| !self.quotas_fetching.contains(&p.id))
@@ -176,7 +175,6 @@ impl SameAppView {
                         || (now - e.attempted_at).to_std().unwrap_or_default() >= max_age
                 }
             })
-            .cloned()
             .collect();
         let pref = self.exec_pref();
         let cwd = self.exec_cwd();
@@ -269,8 +267,11 @@ impl SameAppView {
             }))
             .into_any_element();
 
-        let providers: Vec<&ProviderConfig> =
-            self.config.providers.iter().filter(|p| p.enabled).collect();
+        let providers: Vec<ProviderConfig> = self
+            .workspace_providers()
+            .into_iter()
+            .filter(|p| p.enabled)
+            .collect();
 
         let body = div()
             .v_flex()
@@ -304,7 +305,7 @@ impl SameAppView {
             .children(
                 providers
                     .into_iter()
-                    .map(|p| self.render_quota_card(p, lang, &theme)),
+                    .map(|p| self.render_quota_card(&p, lang, &theme)),
             )
             .child(div().pt_4().child(self.render_token_stats(cx)));
 
@@ -610,10 +611,9 @@ impl SameAppView {
         let lang = self.config.language;
         let now = Utc::now();
         let context = self.exec_label();
-        let providers: Vec<&ProviderConfig> = self
-            .config
-            .providers
-            .iter()
+        let providers: Vec<ProviderConfig> = self
+            .workspace_providers()
+            .into_iter()
             .filter(|p| self.is_provider_visible_in_workspace(p) && reports_quota(p))
             .collect();
         let on_usage = self.is_viewing_section(SettingsSection::Usage);

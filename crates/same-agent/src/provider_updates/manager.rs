@@ -13,7 +13,7 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use same_acp::exec::{clear_path_cache, resolve_target, ExecPreference};
 use same_core::{
-    is_newer_semver, CompatibilityStatus, ProviderConfig, ProviderUpdateStatus,
+    is_newer_semver, CompatibilityStatus, ProviderConfig, ProviderEnvScope, ProviderUpdateStatus,
     ProviderVersionState, ReleaseChannel,
 };
 use std::collections::{HashMap, HashSet};
@@ -48,8 +48,8 @@ pub struct ProviderUpdateManager {
     checker: ProviderVersionChecker,
     compatibility: ProviderCompatibilityChecker,
     updater: ProviderUpdater,
-    states: Arc<Mutex<HashMap<String, ProviderVersionState>>>,
-    in_flight_updates: Arc<Mutex<HashSet<String>>>,
+    states: Arc<Mutex<HashMap<(ProviderEnvScope, String), ProviderVersionState>>>,
+    in_flight_updates: Arc<Mutex<HashSet<(ProviderEnvScope, String)>>>,
 }
 
 impl ProviderUpdateManager {
@@ -64,15 +64,31 @@ impl ProviderUpdateManager {
         }
     }
 
+    pub fn cached_state_for_scope(
+        &self,
+        scope: ProviderEnvScope,
+        provider_id: &str,
+    ) -> Option<ProviderVersionState> {
+        self.states
+            .lock()
+            .ok()?
+            .get(&(scope, provider_id.to_string()))
+            .cloned()
+    }
+
     pub fn cached_state(&self, provider_id: &str) -> Option<ProviderVersionState> {
-        self.states.lock().ok()?.get(provider_id).cloned()
+        self.cached_state_for_scope(ProviderEnvScope::Host, provider_id)
+    }
+
+    pub fn is_updating_for_scope(&self, scope: ProviderEnvScope, provider_id: &str) -> bool {
+        self.in_flight_updates
+            .lock()
+            .map(|g| g.contains(&(scope, provider_id.to_string())))
+            .unwrap_or(false)
     }
 
     pub fn is_updating(&self, provider_id: &str) -> bool {
-        self.in_flight_updates
-            .lock()
-            .map(|g| g.contains(provider_id))
-            .unwrap_or(false)
+        self.is_updating_for_scope(ProviderEnvScope::Host, provider_id)
     }
 
     /// Detects installation and checks for updates for a single provider.
@@ -85,10 +101,12 @@ impl ProviderUpdateManager {
         force: bool,
     ) -> ProviderVersionState {
         let target = resolve_target(exec, cwd).await;
-        let installation = self.detector.detect(provider, &target, cwd).await;
-        let spec = resolve_spec(provider);
+        let scope = crate::env_scope_for_target(&target);
+        let provider = provider.for_scope(scope);
+        let installation = self.detector.detect(&provider, &target, cwd).await;
+        let spec = resolve_spec(&provider);
 
-        let previous = self.cached_state(&provider.id);
+        let previous = self.cached_state_for_scope(scope, &provider.id);
         let prev_log = previous.as_ref().and_then(|s| s.last_update_log.clone());
         let prev_err = previous.as_ref().and_then(|s| s.last_update_error.clone());
         let prev_updated_at = previous.as_ref().and_then(|s| s.last_updated_at);
@@ -112,7 +130,7 @@ impl ProviderUpdateManager {
 
         let update_cmd = if installation.installed {
             resolve_update_command(
-                provider,
+                &provider,
                 spec,
                 &installation.install_method,
                 installation.install_detail.as_deref(),
@@ -158,7 +176,7 @@ impl ProviderUpdateManager {
         };
 
         if let Ok(mut guard) = self.states.lock() {
-            guard.insert(provider.id.clone(), state.clone());
+            guard.insert((scope, provider.id.clone()), state.clone());
         }
         state
     }
@@ -178,13 +196,16 @@ impl ProviderUpdateManager {
         cache_ttl_minutes: u64,
     ) -> Result<ProviderUpdateOutcome> {
         let target = resolve_target(exec, cwd).await;
-        let identity = executable_identity(provider, &target, cwd).await;
-        let key = installation_key(&provider.command);
-        let mut affected = vec![provider];
-        for other in other_providers
+        let scope = crate::env_scope_for_target(&target);
+        let provider = provider.for_scope(scope);
+        let scoped_others: Vec<ProviderConfig> = other_providers
             .iter()
-            .filter(|other| other.id != provider.id)
-        {
+            .map(|other| other.for_scope(scope))
+            .collect();
+        let identity = executable_identity(&provider, &target, cwd).await;
+        let key = installation_key(&provider.command);
+        let mut affected = vec![&provider];
+        for other in scoped_others.iter().filter(|other| other.id != provider.id) {
             let same_cli = if installation_key(&other.command) == key {
                 true
             } else if let Some(identity) = &identity {
@@ -206,7 +227,7 @@ impl ProviderUpdateManager {
         let update_reservation = agent_manager.reserve_provider_update(&affected_ids, identity)?;
 
         // Guard 2: prevent duplicate concurrent updates of the same installation.
-        let inflight_key = installation_key(&provider.command);
+        let inflight_key = (scope, installation_key(&provider.command));
         {
             let mut inflight = self.in_flight_updates.lock().unwrap();
             if !inflight.insert(inflight_key.clone()) {
@@ -215,12 +236,12 @@ impl ProviderUpdateManager {
         }
         let _inflight_guard = InFlightGuard {
             set: self.in_flight_updates.clone(),
-            provider_id: inflight_key,
+            key: inflight_key,
         };
 
         // Re-detect installation right before updating so we always respect the
         // current installation method.
-        let installation = self.detector.detect(provider, &target, cwd).await;
+        let installation = self.detector.detect(&provider, &target, cwd).await;
         if !installation.installed {
             bail!(
                 "'{}' is not installed in {}.",
@@ -230,9 +251,9 @@ impl ProviderUpdateManager {
         }
         let previous_version = installation.current_version.clone();
 
-        let spec = resolve_spec(provider);
+        let spec = resolve_spec(&provider);
         let Some(cmd_spec) = resolve_update_command(
-            provider,
+            &provider,
             spec,
             &installation.install_method,
             installation.install_detail.as_deref(),
@@ -278,7 +299,7 @@ impl ProviderUpdateManager {
 
         // Re-detect installation, version, auth, capabilities, and models.
         let mut new_state = self
-            .check_provider(provider, exec, cwd, cache_ttl_minutes, true)
+            .check_provider(&provider, exec, cwd, cache_ttl_minutes, true)
             .await;
         let after_version = new_state.installation.current_version.clone();
         let (advanced, downgraded) = match (previous_version.as_deref(), after_version.as_deref()) {
@@ -335,12 +356,12 @@ impl ProviderUpdateManager {
             ));
         }
         if let Ok(mut guard) = self.states.lock() {
-            guard.insert(provider.id.clone(), new_state.clone());
+            guard.insert((scope, provider.id.clone()), new_state.clone());
         }
 
-        let check = Some(agent_manager.check_provider(provider, exec, cwd).await);
+        let check = Some(agent_manager.check_provider(&provider, exec, cwd).await);
         let (target_label, discovered) = if succeeded {
-            let (label, res) = agent_manager.discover_models(provider, exec, cwd).await;
+            let (label, res) = agent_manager.discover_models(&provider, exec, cwd).await;
             (label, res.ok())
         } else {
             (target.label(), None)
@@ -360,14 +381,14 @@ impl ProviderUpdateManager {
 }
 
 struct InFlightGuard {
-    set: Arc<Mutex<HashSet<String>>>,
-    provider_id: String,
+    set: Arc<Mutex<HashSet<(ProviderEnvScope, String)>>>,
+    key: (ProviderEnvScope, String),
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.set.lock() {
-            guard.remove(&self.provider_id);
+            guard.remove(&self.key);
         }
     }
 }

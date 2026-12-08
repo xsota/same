@@ -840,10 +840,12 @@ impl SameAppView {
         match mode {
             WorkdirMode::Shared | WorkdirMode::ReadOnly => {
                 if mode == WorkdirMode::ReadOnly {
-                    if let Some(sess) = self.sessions.iter().find(|s| s.id == sid) {
+                    if let Some(sess) = self.sessions.iter().find(|s| s.id == sid).cloned() {
+                        let scope = self.session_provider_scope(&sess);
                         let caps = self
                             .config
-                            .find_provider(&sess.provider_id)
+                            .provider_for_scope(&sess.provider_id, scope)
+                            .as_ref()
                             .map(AgentManager::provider_capabilities);
                         if caps.is_some_and(|c| !c.supports_read_only) {
                             self.note(

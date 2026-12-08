@@ -273,6 +273,7 @@ mod tests {
             command: command.into(),
             args: vec![],
             env: Default::default(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![],

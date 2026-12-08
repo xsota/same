@@ -1,4 +1,6 @@
-use crate::models::{ApprovalMode, HandoffMode, ProviderConfig, ProviderKind, WorkdirMode};
+use crate::models::{
+    ApprovalMode, HandoffMode, ProviderConfig, ProviderEnvScope, ProviderKind, WorkdirMode,
+};
 use crate::provider_version::ProviderUpdateConfig;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
@@ -308,6 +310,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             command: "opencode".to_string(),
             args: vec!["acp".to_string()],
             env: BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![],
@@ -321,6 +324,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             command: "claude".to_string(),
             args: vec![],
             env: BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![
@@ -340,6 +344,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             command: "codex".to_string(),
             args: vec![],
             env: BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![
@@ -357,6 +362,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             command: "agy".to_string(),
             args: vec!["acp".to_string()],
             env: BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![],
@@ -375,6 +381,7 @@ fn default_grok_provider() -> ProviderConfig {
         command: "grok".into(),
         args: vec!["agent".into(), "stdio".into()],
         env: BTreeMap::new(),
+        wsl: None,
         default_model: None,
         default_effort: None,
         models: vec![],
@@ -462,6 +469,14 @@ impl AppConfig {
 
     pub fn find_provider(&self, id: &str) -> Option<&ProviderConfig> {
         self.providers.iter().find(|p| p.id == id)
+    }
+
+    pub fn provider_for_scope(&self, id: &str, scope: ProviderEnvScope) -> Option<ProviderConfig> {
+        self.find_provider(id).map(|p| p.for_scope(scope))
+    }
+
+    pub fn providers_for_scope(&self, scope: ProviderEnvScope) -> Vec<ProviderConfig> {
+        self.providers.iter().map(|p| p.for_scope(scope)).collect()
     }
 
     /// The configured font size, clamped to the supported range. A
@@ -586,6 +601,171 @@ mod tests {
         assert_eq!(cfg.font_size(), Some(MIN_FONT_SIZE));
         cfg.font_size = Some(f32::NAN);
         assert_eq!(cfg.font_size(), None);
+    }
+
+    #[test]
+    fn default_config_omits_wsl_overrides() {
+        let cfg = AppConfig::default();
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!raw.contains("providers.wsl"));
+        assert!(!raw.contains("wsl ="));
+    }
+
+    #[test]
+    fn scope_mutators_isolate_host_and_wsl_when_has_wsl() {
+        let mut cfg = AppConfig::default();
+        let codex = cfg.providers.iter_mut().find(|p| p.id == "codex").unwrap();
+
+        let mut host_env = BTreeMap::new();
+        host_env.insert("CODEX_HOME".into(), r"C:\Users\me\.codex".into());
+        codex.set_connection_for_scope(
+            ProviderEnvScope::Host,
+            Some(r"C:\tools\codex.exe".into()),
+            vec!["--profile=win".into()],
+            host_env,
+            true,
+        );
+        codex.set_enabled_for_scope(ProviderEnvScope::Host, false, true);
+
+        let host = codex.for_scope(ProviderEnvScope::Host);
+        let wsl = codex.for_scope(ProviderEnvScope::Wsl);
+        assert!(!host.enabled);
+        assert_eq!(host.command, r"C:\tools\codex.exe");
+        assert_eq!(host.args, vec!["--profile=win"]);
+        assert_eq!(
+            host.env.get("CODEX_HOME").map(String::as_str),
+            Some(r"C:\Users\me\.codex")
+        );
+
+        assert!(wsl.enabled);
+        assert_eq!(wsl.command, "codex");
+        assert!(wsl.args.is_empty());
+        assert!(wsl.env.is_empty());
+        assert!(codex.is_enabled_in_any_scope(true));
+        assert!(!codex.is_enabled_in_any_scope(false));
+
+        // Mutating WSL leaves Host untouched.
+        let mut wsl_env = BTreeMap::new();
+        wsl_env.insert("CODEX_HOME".into(), "/home/me/.codex".into());
+        codex.set_connection_for_scope(
+            ProviderEnvScope::Wsl,
+            Some("/home/me/.local/bin/codex".into()),
+            vec!["--profile=linux".into()],
+            wsl_env,
+            true,
+        );
+        codex.set_enabled_for_scope(ProviderEnvScope::Wsl, false, true);
+
+        let host_after = codex.for_scope(ProviderEnvScope::Host);
+        let wsl_after = codex.for_scope(ProviderEnvScope::Wsl);
+        assert_eq!(host_after.command, r"C:\tools\codex.exe");
+        assert_eq!(host_after.args, vec!["--profile=win"]);
+        assert!(!wsl_after.enabled);
+        assert_eq!(wsl_after.command, "/home/me/.local/bin/codex");
+        assert_eq!(wsl_after.args, vec!["--profile=linux"]);
+        assert_eq!(
+            wsl_after.env.get("CODEX_HOME").map(String::as_str),
+            Some("/home/me/.codex")
+        );
+
+        // Idempotent for_scope(Wsl)
+        assert_eq!(
+            wsl_after.for_scope(ProviderEnvScope::Wsl).command,
+            wsl_after.command
+        );
+        assert_eq!(
+            wsl_after.for_scope(ProviderEnvScope::Wsl).args,
+            wsl_after.args
+        );
+        assert_eq!(
+            wsl_after.for_scope(ProviderEnvScope::Wsl).env,
+            wsl_after.env
+        );
+    }
+
+    #[test]
+    fn host_mutators_do_not_create_wsl_overrides_without_wsl() {
+        let mut cfg = AppConfig::default();
+        let claude = cfg.providers.iter_mut().find(|p| p.id == "claude").unwrap();
+        claude.set_command_for_scope(ProviderEnvScope::Host, "/opt/bin/claude".into(), false);
+        claude.set_enabled_for_scope(ProviderEnvScope::Host, false, false);
+        assert!(claude.wsl.is_none());
+    }
+
+    #[test]
+    fn legacy_windows_install_path_falls_back_to_unix_cmd_in_wsl() {
+        let mut cfg = AppConfig::default();
+        let agy = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == "antigravity")
+            .unwrap();
+        agy.command = r"C:\Users\me\AppData\Local\agy\bin\agy.exe".into();
+        assert!(agy.wsl.is_none());
+
+        assert_eq!(
+            agy.for_scope(ProviderEnvScope::Host).command,
+            r"C:\Users\me\AppData\Local\agy\bin\agy.exe"
+        );
+        assert_eq!(agy.for_scope(ProviderEnvScope::Wsl).command, "agy");
+
+        // /mnt/c/... is a Linux path inside WSL and must not be stripped.
+        agy.command = "/mnt/c/tools/agy".into();
+        assert_eq!(
+            agy.for_scope(ProviderEnvScope::Wsl).command,
+            "/mnt/c/tools/agy"
+        );
+    }
+
+    #[test]
+    fn custom_acp_for_scope_enables_only_target_scope_on_windows() {
+        let win_only = ProviderConfig::new_custom_acp_for_scope(
+            "custom-win".into(),
+            "Custom Win".into(),
+            r"C:\agents\my-acp.exe".into(),
+            vec!["--stdio".into()],
+            BTreeMap::new(),
+            String::new(),
+            ProviderEnvScope::Host,
+            true,
+        );
+        assert!(win_only.for_scope(ProviderEnvScope::Host).enabled);
+        assert!(!win_only.for_scope(ProviderEnvScope::Wsl).enabled);
+
+        let wsl_only = ProviderConfig::new_custom_acp_for_scope(
+            "custom-wsl".into(),
+            "Custom WSL".into(),
+            "/usr/local/bin/my-acp".into(),
+            vec!["--stdio".into()],
+            BTreeMap::new(),
+            String::new(),
+            ProviderEnvScope::Wsl,
+            true,
+        );
+        assert!(!wsl_only.for_scope(ProviderEnvScope::Host).enabled);
+        assert!(wsl_only.for_scope(ProviderEnvScope::Wsl).enabled);
+    }
+
+    #[test]
+    fn env_pairs_round_trip_with_windows_spaces() {
+        use crate::models::{format_env_pairs, parse_env_pairs};
+
+        let mut env = BTreeMap::new();
+        env.insert("FOO".into(), r"C:\Program Files\Bar".into());
+        env.insert("SIMPLE".into(), "123".into());
+        env.insert("EMPTY".into(), String::new());
+
+        let formatted = format_env_pairs(&env);
+        let parsed = parse_env_pairs(&formatted);
+        assert_eq!(parsed, env);
+
+        // User-typed unescaped single-backslash Windows path inside quotes also works.
+        let direct = parse_env_pairs(r#"FOO="C:\Program Files\Bar" BAR='a b'"#);
+        assert_eq!(
+            direct.get("FOO").map(String::as_str),
+            Some(r"C:\Program Files\Bar")
+        );
+        assert_eq!(direct.get("BAR").map(String::as_str), Some("a b"));
     }
 }
 

@@ -102,15 +102,14 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn stats_providers(&self) -> Vec<(&ProviderConfig, StatsSource)> {
+    pub(super) fn stats_providers(&self) -> Vec<(ProviderConfig, StatsSource)> {
         let mut seen = std::collections::HashSet::new();
-        self.config
-            .providers
-            .iter()
+        self.workspace_providers()
+            .into_iter()
             .filter(|p| p.enabled)
             .filter_map(|p| {
-                let source = stats_source(p)?;
-                stats_store_key(p, source)
+                let source = stats_source(&p)?;
+                stats_store_key(&p, source)
                     .is_none_or(|key| seen.insert(key))
                     .then_some((p, source))
             })
@@ -147,7 +146,6 @@ impl SameAppView {
                         || (now - e.attempted_at).to_std().unwrap_or_default() >= max_age
                 }
             })
-            .cloned()
             .collect();
         let pref = self.exec_pref();
         let cwd = self.exec_cwd();
@@ -270,14 +268,16 @@ impl SameAppView {
         let mut newest = std::collections::HashMap::new();
         for (provider, _) in &providers {
             if let Some((store, fetched_at)) = store_snapshot(provider) {
-                let selected = newest.entry(store).or_insert((&provider.id, fetched_at));
+                let selected = newest
+                    .entry(store)
+                    .or_insert((provider.id.clone(), fetched_at));
                 if fetched_at > selected.1 {
-                    *selected = (&provider.id, fetched_at);
+                    *selected = (provider.id.clone(), fetched_at);
                 }
             }
         }
         providers.retain(|(provider, _)| {
-            store_snapshot(provider).is_none_or(|(store, _)| newest[store].0 == &provider.id)
+            store_snapshot(provider).is_none_or(|(store, _)| newest[store].0 == provider.id)
         });
         let section = div().v_flex().gap_4().child(settings_header(
             t(lang, "トークン使用量", "Token usage"),
@@ -337,7 +337,7 @@ impl SameAppView {
     /// Per provider: the total, its split, and how the read went.
     fn render_stats_summary(
         &self,
-        providers: &[(&ProviderConfig, StatsSource)],
+        providers: &[(ProviderConfig, StatsSource)],
         lang: Language,
         theme: &Theme,
     ) -> Div {

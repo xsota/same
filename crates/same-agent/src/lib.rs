@@ -39,3 +39,22 @@ pub use skills::{
 mod acp_profile;
 pub mod grok;
 pub use slash::{codex_slash_commands, parse_codex_command, CodexCommand, CodexReviewTarget};
+
+pub fn env_scope_for_target(target: &ExecTarget) -> same_core::ProviderEnvScope {
+    if target.is_wsl() {
+        same_core::ProviderEnvScope::Wsl
+    } else {
+        same_core::ProviderEnvScope::Host
+    }
+}
+
+pub fn predicted_env_scope(
+    pref: ExecPreference,
+    cwd: &std::path::Path,
+) -> same_core::ProviderEnvScope {
+    if exec::predicted_is_wsl(pref, cwd) {
+        same_core::ProviderEnvScope::Wsl
+    } else {
+        same_core::ProviderEnvScope::Host
+    }
+}

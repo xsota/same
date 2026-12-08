@@ -13,7 +13,8 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt
 use same_agent::provider_updates::installation_key;
 use same_agent::{ProviderUpdateManager, ProviderUpdateOutcome};
 use same_core::{
-    CompatibilityStatus, Language, ProviderConfig, ProviderUpdateStatus, ProviderVersionState,
+    CompatibilityStatus, Language, ProviderConfig, ProviderEnvScope, ProviderUpdateStatus,
+    ProviderVersionState,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -31,10 +32,10 @@ const CHECK_INTERVAL_PRESETS: &[(u64, &str, &str)] = &[
 
 pub struct ProviderUpdatesUiState {
     pub manager: ProviderUpdateManager,
-    pub states: HashMap<String, ProviderVersionState>,
-    pub checking_ids: HashMap<String, u64>,
-    pub updating_ids: HashSet<String>,
-    pub expanded_logs: HashSet<String>,
+    pub states: HashMap<(ProviderEnvScope, String), ProviderVersionState>,
+    pub checking_ids: HashMap<(ProviderEnvScope, String), u64>,
+    pub updating_ids: HashSet<(ProviderEnvScope, String)>,
+    pub expanded_logs: HashSet<(ProviderEnvScope, String)>,
     /// Sequence number for version-check requests.
     pub generation: u64,
     /// Bumped only when the execution context (project / exec mode) changes,
@@ -60,36 +61,45 @@ impl ProviderUpdatesUiState {
 }
 
 impl SameAppView {
-    /// Number of providers that currently have a newer version available.
-    pub(super) fn provider_update_available_count(&self) -> usize {
+    /// Number of providers in `scope` that currently have a newer version available.
+    pub(super) fn provider_update_available_count_for(&self, scope: ProviderEnvScope) -> usize {
         self.config
-            .providers
-            .iter()
+            .providers_for_scope(scope)
+            .into_iter()
             .filter(|p| p.enabled)
             .filter(|p| {
                 self.provider_updates
                     .states
-                    .get(&p.id)
+                    .get(&(scope, p.id.clone()))
                     .is_some_and(|s| s.status.has_actionable_update())
             })
             .count()
     }
 
-    /// Number of providers that can be updated automatically right now.
-    pub(super) fn auto_updatable_providers(&self) -> Vec<ProviderConfig> {
+    /// Number of providers in the current workspace scope that currently have a
+    /// newer version available.
+    pub(super) fn provider_update_available_count(&self) -> usize {
+        self.provider_update_available_count_for(self.workspace_provider_scope())
+    }
+
+    /// Providers in `scope` that can be updated automatically right now.
+    pub(super) fn auto_updatable_providers_for(
+        &self,
+        scope: ProviderEnvScope,
+    ) -> Vec<ProviderConfig> {
         self.config
-            .providers
-            .iter()
+            .providers_for_scope(scope)
+            .into_iter()
             .filter(|p| p.enabled)
             .filter(|p| {
-                !self.provider_updates.updating_ids.contains(&p.id)
+                let key = (scope, p.id.clone());
+                !self.provider_updates.updating_ids.contains(&key)
                     && self
                         .provider_updates
                         .states
-                        .get(&p.id)
+                        .get(&key)
                         .is_some_and(|s| s.status.is_auto_updatable())
             })
-            .cloned()
             .collect()
     }
 
@@ -99,35 +109,50 @@ impl SameAppView {
     pub(super) fn on_provider_context_changed(&mut self) {
         self.provider_updates.context_generation =
             self.provider_updates.context_generation.wrapping_add(1);
-        self.provider_updates.states.clear();
-        self.provider_updates.expanded_logs.clear();
-        self.check_provider_updates(false);
+        let ws_scope = self.workspace_provider_scope();
+        self.provider_updates
+            .states
+            .retain(|(s, _), _| *s != ws_scope);
+        self.provider_updates
+            .expanded_logs
+            .retain(|(s, _)| *s != ws_scope);
+        self.check_provider_updates_for_scope(ws_scope, false);
     }
 
-    /// Other configured providers that run the same CLI installation as `provider`.
-    fn provider_aliases(&self, provider: &ProviderConfig) -> Vec<ProviderConfig> {
-        let key = installation_key(&provider.command);
+    /// Other configured providers that run the same CLI installation as `provider` in `scope`.
+    fn provider_aliases(
+        &self,
+        provider: &ProviderConfig,
+        scope: ProviderEnvScope,
+    ) -> Vec<ProviderConfig> {
+        let resolved = provider.for_scope(scope);
+        let key = installation_key(&resolved.command);
         self.config
-            .providers
-            .iter()
-            .filter(|p| p.id != provider.id && installation_key(&p.command) == key)
-            .cloned()
+            .providers_for_scope(scope)
+            .into_iter()
+            .filter(|p| p.id != resolved.id && installation_key(&p.command) == key)
             .collect()
     }
 
-    fn spawn_provider_version_check(&mut self, provider: ProviderConfig, manual: bool) {
+    fn spawn_provider_version_check(
+        &mut self,
+        provider: ProviderConfig,
+        scope: ProviderEnvScope,
+        manual: bool,
+    ) {
+        let provider = provider.for_scope(scope);
         self.provider_updates.generation = self.provider_updates.generation.wrapping_add(1);
         let generation = self.provider_updates.generation;
+        let key = (scope, provider.id.clone());
         self.provider_updates
             .checking_ids
-            .insert(provider.id.clone(), generation);
+            .insert(key.clone(), generation);
         self.provider_updates
             .states
-            .entry(provider.id.clone())
+            .entry(key)
             .or_insert_with(|| ProviderVersionState::checking(provider.id.clone()));
 
-        let pref = self.exec_pref();
-        let cwd = self.exec_cwd();
+        let (pref, cwd) = self.exec_context_for_scope(scope);
         let cache_ttl = self.config.provider_updates.effective_cache_ttl_minutes();
         let manager = self.provider_updates.manager.clone();
         let tx = self.ui_tx.clone();
@@ -136,6 +161,7 @@ impl SameAppView {
                 .check_provider(&provider, pref, &cwd, cache_ttl, manual)
                 .await;
             let _ = tx.send(UiAsyncMsg::ProviderVersionChecked {
+                scope,
                 generation,
                 state,
                 manual,
@@ -143,9 +169,15 @@ impl SameAppView {
         });
     }
 
-    /// Starts an asynchronous version check across all configured providers.
-    pub(super) fn check_provider_updates(&mut self, manual: bool) {
-        self.provider_updates.checking_ids.clear();
+    /// Starts an asynchronous version check across all configured providers for `scope`.
+    pub(super) fn check_provider_updates_for_scope(
+        &mut self,
+        scope: ProviderEnvScope,
+        manual: bool,
+    ) {
+        self.provider_updates
+            .checking_ids
+            .retain(|(s, _), _| *s != scope);
         if !manual && !self.config.provider_updates.auto_check_enabled {
             return;
         }
@@ -153,14 +185,22 @@ impl SameAppView {
             self.provider_updates.last_auto_check_at = Some(Utc::now());
         }
 
-        for provider in self.config.providers.clone() {
+        for provider in self.config.providers_for_scope(scope) {
             if (!manual && !provider.enabled)
-                || self.provider_updates.updating_ids.contains(&provider.id)
+                || self
+                    .provider_updates
+                    .updating_ids
+                    .contains(&(scope, provider.id.clone()))
             {
                 continue;
             }
-            self.spawn_provider_version_check(provider, manual);
+            self.spawn_provider_version_check(provider, scope, manual);
         }
+    }
+
+    /// Starts an asynchronous version check across all configured providers in the current workspace scope.
+    pub(super) fn check_provider_updates(&mut self, manual: bool) {
+        self.check_provider_updates_for_scope(self.workspace_provider_scope(), manual);
     }
 
     /// Periodic background timer hook: runs a cached check when the configured
@@ -182,18 +222,24 @@ impl SameAppView {
         }
     }
 
-    /// Starts updating a single provider CLI, enforcing active-session protection
+    /// Starts updating a single provider CLI in `scope`, enforcing active-session protection
     /// and duplicate-update guards.
-    pub(super) fn update_provider_cli(&mut self, provider: ProviderConfig) {
+    pub(super) fn update_provider_cli(
+        &mut self,
+        provider: ProviderConfig,
+        scope: ProviderEnvScope,
+    ) {
+        let provider = provider.for_scope(scope);
         let lang = self.config.language;
-        let aliases = self.provider_aliases(&provider);
-        let providers = self.config.providers.clone();
+        let aliases = self.provider_aliases(&provider, scope);
+        let providers = self.config.providers_for_scope(scope);
         let mut affected_ids: Vec<String> = vec![provider.id.clone()];
         affected_ids.extend(aliases.iter().map(|a| a.id.clone()));
-        if affected_ids
-            .iter()
-            .any(|id| self.provider_updates.updating_ids.contains(id))
-        {
+        if affected_ids.iter().any(|id| {
+            self.provider_updates
+                .updating_ids
+                .contains(&(scope, id.clone()))
+        }) {
             return;
         }
         let active_count: usize = affected_ids
@@ -220,10 +266,15 @@ impl SameAppView {
         }
 
         for id in &affected_ids {
-            self.provider_updates.updating_ids.insert(id.clone());
-            self.provider_updates.checking_ids.remove(id);
+            let key = (scope, id.clone());
+            self.provider_updates.updating_ids.insert(key.clone());
+            self.provider_updates.checking_ids.remove(&key);
         }
-        if let Some(st) = self.provider_updates.states.get_mut(&provider.id) {
+        if let Some(st) = self
+            .provider_updates
+            .states
+            .get_mut(&(scope, provider.id.clone()))
+        {
             st.status = ProviderUpdateStatus::Updating;
             st.last_update_error = None;
         }
@@ -231,8 +282,7 @@ impl SameAppView {
         let update_mgr = self.provider_updates.manager.clone();
         let agent_mgr = self.agent_manager.clone();
         let tx = self.ui_tx.clone();
-        let pref = self.exec_pref();
-        let cwd = self.exec_cwd();
+        let (pref, cwd) = self.exec_context_for_scope(scope);
         let cache_ttl = self.config.provider_updates.effective_cache_ttl_minutes();
         let pid = provider.id.clone();
         let context_generation = self.provider_updates.context_generation;
@@ -243,6 +293,7 @@ impl SameAppView {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiAsyncMsg::ProviderUpdated {
+                scope,
                 context_generation,
                 provider_id: pid,
                 affected_ids,
@@ -251,10 +302,10 @@ impl SameAppView {
         });
     }
 
-    /// Updates all enabled providers that have an automatic update available
+    /// Updates all enabled providers in `scope` that have an automatic update available
     /// and no currently running sessions.
-    pub(super) fn update_all_providers(&mut self) {
-        let targets = self.auto_updatable_providers();
+    pub(super) fn update_all_providers_for(&mut self, scope: ProviderEnvScope) {
+        let targets = self.auto_updatable_providers_for(scope);
         if targets.is_empty() {
             self.note(
                 NoteKind::Info,
@@ -272,7 +323,7 @@ impl SameAppView {
                 skipped_busy.push(p.name.clone());
                 continue;
             }
-            self.update_provider_cli(p);
+            self.update_provider_cli(p, scope);
         }
         if !skipped_busy.is_empty() {
             let names = skipped_busy.join(", ");
@@ -288,25 +339,30 @@ impl SameAppView {
 
     pub(super) fn handle_provider_version_checked(
         &mut self,
+        scope: ProviderEnvScope,
         generation: u64,
         state: ProviderVersionState,
         manual: bool,
     ) {
-        if self.provider_updates.checking_ids.get(&state.provider_id) != Some(&generation) {
+        let key = (scope, state.provider_id.clone());
+        if self.provider_updates.checking_ids.get(&key) != Some(&generation) {
             return;
         }
-        self.provider_updates
-            .checking_ids
-            .remove(&state.provider_id);
-        let pid = state.provider_id.clone();
+        self.provider_updates.checking_ids.remove(&key);
         // Do not overwrite an active Updating state.
-        if self.provider_updates.updating_ids.contains(&pid) {
+        if self.provider_updates.updating_ids.contains(&key) {
             return;
         }
-        self.provider_updates.states.insert(pid.clone(), state);
+        self.provider_updates.states.insert(key, state);
 
-        if manual && self.provider_updates.checking_ids.is_empty() {
-            let count = self.provider_update_available_count();
+        if manual
+            && !self
+                .provider_updates
+                .checking_ids
+                .keys()
+                .any(|(s, _)| *s == scope)
+        {
+            let count = self.provider_update_available_count_for(scope);
             let lang = self.config.language;
             if count > 0 {
                 self.pending_notes.push((
@@ -336,17 +392,25 @@ impl SameAppView {
 
     pub(super) fn handle_provider_updated(
         &mut self,
+        scope: ProviderEnvScope,
         context_generation: u64,
         provider_id: String,
         mut affected_ids: Vec<String>,
         result: Result<ProviderUpdateOutcome, String>,
     ) {
         for id in &affected_ids {
-            self.provider_updates.updating_ids.remove(id);
+            self.provider_updates
+                .updating_ids
+                .remove(&(scope, id.clone()));
         }
         if let Ok(outcome) = &result {
             for id in &outcome.affected_ids {
-                if !affected_ids.contains(id) && !self.provider_updates.updating_ids.contains(id) {
+                if !affected_ids.contains(id)
+                    && !self
+                        .provider_updates
+                        .updating_ids
+                        .contains(&(scope, id.clone()))
+                {
                     affected_ids.push(id.clone());
                 }
             }
@@ -354,33 +418,33 @@ impl SameAppView {
         let lang = self.config.language;
         let pname = self.provider_name(&provider_id);
 
+        let context_stale = scope == self.workspace_provider_scope()
+            && context_generation != self.provider_updates.context_generation;
+
         // Re-check the aliases sharing this installation (always, regardless of
         // the automatic-check setting) so their cards never stay "Updating".
-        let refresh_ids: Vec<String> =
-            if context_generation != self.provider_updates.context_generation {
-                // The execution context (project/WSL mode) changed while this update
-                // was running: discard its environment-specific results and refresh
-                // every affected provider for the current target instead.
-                affected_ids.clone()
-            } else {
-                affected_ids
-                    .iter()
-                    .filter(|id| **id != provider_id)
-                    .cloned()
-                    .collect()
-            };
+        let refresh_ids: Vec<String> = if context_stale {
+            affected_ids.clone()
+        } else {
+            affected_ids
+                .iter()
+                .filter(|id| **id != provider_id)
+                .cloned()
+                .collect()
+        };
         for id in &refresh_ids {
-            if let Some(p) = self.config.find_provider(id).cloned() {
-                if let Some(st) = self.provider_updates.states.get_mut(id) {
+            if let Some(p) = self.config.provider_for_scope(id, scope) {
+                if let Some(st) = self.provider_updates.states.get_mut(&(scope, id.clone())) {
                     st.status = ProviderUpdateStatus::Checking;
                 }
-                self.spawn_provider_version_check(p, false);
+                self.spawn_provider_version_check(p, scope, false);
             }
         }
-        if context_generation != self.provider_updates.context_generation {
+        if context_stale {
             return;
         }
 
+        let scope_key = (scope, provider_id.clone());
         match result {
             Ok(outcome) => {
                 let succeeded = outcome.state.status != ProviderUpdateStatus::UpdateFailed;
@@ -393,7 +457,7 @@ impl SameAppView {
                     .unwrap_or_default();
                 let version_changed = outcome.version_changed;
                 if let Some(check) = outcome.check {
-                    self.provider_checks.insert(provider_id.clone(), check);
+                    self.provider_checks.insert(scope_key.clone(), check);
                 }
                 if let Some(found) = outcome.discovered {
                     self.store_discovered_commands(&provider_id, &found.commands);
@@ -415,12 +479,12 @@ impl SameAppView {
                 if !succeeded || !verified {
                     self.provider_updates
                         .expanded_logs
-                        .insert(provider_id.clone());
+                        .insert(scope_key.clone());
                 }
                 let err_msg = outcome.state.last_update_error.clone();
                 self.provider_updates
                     .states
-                    .insert(provider_id.clone(), outcome.state);
+                    .insert(scope_key, outcome.state);
                 if succeeded && !verified {
                     self.pending_notes.push((
                         NoteKind::Warning,
@@ -475,13 +539,11 @@ impl SameAppView {
                 }
             }
             Err(err) => {
-                if let Some(st) = self.provider_updates.states.get_mut(&provider_id) {
+                if let Some(st) = self.provider_updates.states.get_mut(&scope_key) {
                     st.status = ProviderUpdateStatus::UpdateFailed;
                     st.last_update_error = Some(err.clone());
                 }
-                self.provider_updates
-                    .expanded_logs
-                    .insert(provider_id.clone());
+                self.provider_updates.expanded_logs.insert(scope_key);
                 self.pending_notes.push((
                     NoteKind::Error,
                     match lang {
@@ -532,9 +594,18 @@ impl SameAppView {
     pub(super) fn render_provider_update_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let lang = self.config.language;
-        let checking = !self.provider_updates.checking_ids.is_empty();
-        let updatable_count = self.auto_updatable_providers().len();
-        let updating_any = !self.provider_updates.updating_ids.is_empty();
+        let scope = self.providers_settings_scope;
+        let checking = self
+            .provider_updates
+            .checking_ids
+            .keys()
+            .any(|(s, _)| *s == scope);
+        let updatable_count = self.auto_updatable_providers_for(scope).len();
+        let updating_any = self
+            .provider_updates
+            .updating_ids
+            .iter()
+            .any(|(s, _)| *s == scope);
         let auto_check = self.config.provider_updates.auto_check_enabled;
         let interval = self
             .config
@@ -566,8 +637,8 @@ impl SameAppView {
                                 "CLI バージョン管理・アップデート",
                                 "CLI Version & Updates",
                             )))
-                            .when(self.provider_update_available_count() > 0, |el| {
-                                let n = self.provider_update_available_count();
+                            .when(self.provider_update_available_count_for(scope) > 0, |el| {
+                                let n = self.provider_update_available_count_for(scope);
                                 el.child(
                                     div()
                                         .text_xs()
@@ -599,8 +670,8 @@ impl SameAppView {
                                     } else {
                                         t(lang, "アップデート確認", "Check for updates")
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.check_provider_updates(true);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.check_provider_updates_for_scope(scope, true);
                                         cx.notify();
                                     })),
                             )
@@ -621,8 +692,8 @@ impl SameAppView {
                                     } else {
                                         t(lang, "一括アップデート", "Update all").to_string()
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.update_all_providers();
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.update_all_providers_for(scope);
                                         cx.notify();
                                     })),
                             ),
@@ -700,11 +771,13 @@ impl SameAppView {
     ) -> Div {
         let theme = cx.theme().clone();
         let lang = self.config.language;
-        let state = self.provider_updates.states.get(&p.id);
-        let is_checking = self.provider_updates.checking_ids.contains_key(&p.id);
-        let is_updating = self.provider_updates.updating_ids.contains(&p.id);
+        let scope = self.providers_settings_scope;
+        let scope_key = (scope, p.id.clone());
+        let state = self.provider_updates.states.get(&scope_key);
+        let is_checking = self.provider_updates.checking_ids.contains_key(&scope_key);
+        let is_updating = self.provider_updates.updating_ids.contains(&scope_key);
         let busy_sessions = self.agent_manager.active_sessions_for_provider(&p.id).len();
-        let logs_expanded = self.provider_updates.expanded_logs.contains(&p.id);
+        let logs_expanded = self.provider_updates.expanded_logs.contains(&scope_key);
 
         let status = if is_updating {
             ProviderUpdateStatus::Updating
@@ -972,7 +1045,7 @@ impl SameAppView {
                                     t(lang, "アップデート", "Update")
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_provider_cli(p_update.clone());
+                                    this.update_provider_cli(p_update.clone(), scope);
                                     cx.notify();
                                 })),
                         )
@@ -997,10 +1070,11 @@ impl SameAppView {
                                     t(lang, "更新ログを表示", "View update logs")
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.provider_updates.expanded_logs.remove(&pid_logs) {
+                                    let log_key = (scope, pid_logs.clone());
+                                    if !this.provider_updates.expanded_logs.remove(&log_key) {
                                         this.provider_updates
                                             .expanded_logs
-                                            .insert(pid_logs.clone());
+                                            .insert(log_key);
                                     }
                                     cx.notify();
                                 })),

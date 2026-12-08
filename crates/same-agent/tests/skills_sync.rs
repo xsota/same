@@ -130,6 +130,7 @@ fn syncs_all_p0_providers_and_isolates_concurrent_projects() -> Result<()> {
         command: "my-custom-acp".to_string(),
         args: vec![],
         env: BTreeMap::new(),
+        wsl: None,
         default_model: None,
         default_effort: None,
         models: vec![],

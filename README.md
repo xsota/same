@@ -43,7 +43,7 @@ A lightweight, local-first, multi-provider AI agent desktop workspace written in
 
 ## Windows + WSL
 
-On Windows, agents run where the project lives. A project folder inside WSL (`\\wsl.localhost\<distro>\...`) runs its agents inside that distribution, with your Linux login shell's `PATH`, so the CLIs you installed and logged in to there are used. Other folders use the Windows CLIs. Override it per project from the `⚙` menu in the chat header (Auto / Windows / WSL).
+On Windows, agents run where the project lives. A project folder inside WSL (`\\wsl.localhost\<distro>\...`) runs its agents inside that distribution, with your Linux login shell's `PATH`, so the CLIs you installed and logged in to there are used. Other folders use the Windows CLIs. Override it per project from the `⚙` menu in the chat header (Auto / Windows / WSL), and configure, test, sign in to, or update CLIs separately for Windows and WSL in **Settings → Providers**.
 
 ## Keyboard Shortcuts
 

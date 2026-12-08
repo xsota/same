@@ -402,6 +402,7 @@ mod tests {
             command: command.into(),
             args,
             env: BTreeMap::new(),
+            wsl: None,
             default_model: None,
             default_effort: None,
             models: vec![],

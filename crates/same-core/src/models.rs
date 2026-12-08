@@ -317,6 +317,53 @@ impl ProviderKind {
     }
 }
 
+/// Execution environment scope for provider connection settings.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderEnvScope {
+    #[default]
+    Host,
+    Wsl,
+}
+
+impl ProviderEnvScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Wsl => "wsl",
+        }
+    }
+}
+
+/// Optional per-environment overrides for a provider's connection settings
+/// (currently used for WSL on Windows).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderEnvOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+impl ProviderEnvOverride {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.command.is_none()
+            && self.args.is_none()
+            && self.env.is_none()
+    }
+}
+
+fn provider_wsl_is_empty(wsl: &Option<ProviderEnvOverride>) -> bool {
+    wsl.as_ref().is_none_or(ProviderEnvOverride::is_empty)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
@@ -329,6 +376,8 @@ pub struct ProviderConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "provider_wsl_is_empty")]
+    pub wsl: Option<ProviderEnvOverride>,
     #[serde(default)]
     pub default_model: Option<String>,
     /// Reasoning effort used when a session leaves it on "Default".
@@ -338,6 +387,301 @@ pub struct ProviderConfig {
     pub models: Vec<String>,
     #[serde(default)]
     pub description: String,
+}
+
+impl ProviderConfig {
+    fn builtin_default_unix_command(id: &str) -> Option<&'static str> {
+        match id {
+            "opencode" => Some("opencode"),
+            "claude" => Some("claude"),
+            "codex" => Some("codex"),
+            "antigravity" => Some("agy"),
+            "grok" => Some("grok"),
+            _ => None,
+        }
+    }
+
+    fn looks_like_windows_host_path(cmd: &str) -> bool {
+        let trimmed = cmd.trim();
+        let b = trimmed.as_bytes();
+        let drive_path = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/');
+        let unc_path = trimmed.starts_with(r"\\");
+        drive_path || unc_path
+    }
+
+    fn fallback_wsl_command(&self) -> String {
+        if Self::looks_like_windows_host_path(&self.command) {
+            Self::builtin_default_unix_command(&self.id)
+                .map(str::to_string)
+                .unwrap_or_else(|| self.command.clone())
+        } else {
+            self.command.clone()
+        }
+    }
+
+    /// Returns a view of this provider resolved for `scope`.
+    pub fn for_scope(&self, scope: ProviderEnvScope) -> ProviderConfig {
+        match scope {
+            ProviderEnvScope::Host => self.clone(),
+            ProviderEnvScope::Wsl => {
+                let wsl = self.wsl.as_ref();
+                let enabled = wsl.and_then(|w| w.enabled).unwrap_or(self.enabled);
+                let command = wsl
+                    .and_then(|w| w.command.clone())
+                    .unwrap_or_else(|| self.fallback_wsl_command());
+                let args = wsl
+                    .and_then(|w| w.args.clone())
+                    .unwrap_or_else(|| self.args.clone());
+                let env = wsl
+                    .and_then(|w| w.env.clone())
+                    .unwrap_or_else(|| self.env.clone());
+                ProviderConfig {
+                    id: self.id.clone(),
+                    name: self.name.clone(),
+                    kind: self.kind,
+                    enabled,
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: env.clone(),
+                    wsl: Some(ProviderEnvOverride {
+                        enabled: Some(enabled),
+                        command: Some(command),
+                        args: Some(args),
+                        env: Some(env),
+                    }),
+                    default_model: self.default_model.clone(),
+                    default_effort: self.default_effort.clone(),
+                    models: self.models.clone(),
+                    description: self.description.clone(),
+                }
+            }
+        }
+    }
+
+    /// Whether this provider is enabled in Host or (when `has_wsl`) WSL.
+    pub fn is_enabled_in_any_scope(&self, has_wsl: bool) -> bool {
+        self.enabled || (has_wsl && self.for_scope(ProviderEnvScope::Wsl).enabled)
+    }
+
+    /// Updates `enabled` only for `scope`, pinning WSL's prior value if needed.
+    pub fn set_enabled_for_scope(&mut self, scope: ProviderEnvScope, enabled: bool, has_wsl: bool) {
+        match scope {
+            ProviderEnvScope::Host => {
+                if has_wsl {
+                    let wsl = self.wsl.get_or_insert_with(Default::default);
+                    wsl.enabled.get_or_insert(self.enabled);
+                }
+                self.enabled = enabled;
+            }
+            ProviderEnvScope::Wsl => {
+                self.wsl.get_or_insert_with(Default::default).enabled = Some(enabled);
+            }
+        }
+    }
+
+    /// Updates `command` only for `scope`, pinning WSL's prior value if needed.
+    pub fn set_command_for_scope(
+        &mut self,
+        scope: ProviderEnvScope,
+        command: String,
+        has_wsl: bool,
+    ) {
+        match scope {
+            ProviderEnvScope::Host => {
+                if has_wsl {
+                    let prev_wsl = self.fallback_wsl_command();
+                    let wsl = self.wsl.get_or_insert_with(Default::default);
+                    wsl.command.get_or_insert(prev_wsl);
+                }
+                self.command = command;
+            }
+            ProviderEnvScope::Wsl => {
+                self.wsl.get_or_insert_with(Default::default).command = Some(command);
+            }
+        }
+    }
+
+    /// Updates `command`, `args`, and `env` only for `scope`.
+    pub fn set_connection_for_scope(
+        &mut self,
+        scope: ProviderEnvScope,
+        command: Option<String>,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        has_wsl: bool,
+    ) {
+        let command = command.filter(|c| !c.is_empty());
+        match scope {
+            ProviderEnvScope::Host => {
+                if has_wsl {
+                    let prev_wsl_cmd = self.fallback_wsl_command();
+                    let wsl = self.wsl.get_or_insert_with(Default::default);
+                    if command.is_some() {
+                        wsl.command.get_or_insert(prev_wsl_cmd);
+                    }
+                    wsl.args.get_or_insert_with(|| self.args.clone());
+                    wsl.env.get_or_insert_with(|| self.env.clone());
+                }
+                if let Some(cmd) = command {
+                    self.command = cmd;
+                }
+                self.args = args;
+                self.env = env;
+            }
+            ProviderEnvScope::Wsl => {
+                let fallback_cmd = self.fallback_wsl_command();
+                let wsl = self.wsl.get_or_insert_with(Default::default);
+                if let Some(cmd) = command {
+                    wsl.command = Some(cmd);
+                } else if wsl.command.is_none() {
+                    wsl.command = Some(fallback_cmd);
+                }
+                wsl.args = Some(args);
+                wsl.env = Some(env);
+            }
+        }
+    }
+
+    /// Creates a new custom ACP provider enabled in `scope` (and disabled in the
+    /// opposite scope when `has_wsl` is true).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_custom_acp_for_scope(
+        id: String,
+        name: String,
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        description: String,
+        scope: ProviderEnvScope,
+        has_wsl: bool,
+    ) -> Self {
+        if !has_wsl {
+            return Self {
+                id,
+                name,
+                kind: ProviderKind::Acp,
+                enabled: true,
+                command,
+                args,
+                env,
+                wsl: None,
+                default_model: None,
+                default_effort: None,
+                models: vec![],
+                description,
+            };
+        }
+        let host_enabled = scope == ProviderEnvScope::Host;
+        let wsl_enabled = scope == ProviderEnvScope::Wsl;
+        Self {
+            id,
+            name,
+            kind: ProviderKind::Acp,
+            enabled: host_enabled,
+            command: command.clone(),
+            args: args.clone(),
+            env: env.clone(),
+            wsl: Some(ProviderEnvOverride {
+                enabled: Some(wsl_enabled),
+                command: Some(command),
+                args: Some(args),
+                env: Some(env),
+            }),
+            default_model: None,
+            default_effort: None,
+            models: vec![],
+            description,
+        }
+    }
+}
+
+/// Formats environment variable pairs into a single-line `KEY=VALUE` string.
+pub fn format_env_pairs(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(k, v)| {
+            let needs_quotes = v.is_empty()
+                || v.chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+            if !needs_quotes {
+                format!("{k}={v}")
+            } else {
+                let escaped = v.replace('\\', r"\\").replace('"', r#"\""#);
+                format!("{k}=\"{escaped}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses `KEY=VALUE` pairs separated by whitespace or newlines, supporting
+/// single- and double-quoted values.
+pub fn parse_env_pairs(input: &str) -> BTreeMap<String, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(c);
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if c.is_whitespace() {
+                    if has_token {
+                        tokens.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    has_token = true;
+                } else {
+                    current.push(c);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+
+    let mut env = BTreeMap::new();
+    for tok in tokens {
+        if let Some((k, v)) = tok.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                env.insert(key.to_string(), v.to_string());
+            }
+        }
+    }
+    env
 }
 
 fn default_true() -> bool {

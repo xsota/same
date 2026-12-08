@@ -56,15 +56,15 @@ use same_agent::{
 };
 use same_core::paths::simplify_path;
 use same_core::{
-    AgentRun, AgentRunStatus, AppConfig, AppPaths, ApprovalMode, ColorTheme, ContextEnvironment,
-    ContextManager, EventBus, ExecMode, HandoffMode, HandoffRequest, Language, Message,
-    MessageRole, ModelInfo, PermissionRequest, Project, ProviderConfig, ProviderKind,
-    ProviderSession, ProviderSessionStatus, Quest, SameEvent, Session, SessionStatus,
-    SessionWorkdir, SlashCommandInfo, Storage, SubmitKey, ThemeMode, ToolCallRecord,
-    ToolCallStatus, WorkdirMode, Workspace, MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE,
-    MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
+    format_env_pairs, parse_env_pairs, AgentRun, AgentRunStatus, AppConfig, AppPaths, ApprovalMode,
+    ColorTheme, ContextEnvironment, ContextManager, EventBus, ExecMode, HandoffMode,
+    HandoffRequest, Language, Message, MessageRole, ModelInfo, PermissionRequest, Project,
+    ProviderConfig, ProviderEnvScope, ProviderKind, ProviderSession, ProviderSessionStatus, Quest,
+    SameEvent, Session, SessionStatus, SessionWorkdir, SlashCommandInfo, Storage, SubmitKey,
+    ThemeMode, ToolCallRecord, ToolCallStatus, WorkdirMode, Workspace, MAX_CONCURRENT_SESSIONS,
+    MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -453,14 +453,20 @@ fn apply_markdown_body_sync(
 
 enum UiAsyncMsg {
     Event(SameEvent),
-    /// A provider check, tagged with the check generation it belongs to.
-    ProviderCheck(u64, ProviderCheckResult),
+    /// A provider check, tagged with the scope and check generation it belongs to.
+    ProviderCheck {
+        scope: ProviderEnvScope,
+        generation: u64,
+        result: ProviderCheckResult,
+    },
     ProviderVersionChecked {
+        scope: ProviderEnvScope,
         generation: u64,
         state: same_core::ProviderVersionState,
         manual: bool,
     },
     ProviderUpdated {
+        scope: ProviderEnvScope,
         context_generation: u64,
         provider_id: String,
         /// All provider IDs sharing the updated CLI installation (incl. `provider_id`).
@@ -468,25 +474,30 @@ enum UiAsyncMsg {
         result: Result<same_agent::ProviderUpdateOutcome, String>,
     },
     ConnectResult {
+        scope: ProviderEnvScope,
         provider_id: String,
         ok: bool,
         message: String,
     },
     SetupDone {
+        scope: ProviderEnvScope,
         provider_id: String,
         result: Result<SetupOutcome, String>,
     },
     LoginOutput {
         attempt_id: u64,
+        scope: ProviderEnvScope,
         provider_id: String,
         chunk: String,
     },
     LoginDone {
         attempt_id: u64,
+        scope: ProviderEnvScope,
         provider_id: String,
         result: Result<String, String>,
     },
     ModelsDiscovered {
+        scope: ProviderEnvScope,
         provider_id: String,
         target: String,
         result: Result<same_agent::discovery::Discovered, String>,
@@ -768,8 +779,8 @@ pub struct SameAppView {
     agent_models: HashMap<String, Vec<ModelInfo>>,
     /// (provider id, exec target) pairs whose models were asked for this run.
     models_discovered: HashSet<(String, String)>,
-    /// Providers with a model discovery in flight.
-    models_discovering: HashSet<String>,
+    /// (scope, provider id) pairs with a model discovery in flight.
+    models_discovering: HashSet<(ProviderEnvScope, String)>,
     /// The last usage-limit fetch of each provider, by provider id.
     quotas: HashMap<String, QuotaEntry>,
     /// Providers with a usage-limit fetch in flight.
@@ -790,18 +801,19 @@ pub struct SameAppView {
     agent_default_model: HashMap<String, String>,
     /// The model an agent says a session is using, by session id.
     agent_current_model: HashMap<String, String>,
-    provider_checks: HashMap<String, ProviderCheckResult>,
+    /// Selected target environment in Settings → Providers (Windows vs WSL).
+    providers_settings_scope: ProviderEnvScope,
+    provider_checks: HashMap<(ProviderEnvScope, String), ProviderCheckResult>,
     provider_updates: provider_updates::ProviderUpdatesUiState,
-    /// Bumped whenever checks are restarted (e.g. on project switch), so
-    /// results for another project's environment are dropped.
-    check_generation: u64,
-    connect_results: HashMap<String, (bool, String)>,
-    login_results: HashMap<String, String>,
-    /// Providers with an install/sign-in terminal currently open.
-    setup_running: HashSet<String>,
+    /// Bumped whenever checks are restarted for a scope, so stale results are dropped.
+    check_generations: HashMap<ProviderEnvScope, u64>,
+    connect_results: HashMap<(ProviderEnvScope, String), (bool, String)>,
+    login_results: HashMap<(ProviderEnvScope, String), String>,
+    /// (scope, provider id) pairs with an install/sign-in terminal currently open.
+    setup_running: HashSet<(ProviderEnvScope, String)>,
     /// Active in-app interactive login session (one at a time so the inline
     /// code input always routes to the right process).
-    active_login: Option<(u64, String, InteractiveLoginHandle)>,
+    active_login: Option<(u64, ProviderEnvScope, String, InteractiveLoginHandle)>,
     next_login_attempt_id: u64,
     login_code_input: Entity<InputState>,
     expanded_thinking: HashSet<String>,
@@ -881,6 +893,7 @@ pub struct SameAppView {
     editing_provider_id: Option<String>,
     edit_provider_cmd: Entity<InputState>,
     edit_provider_args: Entity<InputState>,
+    edit_provider_env: Entity<InputState>,
     /// Default model and effort picked in the provider edit form, saved on "Save".
     edit_provider_model: Option<String>,
     edit_provider_effort: Option<String>,
@@ -893,6 +906,7 @@ pub struct SameAppView {
     custom_name: Entity<InputState>,
     custom_cmd: Entity<InputState>,
     custom_args: Entity<InputState>,
+    custom_env: Entity<InputState>,
     custom_desc: Entity<InputState>,
 
     // Settings → Appearance font pickers
@@ -1067,12 +1081,14 @@ impl SameAppView {
 
         let edit_provider_cmd = cx.new(|cx| InputState::new(window, cx));
         let edit_provider_args = cx.new(|cx| InputState::new(window, cx));
+        let edit_provider_env = cx.new(|cx| InputState::new(window, cx));
         let login_code_input = cx.new(|cx| InputState::new(window, cx));
 
         let custom_id = cx.new(|cx| InputState::new(window, cx));
         let custom_name = cx.new(|cx| InputState::new(window, cx));
         let custom_cmd = cx.new(|cx| InputState::new(window, cx));
         let custom_args = cx.new(|cx| InputState::new(window, cx));
+        let custom_env = cx.new(|cx| InputState::new(window, cx));
         let custom_desc = cx.new(|cx| InputState::new(window, cx));
         let font_search = cx.new(|cx| InputState::new(window, cx));
 
@@ -1308,11 +1324,12 @@ impl SameAppView {
             stats_include_cache: true,
             agent_default_model: HashMap::new(),
             agent_current_model: HashMap::new(),
+            providers_settings_scope: ProviderEnvScope::Host,
             provider_checks: HashMap::new(),
             provider_updates: provider_updates::ProviderUpdatesUiState::new(Some(
                 provider_version_cache,
             )),
-            check_generation: 0,
+            check_generations: HashMap::new(),
             connect_results: HashMap::new(),
             login_results: HashMap::new(),
             setup_running: HashSet::new(),
@@ -1377,6 +1394,7 @@ impl SameAppView {
             editing_provider_id: None,
             edit_provider_cmd,
             edit_provider_args,
+            edit_provider_env,
             edit_provider_model: None,
             edit_provider_effort: None,
             edit_provider_model_input: cx.new(|cx| InputState::new(window, cx)),
@@ -1385,6 +1403,7 @@ impl SameAppView {
             custom_name,
             custom_cmd,
             custom_args,
+            custom_env,
             custom_desc,
             font_list: ListState::new(font_names.len() + 1, ListAlignment::Top, px(200.0)),
             font_rows: std::iter::once(None)
@@ -1433,6 +1452,7 @@ impl SameAppView {
         }
         app.apply_placeholders(window, cx);
         app.reload_project_state(window, cx);
+        app.providers_settings_scope = app.workspace_provider_scope();
         app.reload_skills_state();
         app.trigger_external_skill_discovery();
         app.refresh_provider_checks();
@@ -1598,6 +1618,12 @@ impl SameAppView {
         set_input(&self.edit_provider_cmd, "e.g. opencode", window, cx);
         set_input(&self.edit_provider_args, "e.g. acp", window, cx);
         set_input(
+            &self.edit_provider_env,
+            "e.g. CODEX_HOME=/custom/path",
+            window,
+            cx,
+        );
+        set_input(
             &self.edit_provider_model_input,
             t(lang, "未指定 (モデル ID)", "None (model ID)"),
             window,
@@ -1623,6 +1649,7 @@ impl SameAppView {
         set_input(&self.custom_name, "My Agent", window, cx);
         set_input(&self.custom_cmd, "/path/to/agent", window, cx);
         set_input(&self.custom_args, "acp --stdio", window, cx);
+        set_input(&self.custom_env, "e.g. KEY=VALUE", window, cx);
         set_input(
             &self.custom_desc,
             t(lang, "このエージェントの説明", "What this agent is for"),
@@ -3270,18 +3297,119 @@ impl SameAppView {
         }
     }
 
-    /// Asks `provider`'s agent for its models in the background.
-    fn start_model_discovery(&mut self, provider: ProviderConfig, manual: bool) {
-        if !self.models_discovering.insert(provider.id.clone()) {
+    pub(super) fn workspace_provider_scope(&self) -> ProviderEnvScope {
+        same_agent::predicted_env_scope(self.exec_pref(), &self.exec_cwd())
+    }
+
+    pub(super) fn project_provider_scope(&self, project_id: &str) -> ProviderEnvScope {
+        let (pref, cwd) = self.exec_pref_for_project(project_id);
+        same_agent::predicted_env_scope(pref, &cwd)
+    }
+
+    pub(super) fn session_provider_scope(&self, session: &Session) -> ProviderEnvScope {
+        self.project_provider_scope(&session.project_id)
+    }
+
+    pub(super) fn workspace_providers(&self) -> Vec<ProviderConfig> {
+        self.config
+            .providers_for_scope(self.workspace_provider_scope())
+    }
+
+    pub(super) fn exec_context_for_scope(
+        &self,
+        scope: ProviderEnvScope,
+    ) -> (ExecPreference, PathBuf) {
+        if !cfg!(windows) {
+            return (self.exec_pref(), self.exec_cwd());
+        }
+        let cwd = self.exec_cwd();
+        match scope {
+            ProviderEnvScope::Host => {
+                // Host processes (especially cmd.exe shims on Windows) reject WSL UNC cwds.
+                let host_cwd = if agent_exec::wsl_location(&cwd.to_string_lossy()).is_some() {
+                    self.paths.data_dir.clone()
+                } else {
+                    cwd
+                };
+                (ExecPreference::Host, host_cwd)
+            }
+            ProviderEnvScope::Wsl => (ExecPreference::Wsl, cwd),
+        }
+    }
+
+    pub(super) fn scope_display_label(&self, scope: ProviderEnvScope) -> String {
+        if !cfg!(windows) {
+            return self.exec_label();
+        }
+        match scope {
+            ProviderEnvScope::Host => "Windows".to_string(),
+            ProviderEnvScope::Wsl => {
+                let (_, cwd) = self.exec_context_for_scope(ProviderEnvScope::Wsl);
+                agent_exec::predicted_target(ExecPreference::Wsl, &cwd)
+                    .map(|t| t.label())
+                    .unwrap_or_else(|| "WSL".to_string())
+            }
+        }
+    }
+
+    pub(super) fn is_provider_visible_in_scope(
+        &self,
+        provider_id: &str,
+        scope: ProviderEnvScope,
+    ) -> bool {
+        let Some(p) = self.config.provider_for_scope(provider_id, scope) else {
+            return false;
+        };
+        if !p.enabled {
+            return false;
+        }
+        if let Some(check) = self.provider_checks.get(&(scope, p.id)) {
+            if !check.available || !check.auth_status.is_usable() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn switch_providers_settings_scope(&mut self, scope: ProviderEnvScope) {
+        if self.providers_settings_scope == scope {
             return;
         }
+        self.providers_settings_scope = scope;
+        self.editing_provider_id = None;
+        self.confirm_delete = None;
+        self.focus_settings_root = true;
+        if !self.provider_checks.keys().any(|(s, _)| *s == scope) {
+            self.refresh_provider_checks_for(scope);
+        }
+        if !self
+            .provider_updates
+            .states
+            .keys()
+            .any(|(s, _)| *s == scope)
+        {
+            self.check_provider_updates_for_scope(scope, false);
+        }
+    }
+
+    /// Asks `provider`'s agent for its models in the background.
+    fn start_model_discovery(
+        &mut self,
+        provider: ProviderConfig,
+        scope: ProviderEnvScope,
+        manual: bool,
+    ) {
+        if !self.models_discovering.insert((scope, provider.id.clone())) {
+            return;
+        }
+        let provider = provider.for_scope(scope);
         let manager = self.agent_manager.clone();
         let tx = self.ui_tx.clone();
-        let pref = self.exec_pref();
-        let cwd = self.exec_cwd();
+        let (pref, cwd) = self.exec_context_for_scope(scope);
         self.rt.spawn(async move {
             let (target, res) = manager.discover_models(&provider, pref, &cwd).await;
             let _ = tx.send(UiAsyncMsg::ModelsDiscovered {
+                scope,
                 provider_id: provider.id,
                 target,
                 result: res.map_err(|e| format!("{e:#}")),
@@ -3302,21 +3430,37 @@ impl SameAppView {
         }
     }
 
-    fn refresh_provider_checks(&mut self) {
-        self.check_generation += 1;
-        self.provider_checks.clear();
-        self.connect_results.clear();
-        let generation = self.check_generation;
-        let pref = self.exec_pref();
-        let cwd = self.exec_cwd();
-        for provider in self.config.providers.clone() {
+    fn refresh_provider_checks_for(&mut self, scope: ProviderEnvScope) {
+        let generation = {
+            let gen = self.check_generations.entry(scope).or_insert(0);
+            *gen = gen.wrapping_add(1);
+            *gen
+        };
+        self.provider_checks.retain(|(s, _), _| *s != scope);
+        self.connect_results.retain(|(s, _), _| *s != scope);
+        let (pref, cwd) = self.exec_context_for_scope(scope);
+        for provider in self.config.providers_for_scope(scope) {
             let manager = self.agent_manager.clone();
             let tx = self.ui_tx.clone();
             let cwd = cwd.clone();
             self.rt.spawn(async move {
-                let res = manager.check_provider(&provider, pref, &cwd).await;
-                let _ = tx.send(UiAsyncMsg::ProviderCheck(generation, res));
+                let result = manager.check_provider(&provider, pref, &cwd).await;
+                let _ = tx.send(UiAsyncMsg::ProviderCheck {
+                    scope,
+                    generation,
+                    result,
+                });
             });
+        }
+    }
+
+    fn refresh_provider_checks(&mut self) {
+        let ws_scope = self.workspace_provider_scope();
+        self.refresh_provider_checks_for(ws_scope);
+        if self.is_viewing_section(SettingsSection::Providers)
+            && self.providers_settings_scope != ws_scope
+        {
+            self.refresh_provider_checks_for(self.providers_settings_scope);
         }
     }
 
@@ -3347,23 +3491,28 @@ impl SameAppView {
         self.on_provider_context_changed();
     }
 
-    fn test_provider_connection(&self, provider: ProviderConfig) {
+    fn test_provider_connection(&self, provider: ProviderConfig, scope: ProviderEnvScope) {
+        let provider = provider.for_scope(scope);
         let manager = self.agent_manager.clone();
         let tx = self.ui_tx.clone();
-        let cwd = self.exec_cwd();
-        let pref = self.exec_pref();
-        let generation = self.check_generation;
+        let (pref, cwd) = self.exec_context_for_scope(scope);
+        let generation = self.check_generations.get(&scope).copied().unwrap_or(0);
         let lang = self.config.language;
 
         self.rt.spawn(async move {
             let check = manager.check_provider(&provider, pref, &cwd).await;
             let pid = provider.id.clone();
-            let _ = tx.send(UiAsyncMsg::ProviderCheck(generation, check.clone()));
+            let _ = tx.send(UiAsyncMsg::ProviderCheck {
+                scope,
+                generation,
+                result: check.clone(),
+            });
 
             if provider.kind == ProviderKind::Acp {
                 match manager.test_acp_connection(&provider, pref, cwd).await {
                     Ok(info) => {
                         let _ = tx.send(UiAsyncMsg::ConnectResult {
+                            scope,
                             provider_id: pid,
                             ok: true,
                             message: format!("ACP Connected: {info}"),
@@ -3371,6 +3520,7 @@ impl SameAppView {
                     }
                     Err(e) => {
                         let _ = tx.send(UiAsyncMsg::ConnectResult {
+                            scope,
                             provider_id: pid,
                             ok: false,
                             message: format!("ACP Error: {e:#}"),
@@ -3404,6 +3554,7 @@ impl SameAppView {
                     }
                 };
                 let _ = tx.send(UiAsyncMsg::ConnectResult {
+                    scope,
                     provider_id: pid,
                     ok,
                     message,
@@ -3412,16 +3563,22 @@ impl SameAppView {
         });
     }
 
-    /// The command a setup step will run where this project's agents run.
-    fn setup_command_preview(&self, provider: &ProviderConfig, action: ProviderSetup) -> String {
+    /// The command a setup step will run in `scope`.
+    fn setup_command_preview(
+        &self,
+        provider: &ProviderConfig,
+        scope: ProviderEnvScope,
+        action: ProviderSetup,
+    ) -> String {
+        let p = provider.for_scope(scope);
         let script = match action {
-            ProviderSetup::InstallCli => match AgentManager::install_script(provider) {
+            ProviderSetup::InstallCli => match AgentManager::install_script(&p) {
                 Some(s) => s,
                 None => return String::new(),
             },
-            ProviderSetup::Login => AgentManager::login_script(provider),
+            ProviderSetup::Login => AgentManager::login_script(&p),
         };
-        let native_windows = cfg!(windows) && !self.exec_label().starts_with("WSL");
+        let native_windows = cfg!(windows) && scope == ProviderEnvScope::Host;
         if native_windows {
             script.windows
         } else {
@@ -3429,36 +3586,42 @@ impl SameAppView {
         }
     }
 
-    fn run_provider_setup(&mut self, provider: ProviderConfig, action: ProviderSetup) {
+    fn run_provider_setup(
+        &mut self,
+        provider: ProviderConfig,
+        scope: ProviderEnvScope,
+        action: ProviderSetup,
+    ) {
+        let provider = provider.for_scope(scope);
         let lang = self.config.language;
-        let preview = self.setup_command_preview(&provider, action);
+        let preview = self.setup_command_preview(&provider, scope, action);
+        let env_label = self.scope_display_label(scope);
         let opening = if same_agent::exec::supports_console_window() {
             match lang {
                 Language::Ja => format!(
-                    "{} のターミナルを開きました。画面の指示に従ってください:\n$ {preview}",
-                    self.exec_label()
+                    "{env_label} のターミナルを開きました。画面の指示に従ってください:\n$ {preview}"
                 ),
                 Language::En => format!(
-                    "Opened a terminal ({}). Follow the prompts there:\n$ {preview}",
-                    self.exec_label()
+                    "Opened a terminal ({env_label}). Follow the prompts there:\n$ {preview}"
                 ),
             }
         } else {
             format!("$ {preview}")
         };
-        self.login_results.insert(provider.id.clone(), opening);
-        self.setup_running.insert(provider.id.clone());
+        self.login_results
+            .insert((scope, provider.id.clone()), opening);
+        self.setup_running.insert((scope, provider.id.clone()));
 
         let manager = self.agent_manager.clone();
         let tx = self.ui_tx.clone();
-        let cwd = self.exec_cwd();
-        let pref = self.exec_pref();
+        let (pref, cwd) = self.exec_context_for_scope(scope);
         self.rt.spawn(async move {
             let result = manager
                 .run_provider_setup(&provider, action, pref, &cwd)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiAsyncMsg::SetupDone {
+                scope,
                 provider_id: provider.id.clone(),
                 result,
             });
@@ -3468,19 +3631,21 @@ impl SameAppView {
     fn start_in_app_login(
         &mut self,
         provider: ProviderConfig,
+        scope: ProviderEnvScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, prev_pid, prev)) = self.active_login.take() {
+        if let Some((_, prev_scope, prev_pid, prev)) = self.active_login.take() {
             prev.cancel();
-            self.setup_running.remove(&prev_pid);
+            self.setup_running.remove(&(prev_scope, prev_pid));
         }
+        let provider = provider.for_scope(scope);
         self.next_login_attempt_id = self.next_login_attempt_id.wrapping_add(1);
         let attempt_id = self.next_login_attempt_id;
-        let preview = self.setup_command_preview(&provider, ProviderSetup::Login);
+        let preview = self.setup_command_preview(&provider, scope, ProviderSetup::Login);
         self.login_results
-            .insert(provider.id.clone(), format!("$ {preview}\n"));
-        self.setup_running.insert(provider.id.clone());
+            .insert((scope, provider.id.clone()), format!("$ {preview}\n"));
+        self.setup_running.insert((scope, provider.id.clone()));
         self.login_code_input.update(cx, |i, cx| {
             i.set_value(String::new(), window, cx);
         });
@@ -3488,14 +3653,14 @@ impl SameAppView {
         let pid = provider.id.clone();
         let pid_ev = pid.clone();
         let tx = self.ui_tx.clone();
-        let cwd = self.exec_cwd();
-        let pref = self.exec_pref();
+        let (pref, cwd) = self.exec_context_for_scope(scope);
         let handle =
             self.agent_manager
                 .start_in_app_login(provider, pref, cwd, move |ev| match ev {
                     InteractiveLoginEvent::Output(chunk) => {
                         let _ = tx.send(UiAsyncMsg::LoginOutput {
                             attempt_id,
+                            scope,
                             provider_id: pid_ev.clone(),
                             chunk,
                         });
@@ -3503,12 +3668,13 @@ impl SameAppView {
                     InteractiveLoginEvent::Done(result) => {
                         let _ = tx.send(UiAsyncMsg::LoginDone {
                             attempt_id,
+                            scope,
                             provider_id: pid_ev.clone(),
                             result,
                         });
                     }
                 });
-        self.active_login = Some((attempt_id, pid, handle));
+        self.active_login = Some((attempt_id, scope, pid, handle));
     }
 
     fn submit_in_app_login_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3516,8 +3682,8 @@ impl SameAppView {
         if code.is_empty() {
             return;
         }
-        if let Some((_, pid, handle)) = &self.active_login {
-            let pid = pid.clone();
+        if let Some((_, scope, pid, handle)) = &self.active_login {
+            let key = (*scope, pid.clone());
             if handle.send_line(code) {
                 self.login_code_input.update(cx, |i, cx| {
                     i.set_value(String::new(), window, cx);
@@ -3527,27 +3693,27 @@ impl SameAppView {
                     "\n認証コードを送信しました。確認中…\n",
                     "\nAuthorization code submitted. Verifying…\n",
                 );
-                self.login_results.entry(pid).or_default().push_str(note);
+                self.login_results.entry(key).or_default().push_str(note);
             } else {
                 let note = t(
                     self.config.language,
                     "\n認証コードの送信に失敗しました（プロセスが標準入力を閉じています）。\n",
                     "\nFailed to send authorization code (login process closed stdin).\n",
                 );
-                self.login_results.entry(pid).or_default().push_str(note);
+                self.login_results.entry(key).or_default().push_str(note);
             }
         }
     }
 
-    fn cancel_in_app_login(&mut self, provider_id: &str) {
+    fn cancel_in_app_login(&mut self, scope: ProviderEnvScope, provider_id: &str) {
         let matches = self
             .active_login
             .as_ref()
-            .is_some_and(|(_, pid, _)| pid == provider_id);
+            .is_some_and(|(_, s, pid, _)| *s == scope && pid == provider_id);
         if matches {
-            if let Some((_, pid, handle)) = self.active_login.take() {
+            if let Some((_, s, pid, handle)) = self.active_login.take() {
                 handle.cancel();
-                self.setup_running.remove(&pid);
+                self.setup_running.remove(&(s, pid));
             }
         }
     }
@@ -3868,22 +4034,34 @@ impl SameAppView {
                 }
             }
             UiAsyncMsg::ProviderVersionChecked {
+                scope,
                 generation,
                 state,
                 manual,
             } => {
-                self.handle_provider_version_checked(generation, state, manual);
+                self.handle_provider_version_checked(scope, generation, state, manual);
             }
             UiAsyncMsg::ProviderUpdated {
+                scope,
                 context_generation,
                 provider_id,
                 affected_ids,
                 result,
             } => {
-                self.handle_provider_updated(context_generation, provider_id, affected_ids, result);
+                self.handle_provider_updated(
+                    scope,
+                    context_generation,
+                    provider_id,
+                    affected_ids,
+                    result,
+                );
             }
-            UiAsyncMsg::ProviderCheck(generation, res) => {
-                if generation == self.check_generation {
+            UiAsyncMsg::ProviderCheck {
+                scope,
+                generation,
+                result: res,
+            } => {
+                if self.check_generations.get(&scope).copied() == Some(generation) {
                     // Once per provider and environment per run, ask a
                     // working agent for its real model list.
                     let key = (res.provider_id.clone(), res.target.clone());
@@ -3891,11 +4069,12 @@ impl SameAppView {
                         && res.auth_status.is_usable()
                         && !self.models_discovered.contains(&key)
                     {
-                        if let Some(p) = self.config.find_provider(&res.provider_id).cloned() {
-                            self.start_model_discovery(p, false);
+                        if let Some(p) = self.config.provider_for_scope(&res.provider_id, scope) {
+                            self.start_model_discovery(p, scope, false);
                         }
                     }
-                    self.provider_checks.insert(res.provider_id.clone(), res);
+                    self.provider_checks
+                        .insert((scope, res.provider_id.clone()), res);
                 }
             }
             UiAsyncMsg::QuotaFetched {
@@ -3914,12 +4093,14 @@ impl SameAppView {
                 result,
             } => self.on_stats_fetched(provider_id, generation, days, context, target, result),
             UiAsyncMsg::ModelsDiscovered {
+                scope,
                 provider_id,
                 target,
                 result,
                 manual,
             } => {
-                self.models_discovering.remove(&provider_id);
+                self.models_discovering
+                    .remove(&(scope, provider_id.clone()));
                 self.models_discovered
                     .insert((provider_id.clone(), target.clone()));
                 let name = self.provider_name(&provider_id);
@@ -3981,20 +4162,25 @@ impl SameAppView {
                 }
             }
             UiAsyncMsg::ConnectResult {
+                scope,
                 provider_id,
                 ok,
                 message,
             } => {
-                self.connect_results.insert(provider_id, (ok, message));
+                self.connect_results
+                    .insert((scope, provider_id), (ok, message));
             }
             UiAsyncMsg::SetupDone {
+                scope,
                 provider_id,
                 result,
             } => {
-                self.setup_running.remove(&provider_id);
+                self.setup_running.remove(&(scope, provider_id.clone()));
                 let pid_for_quota = provider_id.clone();
+                let mut refresh_scope = scope;
                 match result {
                     Ok(outcome) => {
+                        refresh_scope = outcome.scope;
                         if let Some(command) = outcome.installed_command {
                             if let Some(p) = self
                                 .config
@@ -4002,56 +4188,58 @@ impl SameAppView {
                                 .iter_mut()
                                 .find(|p| p.id == provider_id)
                             {
-                                p.command = command;
+                                p.set_command_for_scope(outcome.scope, command, cfg!(windows));
                             }
                             self.save_config();
                         }
-                        self.login_results.insert(provider_id, outcome.message);
+                        self.login_results
+                            .insert((scope, provider_id), outcome.message);
                     }
                     Err(e) => {
                         self.login_results
-                            .insert(provider_id, format!("Error: {e}"));
+                            .insert((scope, provider_id), format!("Error: {e}"));
                     }
                 }
                 // Whatever was installed or signed in to, show the new state.
-                self.refresh_provider_checks();
-                self.invalidate_and_refresh_quotas(Some(&pid_for_quota));
+                self.refresh_provider_checks_for(refresh_scope);
+                if refresh_scope == self.workspace_provider_scope() {
+                    self.invalidate_and_refresh_quotas(Some(&pid_for_quota));
+                }
             }
             UiAsyncMsg::LoginOutput {
                 attempt_id,
+                scope,
                 provider_id,
                 chunk,
             } => {
-                if self
-                    .active_login
-                    .as_ref()
-                    .is_some_and(|(id, pid, _)| *id == attempt_id && pid == &provider_id)
-                {
+                if self.active_login.as_ref().is_some_and(|(id, s, pid, _)| {
+                    *id == attempt_id && *s == scope && pid == &provider_id
+                }) {
                     self.login_results
-                        .entry(provider_id)
+                        .entry((scope, provider_id))
                         .or_default()
                         .push_str(&chunk);
                 }
             }
             UiAsyncMsg::LoginDone {
                 attempt_id,
+                scope,
                 provider_id,
                 result,
             } => {
-                let is_current = self
-                    .active_login
-                    .as_ref()
-                    .is_some_and(|(id, pid, _)| *id == attempt_id && pid == &provider_id);
+                let is_current = self.active_login.as_ref().is_some_and(|(id, s, pid, _)| {
+                    *id == attempt_id && *s == scope && pid == &provider_id
+                });
                 if !is_current {
                     return (false, false);
                 }
                 self.active_login = None;
-                self.setup_running.remove(&provider_id);
+                self.setup_running.remove(&(scope, provider_id.clone()));
                 let pid_for_quota = provider_id.clone();
                 let lang = self.config.language;
                 match result {
                     Ok(_) => {
-                        let entry = self.login_results.entry(provider_id).or_default();
+                        let entry = self.login_results.entry((scope, provider_id)).or_default();
                         if !entry.ends_with('\n') && !entry.is_empty() {
                             entry.push('\n');
                         }
@@ -4062,15 +4250,17 @@ impl SameAppView {
                         ));
                     }
                     Err(e) => {
-                        let entry = self.login_results.entry(provider_id).or_default();
+                        let entry = self.login_results.entry((scope, provider_id)).or_default();
                         if !entry.ends_with('\n') && !entry.is_empty() {
                             entry.push('\n');
                         }
                         entry.push_str(&format!("[{e}]"));
                     }
                 }
-                self.refresh_provider_checks();
-                self.invalidate_and_refresh_quotas(Some(&pid_for_quota));
+                self.refresh_provider_checks_for(scope);
+                if scope == self.workspace_provider_scope() {
+                    self.invalidate_and_refresh_quotas(Some(&pid_for_quota));
+                }
             }
             UiAsyncMsg::Event(ev) => return self.handle_same_event(ev, cx),
         }
@@ -4518,18 +4708,15 @@ impl SameAppView {
                     .get(&session_id)
                     .is_some_and(|d| d.exec_context == self.exec_label());
                 if same_exec_context && same_agent::is_claude_subscription_error(&error) {
-                    if let Some(pid) = self
-                        .sessions
-                        .iter()
-                        .find(|s| s.id == session_id)
-                        .map(|s| s.provider_id.clone())
-                    {
+                    if let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) {
+                        let pid = sess.provider_id.clone();
+                        let scope = self.session_provider_scope(sess);
                         let is_claude = self
                             .config
                             .find_provider(&pid)
                             .is_some_and(|p| p.kind == ProviderKind::ClaudeCli);
                         if is_claude {
-                            if let Some(chk) = self.provider_checks.get_mut(&pid) {
+                            if let Some(chk) = self.provider_checks.get_mut(&(scope, pid)) {
                                 chk.auth_status = ProviderAuthStatus::NoSubscription;
                             }
                         }
@@ -5066,7 +5253,11 @@ impl SameAppView {
             );
             return;
         }
-        let Some(provider) = self.config.find_provider(&session.provider_id).cloned() else {
+        let session_scope = self.session_provider_scope(&session);
+        let Some(provider) = self
+            .config
+            .provider_for_scope(&session.provider_id, session_scope)
+        else {
             self.note(
                 NoteKind::Error,
                 format!(
@@ -5982,7 +6173,18 @@ impl SameAppView {
         self.focus_settings_root = true;
         match section {
             SettingsSection::Providers => {
-                self.refresh_provider_checks();
+                let scope = self.workspace_provider_scope();
+                self.providers_settings_scope = scope;
+                self.editing_provider_id = None;
+                self.refresh_provider_checks_for(scope);
+                if !self
+                    .provider_updates
+                    .states
+                    .keys()
+                    .any(|(s, _)| *s == scope)
+                {
+                    self.check_provider_updates_for_scope(scope, false);
+                }
             }
             SettingsSection::Memory => {
                 self.refresh_memory_state_on_open();
@@ -7079,6 +7281,7 @@ impl SameAppView {
     fn render_providers_settings(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let lang = self.config.language;
+        let scope = self.providers_settings_scope;
 
         div()
             .v_flex()
@@ -7096,19 +7299,94 @@ impl SameAppView {
                         .small()
                         .primary()
                         .label(t(lang, "すべて再確認", "Refresh All"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_provider_checks();
-                            this.invalidate_and_refresh_quotas(None);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.refresh_provider_checks_for(scope);
+                            this.check_provider_updates_for_scope(scope, true);
+                            if scope == this.workspace_provider_scope() {
+                                this.invalidate_and_refresh_quotas(None);
+                            }
                             cx.notify();
                         }))
                         .into_any_element(),
                 ),
             ))
+            .when(cfg!(windows), |el| {
+                let is_host = scope == ProviderEnvScope::Host;
+                let is_wsl = scope == ProviderEnvScope::Wsl;
+                let wsl_label = self.scope_display_label(ProviderEnvScope::Wsl);
+                el.child(
+                    div()
+                        .h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(t(lang, "設定対象の環境", "Target Environment")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t(
+                                            lang,
+                                            "Windows 本体と WSL のプロバイダ接続・CLI パス・有効状態を個別に設定します（既定プロバイダ・既定モデルは共通）",
+                                            "Configure provider CLI paths, sign-in, and enabled state separately for Windows and WSL (default provider and model are shared)",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("providers-scope-host")
+                                        .small()
+                                        .when(is_host, |b| b.primary())
+                                        .when(!is_host, |b| b.ghost())
+                                        .label("Windows")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.switch_providers_settings_scope(
+                                                ProviderEnvScope::Host,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("providers-scope-wsl")
+                                        .small()
+                                        .when(is_wsl, |b| b.primary())
+                                        .when(!is_wsl, |b| b.ghost())
+                                        .label(wsl_label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.switch_providers_settings_scope(
+                                                ProviderEnvScope::Wsl,
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
             // Provider CLI version management & batch update toolbar
             .child(self.render_provider_update_toolbar(cx))
             // Provider cards
             .children(self.config.providers.iter().enumerate().map(|(idx, p)| {
-                self.render_provider_card(idx, p, cx)
+                let resolved = p.for_scope(scope);
+                self.render_provider_card(idx, &resolved, scope, cx)
             }))
             // Add Custom ACP Agent card
             .child(
@@ -7195,6 +7473,23 @@ impl SameAppView {
                                             )),
                                     )
                                     .child(Input::new(&self.custom_args).small()),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(t(
+                                                lang,
+                                                "環境変数 (KEY=VAL ...)",
+                                                "Env (KEY=VAL ...)",
+                                            )),
+                                    )
+                                    .child(Input::new(&self.custom_env).small()),
                             ),
                     )
                     .child(
@@ -7215,7 +7510,7 @@ impl SameAppView {
                                 .small()
                                 .primary()
                                 .label(t(lang, "ACP エージェントを追加", "Add ACP Agent"))
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     let id = this.custom_id.read(cx).value().trim().to_string();
                                     let cmd = this.custom_cmd.read(cx).value().trim().to_string();
                                     if id.is_empty() || cmd.is_empty() {
@@ -7233,28 +7528,26 @@ impl SameAppView {
                                             this.custom_name.read(cx).value().trim().to_string();
                                         let args_raw =
                                             this.custom_args.read(cx).value().trim().to_string();
+                                        let env_raw = this.custom_env.read(cx).value().to_string();
                                         let desc =
                                             this.custom_desc.read(cx).value().trim().to_string();
-                                        let cfg = ProviderConfig {
-                                            id: id.clone(),
-                                            name: if name_raw.is_empty() {
+                                        let cfg = ProviderConfig::new_custom_acp_for_scope(
+                                            id.clone(),
+                                            if name_raw.is_empty() {
                                                 id
                                             } else {
                                                 name_raw
                                             },
-                                            kind: ProviderKind::Acp,
-                                            enabled: true,
-                                            command: cmd,
-                                            args: args_raw
+                                            cmd,
+                                            args_raw
                                                 .split_whitespace()
                                                 .map(str::to_string)
                                                 .collect(),
-                                            env: BTreeMap::new(),
-                                            default_model: None,
-                                            default_effort: None,
-                                            models: vec![],
-                                            description: desc,
-                                        };
+                                            parse_env_pairs(&env_raw),
+                                            desc,
+                                            scope,
+                                            cfg!(windows),
+                                        );
                                         this.config.providers.push(cfg);
                                         this.save_config();
                                         this.custom_id
@@ -7265,9 +7558,12 @@ impl SameAppView {
                                             .update(cx, |i, cx| i.set_value("", window, cx));
                                         this.custom_args
                                             .update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.custom_env
+                                            .update(cx, |i, cx| i.set_value("", window, cx));
                                         this.custom_desc
                                             .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.refresh_provider_checks();
+                                        this.refresh_provider_checks_for(scope);
+                                        this.check_provider_updates_for_scope(scope, false);
                                         cx.notify();
                                     }
                                 })),
@@ -7317,6 +7613,7 @@ impl SameAppView {
     fn render_provider_default_model_menu(
         &self,
         p: &ProviderConfig,
+        scope: ProviderEnvScope,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.config.language;
@@ -7359,7 +7656,7 @@ impl SameAppView {
                 .unwrap_or_else(|| id.clone()),
             None => none_label.clone(),
         };
-        let discovering = self.models_discovering.contains(&p.id);
+        let discovering = self.models_discovering.contains(&(scope, p.id.clone()));
         let provider = p.clone();
         Button::new(SharedString::from(format!("edit-model-{}", p.id)))
             .small()
@@ -7392,7 +7689,7 @@ impl SameAppView {
                         .on_click(move |_, _, cx| {
                             let p = provider.clone();
                             let _ = v.update(cx, |this, cx| {
-                                this.start_model_discovery(p, true);
+                                this.start_model_discovery(p, scope, true);
                                 cx.notify();
                             });
                         }),
@@ -7524,13 +7821,15 @@ impl SameAppView {
         &self,
         idx: usize,
         p: &ProviderConfig,
+        scope: ProviderEnvScope,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
-        let check = self.provider_checks.get(&p.id);
-        let connect_res = self.connect_results.get(&p.id);
-        let login_res = self.login_results.get(&p.id);
+        let scope_key = (scope, p.id.clone());
+        let check = self.provider_checks.get(&scope_key);
+        let connect_res = self.connect_results.get(&scope_key);
+        let login_res = self.login_results.get(&scope_key);
         let caps = AgentManager::provider_capabilities(p);
         let is_default = self.config.default_provider_id == p.id;
         let is_editing = self.editing_provider_id.as_deref() == Some(p.id.as_str());
@@ -7604,11 +7903,14 @@ impl SameAppView {
         let pid_default = p.id.clone();
         let pid_toggle = p.id.clone();
         let pid_remove = p.id.clone();
-        let setup_running = self.setup_running.contains(&p.id);
-        let login_preview = format!("$ {}", self.setup_command_preview(p, ProviderSetup::Login));
+        let setup_running = self.setup_running.contains(&scope_key);
+        let login_preview = format!(
+            "$ {}",
+            self.setup_command_preview(p, scope, ProviderSetup::Login)
+        );
         let install_preview = format!(
             "$ {}",
-            self.setup_command_preview(p, ProviderSetup::InstallCli)
+            self.setup_command_preview(p, scope, ProviderSetup::InstallCli)
         );
         // Offer the installer, instead of signing in (which needs the CLI),
         // once the check confirms the CLI is missing.
@@ -7617,6 +7919,7 @@ impl SameAppView {
         let show_login = !cli_missing;
         let armed_delete =
             self.confirm_delete.as_deref() == Some(format!("prov:{}", p.id).as_str());
+        let env_label = self.scope_display_label(scope);
 
         div()
             .v_flex()
@@ -7696,7 +7999,18 @@ impl SameAppView {
                     .rounded(px(4.0))
                     .bg(theme.background)
                     .text_color(theme.muted_foreground)
-                    .child(format!("$ {} {}", p.command, p.args.join(" "))),
+                    .child({
+                        let mut line = if p.args.is_empty() {
+                            format!("$ {}", p.command)
+                        } else {
+                            format!("$ {} {}", p.command, p.args.join(" "))
+                        };
+                        if !p.env.is_empty() {
+                            let keys: Vec<&str> = p.env.keys().map(String::as_str).collect();
+                            line.push_str(&format!("  (env: {})", keys.join(", ")));
+                        }
+                        line
+                    }),
             )
             // Capabilities row
             .child(
@@ -7724,7 +8038,7 @@ impl SameAppView {
                 let in_app_active = self
                     .active_login
                     .as_ref()
-                    .is_some_and(|(_, pid, _)| pid == &p.id);
+                    .is_some_and(|(_, s, pid, _)| *s == scope && pid == &p.id);
                 let auth_url = in_app_active.then(|| extract_first_url(&msg)).flatten();
                 let pid_cancel = p.id.clone();
                 el.child(
@@ -7788,7 +8102,7 @@ impl SameAppView {
                                         .label(t(lang, "キャンセル", "Cancel"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
-                                                this.cancel_in_app_login(&pid_cancel);
+                                                this.cancel_in_app_login(scope, &pid_cancel);
                                                 cx.notify();
                                             }),
                                         ),
@@ -7840,21 +8154,44 @@ impl SameAppView {
                                         .gap_1()
                                         .child(div().text_xs().child(t(
                                             lang,
-                                            "既定モデル",
-                                            "Default Model",
+                                            "環境変数 (KEY=VALUE)",
+                                            "Env (KEY=VALUE)",
                                         )))
-                                        .child(self.render_provider_default_model_menu(p, cx)),
+                                        .child(Input::new(&self.edit_provider_env).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(div().text_xs().child(if cfg!(windows) {
+                                            t(lang, "既定モデル (共通)", "Default Model (shared)")
+                                        } else {
+                                            t(lang, "既定モデル", "Default Model")
+                                        }))
+                                        .child(
+                                            self.render_provider_default_model_menu(p, scope, cx),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .v_flex()
                                         .flex_1()
                                         .gap_1()
-                                        .child(div().text_xs().child(t(
-                                            lang,
-                                            "既定の思考の深さ",
-                                            "Default Effort",
-                                        )))
+                                        .child(div().text_xs().child(if cfg!(windows) {
+                                            t(
+                                                lang,
+                                                "既定の思考の深さ (共通)",
+                                                "Default Effort (shared)",
+                                            )
+                                        } else {
+                                            t(lang, "既定の思考の深さ", "Default Effort")
+                                        }))
                                         .child(self.render_provider_default_effort_menu(p, cx)),
                                 ),
                         )
@@ -7881,10 +8218,12 @@ impl SameAppView {
                                                 .split_whitespace()
                                                 .map(str::to_string)
                                                 .collect();
+                                            let env = parse_env_pairs(
+                                                &this.edit_provider_env.read(cx).value(),
+                                            );
                                             let (model, effort) = this
                                                 .config
-                                                .find_provider(&pid_save)
-                                                .cloned()
+                                                .provider_for_scope(&pid_save, scope)
                                                 .map(|p| this.pending_provider_defaults(&p, cx))
                                                 .unwrap_or_default();
                                             if let Some(target) = this
@@ -7894,19 +8233,24 @@ impl SameAppView {
                                                 .find(|x| x.id == pid_save)
                                             {
                                                 target.default_effort = effort;
-                                                if !cmd.is_empty() {
-                                                    target.command = cmd;
-                                                }
-                                                target.args = args;
                                                 target.default_model = model;
+                                                target.set_connection_for_scope(
+                                                    scope,
+                                                    (!cmd.is_empty()).then_some(cmd),
+                                                    args,
+                                                    env,
+                                                    cfg!(windows),
+                                                );
                                             }
                                             this.editing_provider_id = None;
                                             this.focus_settings_root = true;
                                             this.save_config();
-                                            this.refresh_provider_checks();
-                                            this.invalidate_token_stats();
-                                            this.on_provider_context_changed();
-                                            this.invalidate_and_refresh_quotas(Some(&pid_save));
+                                            this.refresh_provider_checks_for(scope);
+                                            this.check_provider_updates_for_scope(scope, false);
+                                            if scope == this.workspace_provider_scope() {
+                                                this.invalidate_token_stats();
+                                                this.invalidate_and_refresh_quotas(Some(&pid_save));
+                                            }
                                             cx.notify();
                                         })),
                                 )
@@ -7939,14 +8283,17 @@ impl SameAppView {
                             .primary()
                             .label(t(lang, "接続テスト", "Test Connection"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.connect_results
-                                    .insert(p_test.id.clone(), (true, "Connecting...".to_string()));
-                                this.test_provider_connection(p_test.clone());
+                                this.connect_results.insert(
+                                    (scope, p_test.id.clone()),
+                                    (true, "Connecting...".to_string()),
+                                );
+                                this.test_provider_connection(p_test.clone(), scope);
                                 cx.notify();
                             })),
                     )
                     .when(show_install, |el| {
                         let p_install = p.clone();
+                        let env_label_btn = env_label.clone();
                         el.child(
                             Button::new(SharedString::from(format!("install-{}", p.id)))
                                 .small()
@@ -7955,13 +8302,14 @@ impl SameAppView {
                                 .tooltip(install_preview.clone())
                                 .label(match lang {
                                     Language::Ja => {
-                                        format!("CLI をインストール ({})", self.exec_label())
+                                        format!("CLI をインストール ({env_label_btn})")
                                     }
-                                    Language::En => format!("Install CLI ({})", self.exec_label()),
+                                    Language::En => format!("Install CLI ({env_label_btn})"),
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run_provider_setup(
                                         p_install.clone(),
+                                        scope,
                                         ProviderSetup::InstallCli,
                                     );
                                     cx.notify();
@@ -7989,10 +8337,11 @@ impl SameAppView {
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if in_app_login {
-                                        this.start_in_app_login(p_login.clone(), window, cx);
+                                        this.start_in_app_login(p_login.clone(), scope, window, cx);
                                     } else {
                                         this.run_provider_setup(
                                             p_login.clone(),
+                                            scope,
                                             ProviderSetup::Login,
                                         );
                                     }
@@ -8012,6 +8361,10 @@ impl SameAppView {
                                 });
                                 this.edit_provider_args.update(cx, |i, cx| {
                                     i.set_value(p_edit.args.join(" "), window, cx);
+                                });
+                                let env_str = format_env_pairs(&p_edit.env);
+                                this.edit_provider_env.update(cx, |i, cx| {
+                                    i.set_value(env_str, window, cx);
                                 });
                                 this.edit_provider_model = p_edit.default_model.clone();
                                 this.edit_provider_effort = p_edit.default_effort.clone();
@@ -8045,7 +8398,8 @@ impl SameAppView {
                                 })),
                         )
                     })
-                    .child(
+                    .child({
+                        let next_enabled = !p.enabled;
                         Button::new(SharedString::from(format!("enable-{}", p.id)))
                             .small()
                             .ghost()
@@ -8061,12 +8415,16 @@ impl SameAppView {
                                     .iter_mut()
                                     .find(|x| x.id == pid_toggle)
                                 {
-                                    target.enabled = !target.enabled;
+                                    target.set_enabled_for_scope(
+                                        scope,
+                                        next_enabled,
+                                        cfg!(windows),
+                                    );
                                 }
                                 this.save_config();
                                 cx.notify();
-                            })),
-                    )
+                            }))
+                    })
                     .when(!is_builtin, |el| {
                         el.child(
                             Button::new(SharedString::from(format!("remove-{}", p.id)))
@@ -8365,7 +8723,13 @@ impl SameAppView {
             .config
             .providers
             .iter()
-            .map(|p| (p.id.clone(), p.name.clone(), p.enabled))
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.name.clone(),
+                    p.is_enabled_in_any_scope(cfg!(windows)),
+                )
+            })
             .collect();
         let default_provider_control = Button::new("settings-default-provider")
             .small()
@@ -8390,12 +8754,9 @@ impl SameAppView {
                             .on_click(move |_, _, cx| {
                                 let pid3 = pid2.clone();
                                 let _ = v.update(cx, |this, cx| {
-                                    if this
-                                        .config
-                                        .providers
-                                        .iter()
-                                        .any(|p| p.id == pid3 && p.enabled)
-                                    {
+                                    if this.config.providers.iter().any(|p| {
+                                        p.id == pid3 && p.is_enabled_in_any_scope(cfg!(windows))
+                                    }) {
                                         this.config.default_provider_id = pid3;
                                         this.save_config();
                                         cx.notify();
@@ -9775,15 +10136,7 @@ impl SameAppView {
     /// (enabled, CLI installed, and logged in with an active subscription when
     /// auth status is known).
     pub(super) fn is_provider_visible_in_workspace(&self, provider: &ProviderConfig) -> bool {
-        if !provider.enabled {
-            return false;
-        }
-        if let Some(check) = self.provider_checks.get(&provider.id) {
-            if !check.available || !check.auth_status.is_usable() {
-                return false;
-            }
-        }
-        true
+        self.is_provider_visible_in_scope(&provider.id, self.workspace_provider_scope())
     }
 
     fn render_composer_bar(
@@ -9797,7 +10150,10 @@ impl SameAppView {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let view = cx.entity().downgrade();
-        let provider = self.config.find_provider(&session.provider_id).cloned();
+        let session_scope = self.session_provider_scope(session);
+        let provider = self
+            .config
+            .provider_for_scope(&session.provider_id, session_scope);
         let choices: Vec<ModelInfo> = provider
             .as_ref()
             .map(|p| self.model_choices(p))
@@ -9817,26 +10173,30 @@ impl SameAppView {
                     .unwrap_or_else(|| id.clone())
             });
         let discover_provider = provider.clone();
-        let discovering = self.models_discovering.contains(&session.provider_id);
+        let discovering = self
+            .models_discovering
+            .contains(&(session_scope, session.provider_id.clone()));
         let sid = session.id.clone();
 
         // Agent picker (workspace principle: show only usable providers;
         // quota-exhausted ones are shown disabled with remaining quota).
         let providers: Vec<(String, String, Option<String>)> = self
             .config
-            .providers
-            .iter()
-            .filter(|p| self.is_provider_visible_in_workspace(p))
+            .providers_for_scope(session_scope)
+            .into_iter()
+            .filter(|p| self.is_provider_visible_in_scope(&p.id, session_scope))
             .map(|p| {
                 let exhausted_suffix = self
                     .provider_quota_summary(&p.id)
                     .filter(|q| q.exhausted)
                     .map(|q| Self::format_exhausted_quota_suffix(&q, lang));
-                (p.id.clone(), p.name.clone(), exhausted_suffix)
+                (p.id, p.name, exhausted_suffix)
             })
             .collect();
         let active_pid = session.provider_id.clone();
-        let active_check = self.provider_checks.get(&session.provider_id);
+        let active_check = self
+            .provider_checks
+            .get(&(session_scope, session.provider_id.clone()));
         let active_exhausted = self
             .provider_quota_summary(&session.provider_id)
             .is_some_and(|q| q.exhausted);
@@ -10034,7 +10394,7 @@ impl SameAppView {
                         .on_click(move |_, _, cx| {
                             if let Some(p) = provider.clone() {
                                 let _ = v.update(cx, |this, cx| {
-                                    this.start_model_discovery(p, true);
+                                    this.start_model_discovery(p, session_scope, true);
                                     cx.notify();
                                 });
                             }
@@ -10687,9 +11047,10 @@ impl SameAppView {
             Vec::new()
         };
 
+        let session_scope = self.session_provider_scope(&session);
         let provider_issue = self
             .provider_checks
-            .get(&session.provider_id)
+            .get(&(session_scope, session.provider_id.clone()))
             .and_then(|c| {
                 let name = self.provider_name(&session.provider_id);
                 if !c.available {

@@ -5539,8 +5539,13 @@ impl SameAppView {
             }
         }
 
-        let enabled_providers: Vec<_> =
-            self.config.providers.iter().filter(|p| p.enabled).collect();
+        let quest_scope = self.project_provider_scope(&quest.project_id);
+        let enabled_providers: Vec<same_core::ProviderConfig> = self
+            .config
+            .providers_for_scope(quest_scope)
+            .into_iter()
+            .filter(|p| p.enabled)
+            .collect();
 
         // Party Leader row actions in one ⋯ menu.
         let leader_menu = {
@@ -6058,13 +6063,8 @@ impl SameAppView {
 
                 // Inline provider/model override bar for this member (preserves approved permissions!)
                 if is_editing_model {
-                    let enabled_ids: Vec<String> = self
-                        .config
-                        .providers
-                        .iter()
-                        .filter(|p| p.enabled)
-                        .map(|p| p.id.clone())
-                        .collect();
+                    let enabled_ids: Vec<String> =
+                        enabled_providers.iter().map(|p| p.id.clone()).collect();
                     let next_provider: Option<String> = if enabled_ids.is_empty() {
                         None
                     } else {
