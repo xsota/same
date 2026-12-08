@@ -1492,9 +1492,7 @@ impl AgentManager {
         };
         let message = if cfg!(windows) {
             let mut cmd = build_console_command(&target, cwd, &script, true).await;
-            for (k, v) in &provider.env {
-                cmd.env(k, v);
-            }
+            exec::apply_console_env(&mut cmd, &provider.env);
             let status = cmd
                 .status()
                 .await
@@ -1507,9 +1505,7 @@ impl AgentManager {
             format!("Terminal closed (exit {code})")
         } else {
             let mut cmd = build_console_command(&target, cwd, &script, false).await;
-            for (k, v) in &provider.env {
-                cmd.env(k, v);
-            }
+            exec::apply_console_env(&mut cmd, &provider.env);
             // No terminal to open: run it and report what it printed.
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
