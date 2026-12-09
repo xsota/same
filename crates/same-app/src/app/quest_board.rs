@@ -1491,6 +1491,9 @@ impl SameAppView {
         quest_id: Option<String>,
         tab: Option<QuestBoardTab>,
     ) {
+        if !self.is_quest_enabled() {
+            return;
+        }
         self.active_view = MainView::QuestBoard;
         self.show_skill_picker = false;
         self.font_menu_open = None;

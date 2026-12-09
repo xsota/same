@@ -556,6 +556,10 @@ impl SameAppView {
 
     /// Rebuilds [`QuestDigest`]s for the Quests of every project from SQLite.
     pub(super) fn refresh_quest_digests(&mut self) {
+        if !self.is_quest_enabled() {
+            self.quest_digests.clear();
+            return;
+        }
         let mut digests = HashMap::new();
         for project in &self.projects {
             let pid = project.id.as_str();
@@ -574,6 +578,9 @@ impl SameAppView {
     /// Refreshes only the digest of the Quest selected on the Board (Board mutations such
     /// as plan approval, answers, run control and Clear go through `refresh_quest_board_state`).
     pub(super) fn refresh_board_quest_digest(&mut self) {
+        if !self.is_quest_enabled() {
+            return;
+        }
         let Some(quest) = self.quest_board_selected_quest().cloned() else {
             return;
         };
@@ -584,6 +591,10 @@ impl SameAppView {
     /// Updates a single Quest's cached [`QuestDigest`] from SQLite (or removes it if deleted
     /// or its project no longer exists).
     pub(super) fn refresh_quest_digest_by_id(&mut self, quest_id: &str) {
+        if !self.is_quest_enabled() {
+            self.quest_digests.remove(quest_id);
+            return;
+        }
         match self.storage.get_quest(quest_id).ok().flatten() {
             Some(q) if self.projects.iter().any(|p| p.id == q.project_id) => {
                 let digest = self.load_quest_digest(&q);
@@ -689,11 +700,15 @@ impl SameAppView {
                 Language::En => format!("Remove worktree '{}'", path.display()),
             },
         });
-        let mut digests: Vec<&QuestDigest> = self
-            .quest_digests
-            .values()
-            .filter(|d| self.projects.iter().any(|p| p.id == d.project_id))
-            .collect();
+        let quest_enabled = self.is_quest_enabled();
+        let mut digests: Vec<&QuestDigest> = if quest_enabled {
+            self.quest_digests
+                .values()
+                .filter(|d| self.projects.iter().any(|p| p.id == d.project_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Stable order: current project first, then by project / title.
         let current = self.selected_project_id.as_deref();
         digests.sort_by(|a, b| {
@@ -735,12 +750,15 @@ impl SameAppView {
                     )
                 })
                 .collect(),
-            triaging: self
-                .quest_ui
-                .triaging_permissions
-                .values()
-                .map(|p| (p.session_id.as_str(), p.title.as_str()))
-                .collect(),
+            triaging: if quest_enabled {
+                self.quest_ui
+                    .triaging_permissions
+                    .values()
+                    .map(|p| (p.session_id.as_str(), p.title.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             worktree,
             alerts: self
                 .background_alerts
@@ -756,18 +774,24 @@ impl SameAppView {
                     )
                 })
                 .collect(),
-            quota_guidance: self
-                .quest_ui
-                .quota_pause_guidance
-                .iter()
-                .map(|(r, g)| (r.as_str(), g.as_str()))
-                .collect(),
-            recovered_runs: self
-                .quest_ui
-                .startup_recovery_report
-                .as_ref()
-                .map(|r| r.recovered_runs.iter().map(|s| s.run_id.as_str()).collect())
-                .unwrap_or_default(),
+            quota_guidance: if quest_enabled {
+                self.quest_ui
+                    .quota_pause_guidance
+                    .iter()
+                    .map(|(r, g)| (r.as_str(), g.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            recovered_runs: if quest_enabled {
+                self.quest_ui
+                    .startup_recovery_report
+                    .as_ref()
+                    .map(|r| r.recovered_runs.iter().map(|s| s.run_id.as_str()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             sessions,
         };
         build_inbox_items(&src, lang)
@@ -776,6 +800,9 @@ impl SameAppView {
     /// Opens the Quest Board on `quest_id` of `project_id` (which may differ from the
     /// selected project).
     pub(super) fn open_quest_board_in(&mut self, project_id: &str, quest_id: &str) {
+        if !self.is_quest_enabled() {
+            return;
+        }
         self.open_quest_board(Some(quest_id.to_string()), None);
         if self.quest_board_ui.viewing_project_id.as_deref() != Some(project_id) {
             self.quest_board_ui.viewing_project_id = Some(project_id.to_string());
@@ -813,6 +840,9 @@ impl SameAppView {
                 project_id,
                 quest_id,
             } => {
+                if !self.is_quest_enabled() {
+                    return;
+                }
                 self.open_quest_board_in(project_id, quest_id);
                 self.open_plan_review(quest_id);
             }
@@ -820,6 +850,9 @@ impl SameAppView {
                 project_id,
                 quest_id,
             } => {
+                if !self.is_quest_enabled() {
+                    return;
+                }
                 self.open_quest_board_in(project_id, quest_id);
                 self.open_quest_clear_confirmation(quest_id, window, cx);
             }
@@ -828,6 +861,9 @@ impl SameAppView {
                 quest_id,
                 question_id,
             } => {
+                if !self.is_quest_enabled() {
+                    return;
+                }
                 self.open_quest_board_in(project_id, quest_id);
                 if !question_id.is_empty() {
                     self.open_board_question(question_id, window, cx);

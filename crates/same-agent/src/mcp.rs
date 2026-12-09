@@ -43,6 +43,8 @@ pub struct PromptMcpContext {
     pub attempt_id: Option<String>,
     /// Allow Read Only `PartyMember` sessions to report progress/completion/blockers on their own task.
     pub allow_task_reporting_in_read_only: bool,
+    /// Whether the `same.quest` Native Extension is enabled for this turn.
+    pub quest_extension_enabled: bool,
 }
 
 impl std::fmt::Debug for PromptMcpContext {
@@ -69,6 +71,7 @@ impl std::fmt::Debug for PromptMcpContext {
                 "allow_task_reporting_in_read_only",
                 &self.allow_task_reporting_in_read_only,
             )
+            .field("quest_extension_enabled", &self.quest_extension_enabled)
             .finish()
     }
 }
@@ -231,6 +234,7 @@ pub async fn prepare_mcp_delivery(
         task_id: ctx.task_id.clone(),
         attempt_id: ctx.attempt_id.clone(),
         allow_task_reporting_in_read_only: ctx.allow_task_reporting_in_read_only,
+        quest_extension_enabled: ctx.quest_extension_enabled,
     };
     let mut policy = resolve_mcp_policy(&ctx.storage, &scope_ctx)?;
     policy.agent_target = Some(same_mcp::encode_exec_target(target));
@@ -413,11 +417,22 @@ mod tests {
     fn mock_codex_provider(json_payload: &str) -> ProviderConfig {
         #[cfg(windows)]
         {
-            test_provider(
+            let mut provider = test_provider(
                 ProviderKind::CodexCli,
                 "cmd.exe",
-                vec!["/C".into(), format!("echo {json_payload}& rem")],
-            )
+                vec![
+                    "/V:ON".into(),
+                    "/C".into(),
+                    "echo".into(),
+                    "!SAME_MOCK_CODEX_JSON!".into(),
+                    "&".into(),
+                    "rem".into(),
+                ],
+            );
+            provider
+                .env
+                .insert("SAME_MOCK_CODEX_JSON".into(), json_payload.into());
+            provider
         }
         #[cfg(not(windows))]
         {
@@ -436,9 +451,10 @@ mod tests {
     #[tokio::test]
     async fn read_only_with_zero_servers_locks_down_claude_and_codex() {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let tmp = std::env::temp_dir();
         let ctx = PromptMcpContext {
             storage,
-            db_path: PathBuf::from("/tmp/test.db"),
+            db_path: tmp.join("test.db"),
             workspace_id: None,
             project_id: None,
             quest_id: None,
@@ -450,19 +466,13 @@ mod tests {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
-        let plan_claude = prepare_mcp_delivery(
-            &ctx,
-            &claude,
-            "s1",
-            Path::new("/tmp"),
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude = prepare_mcp_delivery(&ctx, &claude, "s1", &tmp, true, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_claude.active_server_count, 0);
         assert!(plan_claude
             .claude_args
@@ -470,16 +480,10 @@ mod tests {
         assert!(plan_claude.codex_args.is_empty());
 
         let codex_mock = mock_codex_provider(r#"[{"name":"native_srv","enabled":true}]"#);
-        let plan_codex = prepare_mcp_delivery(
-            &ctx,
-            &codex_mock,
-            "s1",
-            Path::new("/tmp"),
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_codex =
+            prepare_mcp_delivery(&ctx, &codex_mock, "s1", &tmp, true, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert_eq!(
             plan_codex.codex_args,
             vec!["-c", "mcp_servers.native_srv.enabled=false"]
@@ -491,16 +495,11 @@ mod tests {
             "__nonexistent_codex_binary_999__",
             vec![],
         );
-        assert!(prepare_mcp_delivery(
-            &ctx,
-            &codex_broken,
-            "s1",
-            Path::new("/tmp"),
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .is_err());
+        assert!(
+            prepare_mcp_delivery(&ctx, &codex_broken, "s1", &tmp, true, &ExecTarget::Host,)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -509,9 +508,10 @@ mod tests {
         let srv = McpServerConfig::new_stdio("github", "npx", vec!["gh".into()]);
         storage.upsert_mcp_server(&srv).unwrap();
 
+        let tmp = std::env::temp_dir();
         let ctx = PromptMcpContext {
             storage: storage.clone(),
-            db_path: PathBuf::from("/tmp/test.db"),
+            db_path: tmp.join("test.db"),
             workspace_id: None,
             project_id: None,
             quest_id: None,
@@ -523,19 +523,13 @@ mod tests {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
-        let plan_claude = prepare_mcp_delivery(
-            &ctx,
-            &claude,
-            "s1",
-            Path::new("/tmp"),
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude = prepare_mcp_delivery(&ctx, &claude, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_claude.active_server_count, 1);
         assert!(plan_claude.profile_id.is_some());
         assert!(plan_claude
@@ -544,30 +538,16 @@ mod tests {
 
         // Mock Codex having an existing `same_mcp_gateway` entry to verify collision avoidance.
         let codex = mock_codex_provider(r#"[{"name":"same_mcp_gateway","enabled":true}]"#);
-        let plan_codex = prepare_mcp_delivery(
-            &ctx,
-            &codex,
-            "s1",
-            Path::new("/tmp"),
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_codex = prepare_mcp_delivery(&ctx, &codex, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_codex.codex_args.len(), 2);
         assert!(plan_codex.codex_args[1].starts_with("mcp_servers.same_mcp_gateway_2="));
 
         let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
-        let plan_acp = prepare_mcp_delivery(
-            &ctx,
-            &acp,
-            "s1",
-            Path::new("/tmp"),
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_acp = prepare_mcp_delivery(&ctx, &acp, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_acp.acp_mcp_servers.len(), 1);
         assert_eq!(plan_acp.acp_mcp_servers[0].name, "same");
 
@@ -582,11 +562,12 @@ mod tests {
     #[tokio::test]
     async fn native_mcp_delivers_for_claude_codex_acp_and_invalidates_on_project_switch() {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let tmp = std::env::temp_dir();
 
         // Zero external MCP servers, Native MCP enabled for Project A.
         let ctx_a = PromptMcpContext {
             storage: storage.clone(),
-            db_path: PathBuf::from("/tmp/test.db"),
+            db_path: tmp.join("test.db"),
             workspace_id: Some("ws1".into()),
             project_id: Some("proj-a".into()),
             quest_id: None,
@@ -598,6 +579,7 @@ mod tests {
             task_id: None,
             attempt_id: None,
             allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
         };
         let ctx_b = PromptMcpContext {
             project_id: Some("proj-b".into()),
@@ -608,16 +590,10 @@ mod tests {
         let codex = mock_codex_provider("[]");
         let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
 
-        let plan_claude_a = prepare_mcp_delivery(
-            &ctx_a,
-            &claude,
-            "s1",
-            Path::new("/tmp"),
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude_a =
+            prepare_mcp_delivery(&ctx_a, &claude, "s1", &tmp, false, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert_eq!(plan_claude_a.active_server_count, 0);
         assert!(plan_claude_a.native_tools_enabled);
         assert!(plan_claude_a.profile_id.is_some());
@@ -635,63 +611,87 @@ mod tests {
             "writable native-only Claude session must use a non-conflicting gateway key"
         );
 
-        let plan_claude_ro = prepare_mcp_delivery(
-            &ctx_a,
-            &claude,
-            "s1",
-            Path::new("/tmp"),
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude_ro =
+            prepare_mcp_delivery(&ctx_a, &claude, "s1", &tmp, true, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert!(plan_claude_ro
             .claude_args
             .contains(&"--strict-mcp-config".to_string()));
 
-        let plan_codex_a = prepare_mcp_delivery(
-            &ctx_a,
-            &codex,
-            "s1",
-            Path::new("/tmp"),
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_codex_a =
+            prepare_mcp_delivery(&ctx_a, &codex, "s1", &tmp, false, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert!(plan_codex_a.native_tools_enabled);
         assert!(plan_codex_a
             .codex_args
             .iter()
             .any(|a| a.starts_with("mcp_servers.same_mcp_gateway=")));
 
-        let plan_acp_a = prepare_mcp_delivery(
-            &ctx_a,
-            &acp,
-            "s1",
-            Path::new("/tmp"),
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_acp_a = prepare_mcp_delivery(&ctx_a, &acp, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert!(plan_acp_a.native_tools_enabled);
         assert_eq!(plan_acp_a.acp_mcp_servers.len(), 1);
         assert_eq!(plan_acp_a.acp_mcp_servers[0].name, "same");
 
         // Switching project MUST produce a different mcp_hash & profile_id so pooled
         // provider processes never reuse Project A's MCP policy for Project B.
-        let plan_acp_b = prepare_mcp_delivery(
-            &ctx_b,
-            &acp,
-            "s1",
-            Path::new("/tmp"),
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_acp_b = prepare_mcp_delivery(&ctx_b, &acp, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_ne!(plan_acp_a.mcp_hash, plan_acp_b.mcp_hash);
         assert_ne!(plan_acp_a.profile_id, plan_acp_b.profile_id);
+    }
+
+    #[tokio::test]
+    async fn quest_extension_toggle_changes_delivery_hash_and_persisted_policy() {
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let tmp = std::env::temp_dir();
+        let ctx_enabled = PromptMcpContext {
+            storage: storage.clone(),
+            db_path: tmp.join("test.db"),
+            workspace_id: Some("ws1".into()),
+            project_id: Some("proj-a".into()),
+            quest_id: Some("quest-1".into()),
+            native_mcp_enabled: true,
+            allow_project_memory: true,
+            allow_personal_memory_read: false,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            task_id: None,
+            attempt_id: None,
+            allow_task_reporting_in_read_only: false,
+            quest_extension_enabled: true,
+        };
+        let ctx_disabled = PromptMcpContext {
+            quest_extension_enabled: false,
+            ..ctx_enabled.clone()
+        };
+
+        let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
+        let plan_on = prepare_mcp_delivery(&ctx_enabled, &acp, "s1", &tmp, true, &ExecTarget::Host)
+            .await
+            .unwrap();
+        let plan_off =
+            prepare_mcp_delivery(&ctx_disabled, &acp, "s1", &tmp, true, &ExecTarget::Host)
+                .await
+                .unwrap();
+
+        assert_ne!(plan_on.mcp_hash, plan_off.mcp_hash);
+        assert_ne!(plan_on.profile_id, plan_off.profile_id);
+        // Memory tools remain enabled even when same.quest is disabled.
+        assert!(plan_off.native_tools_enabled);
+
+        let loaded = storage
+            .get_mcp_profile(plan_off.profile_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let parsed: same_mcp::ResolvedMcpPolicy =
+            serde_json::from_str(&loaded.policy_json).unwrap();
+        assert!(!parsed.native.quest_extension_enabled);
+        assert!(!parsed.native.has_quest_tools());
+        assert!(parsed.native.allow_memory_read);
     }
 }

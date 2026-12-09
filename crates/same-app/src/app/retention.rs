@@ -124,7 +124,12 @@ impl SameAppView {
         let protected = self.retention_protected();
         let storage = self.storage.clone();
         let task = cx.background_spawn(async move {
-            storage.apply_retention(Utc::now(), Some(archive_after), &protected)
+            // Fail-Closed: on DB read error, treat Quest as disabled so retention never sweeps
+            // Quest data while extension state is unknown.
+            let include_quests = storage
+                .is_extension_enabled(same_core::QUEST_EXTENSION_ID)
+                .unwrap_or(false);
+            storage.apply_retention(Utc::now(), Some(archive_after), &protected, include_quests)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -237,8 +242,14 @@ impl SameAppView {
     }
 
     pub(super) fn reload_archived_items(&mut self) {
+        let quest_enabled = self.is_quest_enabled();
         match self.storage.list_archived() {
-            Ok(items) => self.archived_items = items,
+            Ok(items) => {
+                self.archived_items = items
+                    .into_iter()
+                    .filter(|item| quest_enabled || item.kind != ArchivedKind::Quest)
+                    .collect();
+            }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
         }
     }

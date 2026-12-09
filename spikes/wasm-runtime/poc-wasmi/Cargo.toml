@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "poc-wasmi"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+wasmi = "2.0.5"

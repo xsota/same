@@ -3273,6 +3273,7 @@ mod tests {
                 codex_command: None,
                 skill_delivery: None,
                 skill_sync: None,
+                mcp_context: None,
             });
             async move {
                 let mut text = String::new();

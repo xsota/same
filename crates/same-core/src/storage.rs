@@ -748,6 +748,39 @@ impl Storage {
             }
             tx.commit()?;
         }
+        if user_version < 8 {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if current_ver < 8 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS extensions (
+                        id TEXT PRIMARY KEY,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS extension_migrations (
+                        extension_id TEXT NOT NULL,
+                        version INTEGER NOT NULL,
+                        applied_at TEXT NOT NULL,
+                        PRIMARY KEY (extension_id, version)
+                    );
+                    ",
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO extensions (id, enabled, updated_at) VALUES (?1, 1, ?2)",
+                    params![crate::extensions::QUEST_EXTENSION_ID, now_str],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO extension_migrations (extension_id, version, applied_at) VALUES (?1, 1, ?2)",
+                    params![crate::extensions::QUEST_EXTENSION_ID, now_str],
+                )?;
+                tx.execute_batch("PRAGMA user_version = 8;")?;
+            }
+            tx.commit()?;
+        }
         // Retention: when a session or Quest was archived (sessions already
         // had an `archived` flag; Quests get one).
         for (table, col, def) in [

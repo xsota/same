@@ -1892,6 +1892,9 @@ impl SameAppView {
         running: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.is_quest_enabled() {
+            return None;
+        }
         let qid = session.quest_id.as_deref()?;
         let quest = self.quests.iter().find(|q| q.id == qid)?.clone();
         let theme = cx.theme().clone();

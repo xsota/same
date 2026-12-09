@@ -172,6 +172,10 @@ impl SameAppView {
                 format!(" [{}]", planned_ids.join(", "))
             }
         ));
+        if !self.is_quest_enabled() {
+            // Silent DB recovery only when `same.quest` is disabled (no toast, banner, or inbox item).
+            return;
+        }
         let lang = self.config.language;
         let msg = match lang {
             Language::Ja => format!(
@@ -1422,6 +1426,10 @@ impl SameAppView {
     /// up to concurrency and parallelism constraints. Also injects any pending durable
     /// [`MemberInstruction`]s into the dispatched task prompt.
     pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
+            return;
+        }
         let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
             return;
         };
@@ -1857,6 +1865,7 @@ impl SameAppView {
                     task_id: Some(claimed_task.id.clone()),
                     attempt_id: Some(attempt.id.clone()),
                     allow_task_reporting_in_read_only: true,
+                    quest_extension_enabled: quest_enabled,
                 }),
             });
 
@@ -1930,6 +1939,10 @@ impl SameAppView {
         run_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
+            return;
+        }
         let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
             return;
         };
@@ -2193,6 +2206,7 @@ impl SameAppView {
                     task_id: None,
                     attempt_id: None,
                     allow_task_reporting_in_read_only: false,
+                    quest_extension_enabled: quest_enabled,
                 }),
             });
 
@@ -2243,6 +2257,9 @@ impl SameAppView {
         outcome: TurnFinishOutcome,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_quest_enabled() {
+            return;
+        }
         let succeeded = matches!(outcome, TurnFinishOutcome::Succeeded);
         self.quest_ui
             .triaging_permissions
@@ -2536,6 +2553,9 @@ impl SameAppView {
         request: &same_core::PermissionRequest,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.is_quest_enabled() {
+            return false;
+        }
         if request.requires_user_confirmation {
             return false;
         }
@@ -2824,7 +2844,11 @@ impl SameAppView {
         orphaned
     }
 
-    fn cancel_sessions_with_retry(&mut self, session_ids: Vec<String>, cx: &mut Context<Self>) {
+    pub(super) fn cancel_sessions_with_retry(
+        &mut self,
+        session_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         if session_ids.is_empty() {
             return;
         }
@@ -3046,6 +3070,10 @@ impl SameAppView {
         instruction: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
+            return false;
+        }
         let Some(leader_sid) = quest.leader_session_id.clone() else {
             return false;
         };
@@ -3227,6 +3255,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
+                quest_extension_enabled: quest_enabled,
             }),
         });
 
@@ -3264,6 +3293,10 @@ impl SameAppView {
     /// Delivers queued [`same_core::LeaderEvent`]s to the Quest's Party Leader session if it is
     /// currently idle. If the Leader is busy, events remain durably queued until its turn ends.
     pub(super) fn deliver_pending_leader_events(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
+            return;
+        }
         let pending = self
             .storage
             .list_pending_leader_events(run_id)
@@ -3457,6 +3490,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
+                quest_extension_enabled: quest_enabled,
             }),
         });
 

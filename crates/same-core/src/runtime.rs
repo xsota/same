@@ -242,6 +242,15 @@ pub struct StartupRecoveryReport {
     pub interrupted_attempts_count: usize,
 }
 
+/// Structured report returned by [`crate::Storage::pause_all_active_quest_runs_for_disable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisableQuestRunsReport {
+    pub paused_runs_count: usize,
+    pub interrupted_tasks_count: usize,
+    pub interrupted_attempts_count: usize,
+    pub session_ids_to_cancel: Vec<String>,
+}
+
 /// Runtime execution instance bound to an immutable approved [`QuestPlan`] revision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestRun {
