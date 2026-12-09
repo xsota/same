@@ -460,21 +460,11 @@ impl SameAppView {
                     self.provider_checks.insert(scope_key.clone(), check);
                 }
                 if let Some(found) = outcome.discovered {
-                    self.store_discovered_commands(&provider_id, &found.commands);
-                    match found.default_model {
-                        Some(model) => {
-                            self.agent_default_model.insert(provider_id.clone(), model);
-                        }
-                        None => {
-                            self.agent_default_model.remove(&provider_id);
-                        }
-                    }
-                    if !found.models.is_empty() {
-                        self.agent_models.insert(provider_id.clone(), found.models);
-                        self.save_models_cache();
-                    }
-                    self.models_discovered
-                        .insert((provider_id.clone(), outcome.target_label));
+                    let target = outcome.target.label();
+                    self.store_discovered_commands(&target, &provider_id, &found.commands);
+                    self.update_discovered_default(&target, &provider_id, found.default_model);
+                    self.cache_discovered_models(&target, provider_id.clone(), found.models);
+                    self.models_discovered.insert((provider_id.clone(), target));
                 }
                 if !succeeded || !verified {
                     self.provider_updates

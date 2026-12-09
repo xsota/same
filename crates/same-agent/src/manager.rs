@@ -357,10 +357,16 @@ struct AcpSessionHandle {
 
 type SharedModelState = Arc<Mutex<Option<AcpModelState>>>;
 
-fn models_event(session_id: &str, provider_id: &str, state: &AcpModelState) -> SameEvent {
+fn models_event(
+    session_id: &str,
+    provider_id: &str,
+    target: &ExecTarget,
+    state: &AcpModelState,
+) -> SameEvent {
     SameEvent::ModelsUpdated {
         session_id: session_id.to_string(),
         provider_id: provider_id.to_string(),
+        target: Some(target.label()),
         models: state
             .models
             .iter()
@@ -393,7 +399,7 @@ pub struct AgentManager {
     permission_responders: Arc<Mutex<HashMap<String, PermissionResponder>>>,
     /// Per ACP provider: the model and effort a fresh session starts with,
     /// restored when a session goes back to "Default".
-    acp_defaults: Arc<Mutex<HashMap<String, AcpDefaults>>>,
+    acp_defaults: Arc<Mutex<HashMap<(ExecTarget, String), AcpDefaults>>>,
     input_responders: InputResponders,
     /// Each session's approval mode, read live by prompts.
     modes: ModeStore,
@@ -904,11 +910,30 @@ impl AgentManager {
         exec: ExecPreference,
         cwd: &Path,
     ) -> ProviderCheckResult {
+        self.check_provider_with_target(provider, exec, cwd).await.1
+    }
+
+    pub async fn check_provider_with_target(
+        &self,
+        provider: &ProviderConfig,
+        exec: ExecPreference,
+        cwd: &Path,
+    ) -> (ExecTarget, ProviderCheckResult) {
         let target = resolve_target(exec, cwd).await;
-        let provider = &provider.for_scope(crate::env_scope_for_target(&target));
+        let check = self.check_provider_on_target(provider, &target, cwd).await;
+        (target, check)
+    }
+
+    async fn check_provider_on_target(
+        &self,
+        provider: &ProviderConfig,
+        target: &ExecTarget,
+        cwd: &Path,
+    ) -> ProviderCheckResult {
+        let provider = &provider.for_scope(crate::env_scope_for_target(target));
         let caps = Self::provider_capabilities(provider);
         let mut cmd = build_command(
-            &target,
+            target,
             &provider.command,
             &["--version".to_string()],
             cwd,
@@ -939,7 +964,7 @@ impl AgentManager {
                 let missing_in_wsl =
                     matches!(target, ExecTarget::Wsl { .. }) && out.status.code() == Some(127);
                 let auth_status = if available {
-                    Self::check_auth_status(provider, &target, cwd).await
+                    Self::check_auth_status(provider, target, cwd).await
                 } else {
                     ProviderAuthStatus::Unknown
                 };
@@ -1141,22 +1166,31 @@ impl AgentManager {
     }
 
     /// Asks the provider's agent which models it offers. Returns where it ran
-    /// (e.g. "WSL: Ubuntu") with the list.
+    /// with the list so consumers can cache it for the actual target.
     pub async fn discover_models(
         &self,
         provider: &ProviderConfig,
         exec: ExecPreference,
         cwd: &Path,
-    ) -> (String, Result<crate::discovery::Discovered>) {
+    ) -> (ExecTarget, Result<crate::discovery::Discovered>) {
         let target = resolve_target(exec, cwd).await;
-        let provider = provider.for_scope(crate::env_scope_for_target(&target));
-        let res = crate::discovery::discover_models(&provider, &target, cwd).await;
-        if let Ok(found) = &res {
-            if let Some(state) = &found.acp_defaults {
-                self.record_acp_defaults(&provider.id, state).await;
-            }
+        let res = self.discover_models_on_target(provider, &target, cwd).await;
+        (target, res)
+    }
+
+    pub(crate) async fn discover_models_on_target(
+        &self,
+        provider: &ProviderConfig,
+        target: &ExecTarget,
+        cwd: &Path,
+    ) -> Result<crate::discovery::Discovered> {
+        let scope = crate::env_scope_for_target(target);
+        let provider = provider.for_scope(scope);
+        let found = crate::discovery::discover_models(&provider, target, cwd).await?;
+        if let Some(state) = &found.acp_defaults {
+            self.record_acp_defaults(target, &provider.id, state).await;
         }
-        (target.label(), res)
+        Ok(found)
     }
 
     /// Asks the provider's agent for the usage limits of its login. Returns
@@ -1190,12 +1224,17 @@ impl AgentManager {
 
     /// Remembers a fresh ACP session's model and effort as the agent's
     /// defaults (a new session never inherits another session's choice).
-    async fn record_acp_defaults(&self, provider_id: &str, state: &AcpModelState) {
+    async fn record_acp_defaults(
+        &self,
+        target: &ExecTarget,
+        provider_id: &str,
+        state: &AcpModelState,
+    ) {
         if state.current.is_none() && state.current_effort.is_none() {
             return;
         }
         self.acp_defaults.lock().await.insert(
-            provider_id.to_string(),
+            (target.clone(), provider_id.to_string()),
             AcpDefaults {
                 model: state.current.clone(),
                 effort: state.current_effort.clone(),
@@ -1951,11 +1990,11 @@ impl AgentManager {
                 });
                 return Ok(());
             }
-            res = self.ensure_acp_session(&req, target, &mcp_plan) => res?,
+            res = self.ensure_acp_session(&req, target.clone(), &mcp_plan) => res?,
         };
-        self.apply_acp_model(&req, &client, &acp_session_id, &model_state)
+        self.apply_acp_model(&req, &target, &client, &acp_session_id, &model_state)
             .await;
-        self.apply_acp_effort(&req, &client, &acp_session_id, &model_state)
+        self.apply_acp_effort(&req, &target, &client, &acp_session_id, &model_state)
             .await;
 
         let effective_prompt = if fell_back {
@@ -2008,6 +2047,7 @@ impl AgentManager {
     async fn apply_acp_model(
         &self,
         req: &PromptRequest,
+        target: &ExecTarget,
         client: &AcpClient,
         acp_session_id: &str,
         model_state: &SharedModelState,
@@ -2026,7 +2066,7 @@ impl AgentManager {
                 .acp_defaults
                 .lock()
                 .await
-                .get(&req.provider.id)
+                .get(&(target.clone(), req.provider.id.clone()))
                 .and_then(|d| d.model.clone())
             {
                 Some(d) => d,
@@ -2060,8 +2100,12 @@ impl AgentManager {
                     current: Some(want.to_string()),
                     ..state
                 });
-                self.events
-                    .publish(models_event(&req.session_id, &req.provider.id, &new_state));
+                self.events.publish(models_event(
+                    &req.session_id,
+                    &req.provider.id,
+                    target,
+                    &new_state,
+                ));
                 *model_state.lock().await = Some(new_state);
             }
             Err(err) => log(format!("Failed to switch model to '{want}': {err:#}")),
@@ -2073,6 +2117,7 @@ impl AgentManager {
     async fn apply_acp_effort(
         &self,
         req: &PromptRequest,
+        target: &ExecTarget,
         client: &AcpClient,
         acp_session_id: &str,
         model_state: &SharedModelState,
@@ -2091,7 +2136,7 @@ impl AgentManager {
                 .acp_defaults
                 .lock()
                 .await
-                .get(&req.provider.id)
+                .get(&(target.clone(), req.provider.id.clone()))
                 .and_then(|d| d.effort.clone())
             {
                 Some(d) => d,
@@ -2278,6 +2323,7 @@ impl AgentManager {
             let workspace_cwd = req.cwd.clone();
             let agent_cwd = target.to_target_path(&req.cwd);
             let same_session_id = req.session_id.clone();
+            let event_target = target.clone();
             let provider_id = req.provider.id.clone();
             let session_read_only = req.read_only;
             let modes = self.modes.clone();
@@ -2353,6 +2399,7 @@ impl AgentManager {
                             SessionUpdate::AvailableCommands { commands } => {
                                 events.publish(SameEvent::SlashCommandsUpdated {
                                     session_id: same_session_id.clone(),
+                                    target: Some(event_target.label()),
                                     commands: commands
                                         .into_iter()
                                         .map(|(name, description)| SlashCommandInfo {
@@ -2367,6 +2414,7 @@ impl AgentManager {
                                 events.publish(models_event(
                                     &same_session_id,
                                     &provider_id,
+                                    &event_target,
                                     &state,
                                 ));
                                 *model_state.lock().await = Some(state);
@@ -2535,7 +2583,8 @@ impl AgentManager {
                     .new_session_with_mcp(&req.cwd, &mcp_plan.acp_mcp_servers)
                     .await?;
                 if let Some(state) = &res.model_state {
-                    self.record_acp_defaults(&req.provider.id, state).await;
+                    self.record_acp_defaults(&target, &req.provider.id, state)
+                        .await;
                 }
                 (res.session_id, res.model_state, res.modes)
             }
@@ -2581,8 +2630,12 @@ impl AgentManager {
             }
         }
         if let Some(state) = initial_models {
-            self.events
-                .publish(models_event(&req.session_id, &req.provider.id, &state));
+            self.events.publish(models_event(
+                &req.session_id,
+                &req.provider.id,
+                &target,
+                &state,
+            ));
             let mut guard = model_state.lock().await;
             // A config_option_update may already have arrived; keep it.
             if guard.is_none() {
@@ -3180,7 +3233,8 @@ mod tests {
         .unwrap();
         let res = client.new_session(&cwd).await.unwrap();
         let initial = res.model_state.clone().expect("opencode reports models");
-        mgr.record_acp_defaults(&opencode.id, &initial).await;
+        mgr.record_acp_defaults(&target, &opencode.id, &initial)
+            .await;
         let other_model = initial
             .models
             .iter()
@@ -3214,9 +3268,12 @@ mod tests {
         };
         let apply = |req: PromptRequest| {
             let (mgr, client, sid, state) = (&mgr, &client, res.session_id.clone(), state.clone());
+            let target = &target;
             async move {
-                mgr.apply_acp_model(&req, client, &sid, &state).await;
-                mgr.apply_acp_effort(&req, client, &sid, &state).await;
+                mgr.apply_acp_model(&req, target, client, &sid, &state)
+                    .await;
+                mgr.apply_acp_effort(&req, target, client, &sid, &state)
+                    .await;
                 state.lock().await.clone().unwrap()
             }
         };

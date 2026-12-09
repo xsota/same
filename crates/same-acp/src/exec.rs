@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use tokio::process::Command;
 
 /// How the user wants a project's agents to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ExecPreference {
     /// WSL when the project path is inside a WSL distribution, else native.
     #[default]
@@ -26,7 +26,7 @@ pub enum ExecPreference {
 }
 
 /// Where a process actually runs.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum ExecTarget {
     #[default]
     Host,

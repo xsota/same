@@ -5,6 +5,7 @@ mod extensions;
 mod global_inbox;
 mod mcp;
 mod memory;
+mod model_picker;
 mod nav;
 mod parallel;
 mod plan_review;
@@ -458,6 +459,8 @@ enum UiAsyncMsg {
     ProviderCheck {
         scope: ProviderEnvScope,
         generation: u64,
+        execution: ModelExecution,
+        target: agent_exec::ExecTarget,
         result: ProviderCheckResult,
     },
     ProviderVersionChecked {
@@ -498,9 +501,9 @@ enum UiAsyncMsg {
         result: Result<String, String>,
     },
     ModelsDiscovered {
-        scope: ProviderEnvScope,
+        execution: ModelExecution,
         provider_id: String,
-        target: String,
+        target: agent_exec::ExecTarget,
         result: Result<same_agent::discovery::Discovered, String>,
         /// Started by the user (show the outcome), not in the background.
         manual: bool,
@@ -778,17 +781,19 @@ pub struct SameAppView {
     slash_commands: HashMap<String, Vec<SlashCommandInfo>>,
     /// Per provider: the slash commands its agent last reported, so a new
     /// session can suggest them before the agent announces its own list.
-    agent_commands: HashMap<String, Vec<SlashCommandInfo>>,
+    agent_commands: HashMap<String, HashMap<String, Vec<SlashCommandInfo>>>,
     /// Sessions whose new provider session has not had SAME's memory /
     /// Party Leader prefix yet because a slash command took its first turn.
     pending_session_prefix: HashSet<String>,
     /// Models an agent reported (ACP), by provider id, so a fresh session
     /// can offer them before its first prompt.
-    agent_models: HashMap<String, Vec<ModelInfo>>,
+    agent_models: ModelCache,
     /// (provider id, exec target) pairs whose models were asked for this run.
     models_discovered: HashSet<(String, String)>,
-    /// (scope, provider id) pairs with a model discovery in flight.
-    models_discovering: HashSet<(ProviderEnvScope, String)>,
+    /// Model discovery requests in flight, keyed by project execution settings and provider.
+    models_discovering: HashSet<(ModelExecution, String)>,
+    /// Where forced WSL ran when the project didn't specify a distribution.
+    default_wsl_model_target: Option<agent_exec::ExecTarget>,
     /// The last usage-limit fetch of each provider, by provider id.
     quotas: HashMap<String, QuotaEntry>,
     /// Providers with a usage-limit fetch in flight.
@@ -806,7 +811,7 @@ pub struct SameAppView {
     /// Count prompt-cache tokens in the token statistics.
     stats_include_cache: bool,
     /// Per provider: the model its agent uses when none is picked.
-    agent_default_model: HashMap<String, String>,
+    agent_default_model: HashMap<String, HashMap<String, String>>,
     /// The model an agent says a session is using, by session id.
     agent_current_model: HashMap<String, String>,
     /// Selected target environment in Settings → Providers (Windows vs WSL).
@@ -1340,6 +1345,7 @@ impl SameAppView {
             agent_models,
             models_discovered: HashSet::new(),
             models_discovering: HashSet::new(),
+            default_wsl_model_target: None,
             quotas: HashMap::new(),
             quotas_fetching: HashSet::new(),
             quota_generations: HashMap::new(),
@@ -2507,8 +2513,11 @@ impl SameAppView {
 
     /// Models to offer for a session: what the agent reported, else the
     /// provider's configured list.
-    fn model_choices(&self, provider: &ProviderConfig) -> Vec<ModelInfo> {
-        if let Some(found) = self.agent_models.get(&provider.id) {
+    fn model_choices(&self, provider: &ProviderConfig, target: Option<&str>) -> Vec<ModelInfo> {
+        if let Some(found) = target
+            .and_then(|target| self.agent_models.get(target))
+            .and_then(|models| models.get(&provider.id))
+        {
             if !found.is_empty() {
                 return found.clone();
             }
@@ -2524,23 +2533,37 @@ impl SameAppView {
             .collect()
     }
 
+    fn discovered_default_model(&self, provider_id: &str, target: Option<&str>) -> Option<&str> {
+        self.agent_default_model
+            .get(target?)?
+            .get(provider_id)
+            .map(String::as_str)
+    }
+
     /// Short label for the model a session uses, for the composer button.
     fn model_label(&self, session: &Session) -> String {
         let lang = self.config.language;
-        let provider = self.config.find_provider(&session.provider_id);
+        let scope = self.session_provider_scope(session);
+        let target = self.session_model_target(&session);
+        let provider = self.config.provider_for_scope(&session.provider_id, scope);
         // With "Default" picked, show what Default means (ACP agents are
         // switched back to it on the next prompt).
         let id = session
             .model
             .clone()
             .or_else(|| provider.and_then(|p| p.default_model.clone()))
-            .or_else(|| self.agent_default_model.get(&session.provider_id).cloned())
+            .or_else(|| {
+                self.discovered_default_model(&session.provider_id, target.as_deref())
+                    .map(str::to_owned)
+            })
             .or_else(|| self.agent_current_model.get(&session.id).cloned());
         let Some(id) = id else {
             return t(lang, "既定モデル", "Default model").to_string();
         };
-        self.agent_models
-            .get(&session.provider_id)
+        target
+            .as_deref()
+            .and_then(|target| self.agent_models.get(target))
+            .and_then(|models| models.get(&session.provider_id))
             .and_then(|ms| ms.iter().find(|m| m.id == id))
             .map(|m| m.name.clone())
             .unwrap_or(id)
@@ -2579,10 +2602,11 @@ impl SameAppView {
             None
         } else {
             // Accept a display name too, e.g. "/model Claude Sonnet".
+            let scope = self.session_provider_scope(&session);
             let choices = self
                 .config
-                .find_provider(&session.provider_id)
-                .map(|p| self.model_choices(p))
+                .provider_for_scope(&session.provider_id, scope)
+                .map(|p| self.model_choices(&p, self.session_model_target(&session).as_deref()))
                 .unwrap_or_default();
             let id = choices
                 .iter()
@@ -2617,6 +2641,7 @@ impl SameAppView {
     /// announced stays.
     pub(super) fn store_discovered_commands(
         &mut self,
+        target: &str,
         provider_id: &str,
         commands: &[SlashCommandInfo],
     ) {
@@ -2624,30 +2649,41 @@ impl SameAppView {
             .config
             .find_provider(provider_id)
             .is_some_and(|p| p.kind == ProviderKind::ClaudeCli);
+        let catalog = self.agent_commands.entry(target.to_string()).or_default();
         if !commands.is_empty() {
-            self.agent_commands
-                .insert(provider_id.to_string(), commands.to_vec());
+            catalog.insert(provider_id.to_string(), commands.to_vec());
         } else if lists_up_front {
-            self.agent_commands.remove(provider_id);
+            catalog.remove(provider_id);
         }
+    }
+
+    fn discovered_commands_for_session(&self, session: &Session) -> Option<&Vec<SlashCommandInfo>> {
+        let target = self.session_model_target(session)?;
+        self.agent_commands.get(&target)?.get(&session.provider_id)
     }
 
     /// Records `model` as the session's model after the agent switched to it
     /// itself, unless that is already what the session asks for.
-    fn adopt_agent_model(&mut self, session_id: &str, model: &str) {
-        let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+    fn adopt_agent_model(&mut self, session_id: &str, target: Option<&str>, model: &str) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == session_id) else {
             return;
         };
-        let provider = self.config.find_provider(&s.provider_id);
+        let scope = self.session_provider_scope(s);
+        let provider = self.config.provider_for_scope(&s.provider_id, scope);
         let effective = s
             .model
             .clone()
             .or_else(|| provider.and_then(|p| p.default_model.clone()))
-            .or_else(|| self.agent_default_model.get(&s.provider_id).cloned());
+            .or_else(|| {
+                self.discovered_default_model(&s.provider_id, target)
+                    .map(str::to_owned)
+            });
         if effective.as_deref() == Some(model) {
             return;
         }
-        s.model = Some(model.to_string());
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            s.model = Some(model.to_string());
+        }
         let _ =
             self.storage
                 .update_session_meta(session_id, None, None, Some(Some(model)), None, None);
@@ -2778,11 +2814,16 @@ impl SameAppView {
     /// agent uses when none is picked. Without a known model, every level any
     /// of the provider's models accepts.
     fn effort_choices(&self, session: &Session) -> (Vec<String>, Option<String>) {
-        let Some(provider) = self.config.find_provider(&session.provider_id) else {
+        let scope = self.session_provider_scope(session);
+        let Some(provider) = self.config.provider_for_scope(&session.provider_id, scope) else {
             return (Vec::new(), None);
         };
-        let (efforts, model_default) =
-            self.model_efforts(provider, session.model.as_deref(), Some(&session.id));
+        let (efforts, model_default) = self.model_efforts(
+            &provider,
+            self.session_model_target(&session).as_deref(),
+            session.model.as_deref(),
+            Some(&session.id),
+        );
         let default =
             configured_effort(provider.default_effort.as_deref(), &efforts).or(model_default);
         (efforts, default)
@@ -2794,15 +2835,19 @@ impl SameAppView {
     fn model_efforts(
         &self,
         provider: &ProviderConfig,
+        target: Option<&str>,
         model: Option<&str>,
         session_id: Option<&str>,
     ) -> (Vec<String>, Option<String>) {
-        let choices = self.model_choices(provider);
+        let choices = self.model_choices(provider, target);
         let model_id = model
             .filter(|m| !m.trim().is_empty())
             .map(str::to_string)
             .or_else(|| provider.default_model.clone())
-            .or_else(|| self.agent_default_model.get(&provider.id).cloned())
+            .or_else(|| {
+                self.discovered_default_model(&provider.id, target)
+                    .map(str::to_owned)
+            })
             .or_else(|| session_id.and_then(|sid| self.agent_current_model.get(sid).cloned()));
         if let Some(m) = model_id.and_then(|id| choices.iter().find(|m| m.id == id)) {
             return (m.efforts.clone(), m.default_effort.clone());
@@ -2822,6 +2867,7 @@ impl SameAppView {
     pub(crate) fn prompt_effort(
         &self,
         provider: &ProviderConfig,
+        target: Option<&str>,
         model: Option<&str>,
         session_id: Option<&str>,
         picked: Option<String>,
@@ -2829,7 +2875,7 @@ impl SameAppView {
         if let Some(e) = picked.filter(|e| !e.trim().is_empty()) {
             return Some(e);
         }
-        let (efforts, _) = self.model_efforts(provider, model, session_id);
+        let (efforts, _) = self.model_efforts(provider, target, model, session_id);
         configured_effort(provider.default_effort.as_deref(), &efforts)
     }
 
@@ -3342,12 +3388,56 @@ impl SameAppView {
     }
 
     pub(super) fn project_provider_scope(&self, project_id: &str) -> ProviderEnvScope {
-        let (pref, cwd) = self.exec_pref_for_project(project_id);
-        same_agent::predicted_env_scope(pref, &cwd)
+        self.model_scope(&self.exec_pref_for_project(project_id))
+    }
+
+    fn project_model_target(&self, project_id: &str) -> Option<String> {
+        self.model_target(&self.exec_pref_for_project(project_id))
+            .map(|target| target.label())
+    }
+
+    fn settings_model_target(&self, scope: ProviderEnvScope) -> Option<String> {
+        self.model_target(&self.exec_context_for_scope(scope))
+            .map(|target| target.label())
+    }
+
+    fn model_target(&self, execution: &ModelExecution) -> Option<agent_exec::ExecTarget> {
+        agent_exec::predicted_target(execution.0, &execution.1)
+            .or_else(|| self.default_wsl_model_target.clone())
+    }
+
+    fn model_scope(&self, execution: &ModelExecution) -> ProviderEnvScope {
+        self.model_target(execution)
+            .map_or(ProviderEnvScope::Wsl, |target| {
+                same_agent::env_scope_for_target(&target)
+            })
+    }
+
+    fn remember_model_target(
+        &mut self,
+        execution: &ModelExecution,
+        target: &agent_exec::ExecTarget,
+    ) {
+        if agent_exec::predicted_target(execution.0, &execution.1).is_none() {
+            self.default_wsl_model_target = Some(target.clone());
+        }
+    }
+
+    fn session_model_execution(&self, session: &Session) -> ModelExecution {
+        let (pref, project_dir) = self.exec_pref_for_project(&session.project_id);
+        let workdir = self
+            .effective_workdir_for_session(&session.id)
+            .unwrap_or(project_dir);
+        (pref, workdir)
+    }
+
+    fn session_model_target(&self, session: &Session) -> Option<String> {
+        self.model_target(&self.session_model_execution(session))
+            .map(|target| target.label())
     }
 
     pub(super) fn session_provider_scope(&self, session: &Session) -> ProviderEnvScope {
-        self.project_provider_scope(&session.project_id)
+        self.model_scope(&self.session_model_execution(session))
     }
 
     pub(super) fn workspace_providers(&self) -> Vec<ProviderConfig> {
@@ -3439,23 +3529,68 @@ impl SameAppView {
         scope: ProviderEnvScope,
         manual: bool,
     ) {
-        if !self.models_discovering.insert((scope, provider.id.clone())) {
+        self.start_model_discovery_at(&provider.id, self.exec_context_for_scope(scope), manual);
+    }
+
+    fn start_model_discovery_at(
+        &mut self,
+        provider_id: &str,
+        execution: ModelExecution,
+        manual: bool,
+    ) {
+        let Some(provider) = self.config.find_provider(provider_id).cloned() else {
+            return;
+        };
+        if !self
+            .models_discovering
+            .insert((execution.clone(), provider.id.clone()))
+        {
             return;
         }
-        let provider = provider.for_scope(scope);
         let manager = self.agent_manager.clone();
         let tx = self.ui_tx.clone();
-        let (pref, cwd) = self.exec_context_for_scope(scope);
         self.rt.spawn(async move {
-            let (target, res) = manager.discover_models(&provider, pref, &cwd).await;
+            let (target, res) = manager
+                .discover_models(&provider, execution.0, &execution.1)
+                .await;
             let _ = tx.send(UiAsyncMsg::ModelsDiscovered {
-                scope,
+                execution,
                 provider_id: provider.id,
                 target,
                 result: res.map_err(|e| format!("{e:#}")),
                 manual,
             });
         });
+    }
+
+    fn update_discovered_default(
+        &mut self,
+        target: &str,
+        provider_id: &str,
+        model: Option<String>,
+    ) {
+        let catalog = self
+            .agent_default_model
+            .entry(target.to_string())
+            .or_default();
+        if let Some(model) = model {
+            catalog.insert(provider_id.to_string(), model);
+        } else {
+            catalog.remove(provider_id);
+        }
+    }
+
+    fn cache_discovered_models(
+        &mut self,
+        target: &str,
+        provider_id: String,
+        models: Vec<ModelInfo>,
+    ) {
+        let catalog = self.agent_models.entry(target.to_string()).or_default();
+        if !models.is_empty() && catalog.get(&provider_id) != Some(&models) {
+            catalog.insert(provider_id, models);
+            self.save_models_cache();
+        }
     }
 
     fn save_models_cache(&self) {
@@ -3479,15 +3614,19 @@ impl SameAppView {
         self.provider_checks.retain(|(s, _), _| *s != scope);
         self.connect_results.retain(|(s, _), _| *s != scope);
         let (pref, cwd) = self.exec_context_for_scope(scope);
-        for provider in self.config.providers_for_scope(scope) {
+        for provider in self.config.providers.iter().cloned() {
             let manager = self.agent_manager.clone();
             let tx = self.ui_tx.clone();
             let cwd = cwd.clone();
             self.rt.spawn(async move {
-                let result = manager.check_provider(&provider, pref, &cwd).await;
+                let (target, result) = manager
+                    .check_provider_with_target(&provider, pref, &cwd)
+                    .await;
                 let _ = tx.send(UiAsyncMsg::ProviderCheck {
                     scope,
                     generation,
+                    execution: (pref, cwd),
+                    target,
                     result,
                 });
             });
@@ -3540,11 +3679,15 @@ impl SameAppView {
         let lang = self.config.language;
 
         self.rt.spawn(async move {
-            let check = manager.check_provider(&provider, pref, &cwd).await;
+            let (target, check) = manager
+                .check_provider_with_target(&provider, pref, &cwd)
+                .await;
             let pid = provider.id.clone();
             let _ = tx.send(UiAsyncMsg::ProviderCheck {
                 scope,
                 generation,
+                execution: (pref, cwd.clone()),
+                target,
                 result: check.clone(),
             });
 
@@ -4105,9 +4248,12 @@ impl SameAppView {
             UiAsyncMsg::ProviderCheck {
                 scope,
                 generation,
+                execution,
+                target,
                 result: res,
             } => {
                 if self.check_generations.get(&scope).copied() == Some(generation) {
+                    self.remember_model_target(&execution, &target);
                     // Once per provider and environment per run, ask a
                     // working agent for its real model list.
                     let key = (res.provider_id.clone(), res.target.clone());
@@ -4115,9 +4261,7 @@ impl SameAppView {
                         && res.auth_status.is_usable()
                         && !self.models_discovered.contains(&key)
                     {
-                        if let Some(p) = self.config.provider_for_scope(&res.provider_id, scope) {
-                            self.start_model_discovery(p, scope, false);
-                        }
+                        self.start_model_discovery_at(&res.provider_id, execution, false);
                     }
                     self.provider_checks
                         .insert((scope, res.provider_id.clone()), res);
@@ -4139,28 +4283,26 @@ impl SameAppView {
                 result,
             } => self.on_stats_fetched(provider_id, generation, days, context, target, result),
             UiAsyncMsg::ModelsDiscovered {
-                scope,
+                execution,
                 provider_id,
                 target,
                 result,
                 manual,
             } => {
                 self.models_discovering
-                    .remove(&(scope, provider_id.clone()));
+                    .remove(&(execution.clone(), provider_id.clone()));
+                self.remember_model_target(&execution, &target);
+                let target = target.label();
                 self.models_discovered
                     .insert((provider_id.clone(), target.clone()));
                 let name = self.provider_name(&provider_id);
                 if let Ok(found) = &result {
-                    self.store_discovered_commands(&provider_id, &found.commands);
-                    match &found.default_model {
-                        Some(d) => {
-                            self.agent_default_model
-                                .insert(provider_id.clone(), d.clone());
-                        }
-                        None => {
-                            self.agent_default_model.remove(&provider_id);
-                        }
-                    }
+                    self.store_discovered_commands(&target, &provider_id, &found.commands);
+                    self.update_discovered_default(
+                        &target,
+                        &provider_id,
+                        found.default_model.clone(),
+                    );
                 }
                 match result.map(|found| found.models) {
                     Ok(models) if !models.is_empty() => {
@@ -4178,8 +4320,7 @@ impl SameAppView {
                                 },
                             );
                         }
-                        self.agent_models.insert(provider_id, models);
-                        self.save_models_cache();
+                        self.cache_discovered_models(&target, provider_id, models);
                     }
                     other => {
                         let err = match other {
@@ -4674,6 +4815,7 @@ impl SameAppView {
             }
             SameEvent::SlashCommandsUpdated {
                 session_id,
+                target,
                 commands,
             } => {
                 let provider_id = self
@@ -4686,20 +4828,25 @@ impl SameAppView {
                             .get(&session_id)
                             .map(|s| s.provider_id.clone())
                     });
-                if let Some(pid) = provider_id.filter(|_| !commands.is_empty()) {
-                    self.agent_commands.insert(pid, commands.clone());
+                if let Some((pid, target)) =
+                    provider_id.filter(|_| !commands.is_empty()).zip(target)
+                {
+                    self.agent_commands
+                        .entry(target)
+                        .or_default()
+                        .insert(pid, commands.clone());
                 }
                 self.slash_commands.insert(session_id, commands);
             }
             SameEvent::ModelsUpdated {
                 session_id,
                 provider_id,
+                target,
                 models,
                 current,
             } => {
-                if !models.is_empty() && self.agent_models.get(&provider_id) != Some(&models) {
-                    self.agent_models.insert(provider_id, models);
-                    self.save_models_cache();
+                if let Some(target) = target.as_deref() {
+                    self.cache_discovered_models(target, provider_id, models);
                 }
                 // An ACP agent switched models during one of its own slash
                 // commands: make it the session's model, or SAME would show
@@ -4715,7 +4862,7 @@ impl SameAppView {
                             .get(&session_id)
                             .is_some_and(|prev| prev != *m)
                 }) {
-                    self.adopt_agent_model(&session_id, m);
+                    self.adopt_agent_model(&session_id, target.as_deref(), m);
                 }
                 match current {
                     Some(m) => {
@@ -5238,7 +5385,7 @@ impl SameAppView {
         self.slash_commands
             .get(&session.id)
             .filter(|c| !c.is_empty())
-            .or_else(|| self.agent_commands.get(&session.provider_id))
+            .or_else(|| self.discovered_commands_for_session(&session))
             .map(|cmds| {
                 cmds.iter()
                     .filter(|c| !UNSUPPORTED_AGENT_COMMANDS.contains(&c.name.as_str()))
@@ -5339,7 +5486,7 @@ impl SameAppView {
                     .slash_commands
                     .get(&session.id)
                     .filter(|c| !c.is_empty())
-                    .or_else(|| self.agent_commands.get(&session.provider_id))
+                    .or_else(|| self.discovered_commands_for_session(&session))
                     .is_some_and(|cmds| cmds.iter().any(|c| c.name == *n))
         }) {
             self.note(
@@ -5934,6 +6081,7 @@ impl SameAppView {
 
         let effort = self.prompt_effort(
             &provider,
+            self.session_model_target(&session).as_deref(),
             model.as_deref(),
             Some(&session.id),
             session.effort.clone(),
@@ -6503,10 +6651,27 @@ fn expand_home(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn load_models_cache(data_dir: &Path) -> HashMap<String, Vec<ModelInfo>> {
+type ModelExecution = (ExecPreference, PathBuf);
+type ModelCache = HashMap<String, HashMap<String, Vec<ModelInfo>>>;
+
+fn load_models_cache(data_dir: &Path) -> ModelCache {
     std::fs::read_to_string(data_dir.join(MODELS_CACHE_FILE))
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .map(|text| decode_models_cache(&text, cfg!(windows)))
+        .unwrap_or_default()
+}
+
+fn decode_models_cache(text: &str, multiple_scopes: bool) -> ModelCache {
+    if let Ok(cache) = serde_json::from_str(text) {
+        return cache;
+    }
+    // The legacy format didn't record which execution environment reported each list.
+    // Re-discover on Windows instead of attributing an ambiguous list to the wrong scope.
+    if multiple_scopes {
+        return ModelCache::new();
+    }
+    serde_json::from_str(text)
+        .map(|cache| HashMap::from([(agent_exec::ExecTarget::Host.label(), cache)]))
         .unwrap_or_default()
 }
 
@@ -7673,14 +7838,27 @@ impl SameAppView {
             let v = input.read(cx).value().trim().to_string();
             (!v.is_empty()).then_some(v)
         };
-        let model = if self.model_choices(p).is_empty() {
+        let model = if self
+            .model_choices(
+                p,
+                self.settings_model_target(self.providers_settings_scope)
+                    .as_deref(),
+            )
+            .is_empty()
+        {
             typed(&self.edit_provider_model_input)
         } else {
             self.edit_provider_model.clone()
         };
         let mut pending = p.clone();
         pending.default_model = model.clone();
-        let (efforts, _) = self.model_efforts(&pending, None, None);
+        let (efforts, _) = self.model_efforts(
+            &pending,
+            self.settings_model_target(self.providers_settings_scope)
+                .as_deref(),
+            None,
+            None,
+        );
         let effort = if efforts.is_empty() {
             typed(&self.edit_provider_effort_input)
         } else {
@@ -7699,7 +7877,7 @@ impl SameAppView {
     ) -> AnyElement {
         let lang = self.config.language;
         let view = cx.entity().downgrade();
-        let mut choices = self.model_choices(p);
+        let mut choices = self.model_choices(p, self.settings_model_target(scope).as_deref());
         if choices.is_empty() {
             // Nothing to pick from (e.g. a custom agent that lists no
             // models): let the ID be typed instead.
@@ -7721,7 +7899,9 @@ impl SameAppView {
                 );
             }
         }
-        let agent_model = self.agent_default_model.get(&p.id).cloned();
+        let agent_model = self
+            .discovered_default_model(&p.id, self.settings_model_target(scope).as_deref())
+            .map(str::to_owned);
         let none_label = match &agent_model {
             Some(m) => match lang {
                 Language::Ja => format!("未指定 (エージェント既定: {m})"),
@@ -7737,7 +7917,9 @@ impl SameAppView {
                 .unwrap_or_else(|| id.clone()),
             None => none_label.clone(),
         };
-        let discovering = self.models_discovering.contains(&(scope, p.id.clone()));
+        let discovering = self
+            .models_discovering
+            .contains(&(self.exec_context_for_scope(scope), p.id.clone()));
         let provider = p.clone();
         Button::new(SharedString::from(format!("edit-model-{}", p.id)))
             .small()
@@ -7816,8 +7998,13 @@ impl SameAppView {
         else {
             return;
         };
-        let (efforts, _) =
-            self.model_efforts(&self.provider_with_pending_defaults(&provider), None, None);
+        let (efforts, _) = self.model_efforts(
+            &self.provider_with_pending_defaults(&provider),
+            self.settings_model_target(self.providers_settings_scope)
+                .as_deref(),
+            None,
+            None,
+        );
         if let Some(e) = self.edit_provider_effort.as_ref() {
             if !efforts.is_empty() && !efforts.contains(e) {
                 self.edit_provider_effort = None;
@@ -7834,8 +8021,13 @@ impl SameAppView {
     ) -> AnyElement {
         let lang = self.config.language;
         let view = cx.entity().downgrade();
-        let (mut efforts, model_default) =
-            self.model_efforts(&self.provider_with_pending_defaults(p), None, None);
+        let (mut efforts, model_default) = self.model_efforts(
+            &self.provider_with_pending_defaults(p),
+            self.settings_model_target(self.providers_settings_scope)
+                .as_deref(),
+            None,
+            None,
+        );
         if efforts.is_empty() {
             // Levels unknown (not discovered yet, or the agent reports
             // none): let the level be typed instead.
@@ -10234,121 +10426,40 @@ impl SameAppView {
         let lang = self.config.language;
         let view = cx.entity().downgrade();
         let session_scope = self.session_provider_scope(session);
-        let provider = self
-            .config
-            .provider_for_scope(&session.provider_id, session_scope);
-        let choices: Vec<ModelInfo> = provider
-            .as_ref()
-            .map(|p| self.model_choices(p))
-            .unwrap_or_default();
-        let default_model = provider.as_ref().and_then(|p| p.default_model.clone());
-        let current_model = session.model.clone();
-        // What "Default" resolves to, by display name when known.
-        let agent_model = self
-            .agent_default_model
-            .get(&session.provider_id)
-            .or_else(|| self.agent_current_model.get(&session.id))
-            .map(|id| {
-                choices
-                    .iter()
-                    .find(|m| &m.id == id)
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| id.clone())
-            });
-        let discover_provider = provider.clone();
-        let discovering = self
-            .models_discovering
-            .contains(&(session_scope, session.provider_id.clone()));
-        let sid = session.id.clone();
-
-        // Agent picker (workspace principle: show only usable providers;
-        // quota-exhausted ones are shown disabled with remaining quota).
-        let providers: Vec<(String, String, Option<String>)> = self
-            .config
-            .providers_for_scope(session_scope)
-            .into_iter()
-            .filter(|p| self.is_provider_visible_in_scope(&p.id, session_scope))
-            .map(|p| {
-                let exhausted_suffix = self
-                    .provider_quota_summary(&p.id)
-                    .filter(|q| q.exhausted)
-                    .map(|q| Self::format_exhausted_quota_suffix(&q, lang));
-                (p.id, p.name, exhausted_suffix)
-            })
-            .collect();
-        let active_pid = session.provider_id.clone();
-        let active_check = self
-            .provider_checks
-            .get(&(session_scope, session.provider_id.clone()));
-        let active_exhausted = self
-            .provider_quota_summary(&session.provider_id)
-            .is_some_and(|q| q.exhausted);
-        let dot: Hsla = match active_check {
-            Some(c) if !c.available || !c.auth_status.is_usable() => status_red().into(),
-            Some(_) if active_exhausted => status_amber().into(),
-            Some(_) => status_green().into(),
-            None => gpui::rgb(0x888888).into(),
-        };
-        let provider_view = view.clone();
-        let provider_sid = sid.clone();
-        let provider_button = Button::new("composer-provider-menu")
-            .xsmall()
-            .ghost()
-            .disabled(running)
-            .tooltip(t(lang, "エージェントを切り替え", "Switch agent"))
-            .child(div().size(px(6.0)).rounded_full().bg(dot))
-            .label(format!("{} ▾", self.provider_name(&session.provider_id)))
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                if providers.is_empty() {
-                    menu = menu.item(
-                        PopupMenuItem::new(t(
-                            lang,
-                            "利用可能なプロバイダがありません",
-                            "No available providers",
-                        ))
-                        .disabled(true),
-                    );
-                } else {
-                    for (pid, name, exhausted_suffix) in providers.iter() {
-                        if let Some(suffix) = exhausted_suffix {
-                            menu = menu.item(
-                                PopupMenuItem::new(format!("{name}  {suffix}"))
-                                    .checked(*pid == active_pid)
-                                    .disabled(true),
-                            );
-                        } else {
-                            let v = provider_view.clone();
-                            let pid2 = pid.clone();
-                            let sid2 = provider_sid.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(name.clone())
-                                    .checked(*pid == active_pid)
-                                    .on_click(move |_, _, cx| {
-                                        let pid3 = pid2.clone();
-                                        let sid3 = sid2.clone();
-                                        let _ = v.update(cx, |this, cx| {
-                                            this.request_provider_switch(&sid3, &pid3);
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
-                        }
+        let model_picker = (!compact).then(|| {
+            let sid = session.id.clone();
+            self.render_model_picker(
+                model_picker::ModelPicker {
+                    id: SharedString::from(format!("composer-model-picker-{sid}")),
+                    execution: self.session_model_execution(session),
+                    provider_id: Some(&session.provider_id),
+                    model: session.model.as_deref(),
+                    session_model: self.agent_current_model.get(&sid).map(String::as_str),
+                    inherit_provider: false,
+                    provider_disabled: running,
+                    disabled: false,
+                },
+                move |this, change, _| {
+                    if this.selected_session_id.as_deref() != Some(sid.as_str()) {
+                        return;
                     }
-                }
-                menu = menu.item(PopupMenuItem::separator());
-                let v = provider_view.clone();
-                menu.item(
-                    PopupMenuItem::new(t(lang, "プロバイダを管理…", "Manage providers…")).on_click(
-                        move |_, _, cx| {
-                            let _ = v.update(cx, |this, cx| {
-                                this.open_settings(SettingsSection::Providers);
-                                cx.notify();
-                            });
-                        },
-                    ),
-                )
-            });
+                    match change {
+                        model_picker::ModelPickerChange::Provider(Some(provider_id)) => {
+                            this.request_provider_switch(&sid, &provider_id);
+                        }
+                        model_picker::ModelPickerChange::Model { provider_id, model }
+                            if this
+                                .current_session()
+                                .is_some_and(|s| s.provider_id == provider_id) =>
+                        {
+                            this.set_session_model(model);
+                        }
+                        _ => {}
+                    }
+                },
+                cx,
+            )
+        });
 
         // Effort picker (only when the agent reports effort levels)
         let (efforts, default_effort) = self.effort_choices(session);
@@ -10411,104 +10522,6 @@ impl SameAppView {
                     menu
                 })
         });
-
-        // Model picker
-        let model_view = view.clone();
-        let model_button = Button::new("composer-model-menu")
-            .xsmall()
-            .ghost()
-            .tooltip(t(
-                lang,
-                "モデルを選択 (/model <名前> でも変更できます)",
-                "Pick a model (or type /model <name>)",
-            ))
-            .label(format!("{} ▾", self.model_label(session)))
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.scrollable(true).max_h(px(420.0));
-                let default_label = match default_model.as_ref().or(agent_model.as_ref()) {
-                    Some(m) => format!("{} ({m})", t(lang, "既定", "Default")),
-                    None => {
-                        t(lang, "既定 (エージェント任せ)", "Default (agent decides)").to_string()
-                    }
-                };
-                let v = model_view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(default_label)
-                        .checked(current_model.is_none())
-                        .on_click(move |_, _, cx| {
-                            let _ = v.update(cx, |this, cx| {
-                                this.set_session_model(None);
-                                cx.notify();
-                            });
-                        }),
-                );
-                // Long lists (OpenCode reports 100+) also get a shortcut to
-                // the filterable `/model ` suggestions.
-                if choices.len() > 20 {
-                    let v = model_view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(match lang {
-                            Language::Ja => format!("検索… ({} 件)", choices.len()),
-                            Language::En => format!("Search… ({})", choices.len()),
-                        })
-                        .on_click(move |_, window, cx| {
-                            let _ = v.update(cx, |this, cx| {
-                                this.prompt_input.update(cx, |ta, cx| {
-                                    ta.set_value("/model ", window, cx);
-                                    ta.focus(window, cx);
-                                });
-                                this.prompt_empty = false;
-                                this.prompt_is_command = true;
-                                cx.notify();
-                            });
-                        }),
-                    );
-                }
-                {
-                    let v = model_view.clone();
-                    let provider = discover_provider.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(if discovering {
-                            t(lang, "モデル一覧を取得中…", "Fetching models…")
-                        } else {
-                            t(lang, "モデル一覧を更新", "Refresh model list")
-                        })
-                        .disabled(discovering || provider.is_none())
-                        .on_click(move |_, _, cx| {
-                            if let Some(p) = provider.clone() {
-                                let _ = v.update(cx, |this, cx| {
-                                    this.start_model_discovery(p, session_scope, true);
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                    );
-                }
-                if !choices.is_empty() {
-                    menu = menu.item(PopupMenuItem::separator());
-                }
-                for m in choices.iter() {
-                    let v = model_view.clone();
-                    let id = m.id.clone();
-                    let label = if m.name == m.id {
-                        m.name.clone()
-                    } else {
-                        format!("{}  ({})", m.name, m.id)
-                    };
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(current_model.as_deref() == Some(m.id.as_str()))
-                            .on_click(move |_, _, cx| {
-                                let id2 = id.clone();
-                                let _ = v.update(cx, |this, cx| {
-                                    this.set_session_model(Some(id2));
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
 
         let plus_view = cx.entity().downgrade();
         let attach_button = Button::new("composer-attach")
@@ -10611,7 +10624,13 @@ impl SameAppView {
                 .gap_1()
                 .min_w_0()
                 .px_1()
-                .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(dot))
+                .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(
+                    self.provider_status_dot(
+                        &session.provider_id,
+                        session_scope,
+                        self.session_model_target(&session).as_deref(),
+                    ),
+                ))
                 .child(div().min_w_0().truncate().child(format!(
                     "{} · {}",
                     self.provider_name(&session.provider_id),
@@ -10638,8 +10657,7 @@ impl SameAppView {
                     .min_w_0()
                     .when(!compact, |el| {
                         el.child(attach_button)
-                            .child(provider_button)
-                            .child(model_button)
+                            .children(model_picker)
                             .children(effort_button)
                     })
                     .children(model_chip)
@@ -10881,10 +10899,11 @@ impl SameAppView {
         } else if let Some(arg) = text.strip_prefix("/model ") {
             let q = arg.trim().to_lowercase();
             let current = session.model.clone();
+            let scope = self.session_provider_scope(&session);
             let choices = self
                 .config
-                .find_provider(&session.provider_id)
-                .map(|p| self.model_choices(p))
+                .provider_for_scope(&session.provider_id, scope)
+                .map(|p| self.model_choices(&p, self.session_model_target(&session).as_deref()))
                 .unwrap_or_default();
             if q.is_empty() || "default".starts_with(&q) {
                 rows.push(CommandRow::same((
@@ -13525,6 +13544,24 @@ fn extract_first_url(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_cache_separates_host_and_wsl_catalogs() {
+        let cache = decode_models_cache(
+            r#"{"Windows":{"agent":[{"id":"host-model","name":"Host model"}]},"WSL: Ubuntu":{"agent":[{"id":"wsl-model","name":"WSL model"}]},"WSL: Debian":{"agent":[{"id":"deb-model","name":"Debian model"}]}}"#,
+            true,
+        );
+        assert_eq!(cache["Windows"]["agent"][0].id, "host-model");
+        assert_eq!(cache["WSL: Ubuntu"]["agent"][0].id, "wsl-model");
+        assert_eq!(cache["WSL: Debian"]["agent"][0].id, "deb-model");
+        let legacy = r#"{"agent":[{"id":"old-model","name":"Old model"}]}"#;
+        assert!(decode_models_cache(legacy, true).is_empty());
+        assert_eq!(
+            decode_models_cache(legacy, false)[&agent_exec::ExecTarget::Host.label()]["agent"][0]
+                .id,
+            "old-model"
+        );
+    }
 
     #[test]
     fn extract_first_url_finds_oauth_link() {

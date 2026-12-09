@@ -27,7 +27,7 @@ pub struct ProviderUpdateOutcome {
     pub state: ProviderVersionState,
     pub check: Option<ProviderCheckResult>,
     pub discovered: Option<Discovered>,
-    pub target_label: String,
+    pub target: same_acp::ExecTarget,
     pub previous_version: Option<String>,
     /// `true` when the detected binary version actually changed (or a newer
     /// version was verified) after running the update command.
@@ -360,18 +360,20 @@ impl ProviderUpdateManager {
         }
 
         let check = Some(agent_manager.check_provider(&provider, exec, cwd).await);
-        let (target_label, discovered) = if succeeded {
-            let (label, res) = agent_manager.discover_models(&provider, exec, cwd).await;
-            (label, res.ok())
+        let discovered = if succeeded {
+            agent_manager
+                .discover_models_on_target(&provider, &target, cwd)
+                .await
+                .ok()
         } else {
-            (target.label(), None)
+            None
         };
 
         Ok(ProviderUpdateOutcome {
             state: new_state,
             check,
             discovered,
-            target_label,
+            target,
             previous_version,
             version_changed,
             verified,

@@ -77,6 +77,21 @@ impl SameAppView {
         summarize_provider_quota(snap, Utc::now())
     }
 
+    pub(super) fn provider_quota_summary_for_target(
+        &self,
+        provider_id: &str,
+        target: Option<&str>,
+    ) -> Option<ProviderQuotaSummary> {
+        let entry = self
+            .quotas
+            .get(provider_id)
+            .filter(|entry| Some(entry.target.as_str()) == target && entry.error.is_none())?;
+        let QuotaReport::Available(snapshot) = entry.report.as_ref()? else {
+            return None;
+        };
+        summarize_provider_quota(snapshot, Utc::now())
+    }
+
     /// Formats a short suffix for a quota-exhausted provider in a picker, e.g.
     /// `(残量 0% · リセットまで 2時間)` / `(0% left · resets in 2h)`.
     pub(super) fn format_exhausted_quota_suffix(
@@ -643,9 +658,10 @@ impl SameAppView {
                     .and_then(|s| s.model.as_deref().filter(|m| !m.trim().is_empty()))
                     .or(provider.default_model.as_deref())
                     .or_else(|| {
-                        self.agent_default_model
-                            .get(&provider.id)
-                            .map(String::as_str)
+                        self.discovered_default_model(
+                            &provider.id,
+                            entry.map(|entry| entry.target.as_str()),
+                        )
                     })
                     .or_else(|| {
                         session

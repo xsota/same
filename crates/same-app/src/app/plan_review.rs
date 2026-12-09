@@ -4,6 +4,7 @@
 //! (Reject / Request Revision / Pause & Approve | Approve) used by the Quest
 //! Board's plan review overlay. The chat inbox opens the same overlay.
 
+use super::model_picker::{ModelPicker, ModelPickerChange};
 use super::quest::{approval_mode_short, icon_label, QUEST_STRIP_HEIGHT};
 use super::SameAppView;
 use crate::i18n::t;
@@ -536,6 +537,7 @@ impl SameAppView {
                 change,
                 escalated,
                 is_proposed,
+                &quest.project_id,
                 cx,
             ));
         }
@@ -731,6 +733,7 @@ impl SameAppView {
         change: ItemChange,
         escalated: bool,
         editable: bool,
+        project_id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
@@ -756,19 +759,48 @@ impl SameAppView {
         } else {
             None
         };
-        let prov_label = format!(
-            "{}{}",
-            m.provider_id.as_deref().unwrap_or("default"),
-            m.model
-                .as_deref()
-                .map(|md| format!(" / {md}"))
-                .unwrap_or_default()
-        );
         let mode_label = approval_mode_short(m.approval_mode);
-        let pid_cycle_p = plan.id.clone();
+        let plan_id = plan.id.clone();
+        let member_id = m.id.clone();
+        let expected_provider = m.provider_id.clone();
+        let draft_project = project_id.to_string();
+        let picker = self.render_model_picker(
+            ModelPicker {
+                id: SharedString::from(format!("quest-plan-model-picker-{}-{}", plan.id, m.id)),
+                execution: self.exec_pref_for_project(project_id),
+                provider_id: m.provider_id.as_deref(),
+                model: m.model.as_deref(),
+                session_model: None,
+                inherit_provider: true,
+                provider_disabled: false,
+                disabled: !editable,
+            },
+            move |this, change, _| {
+                let default_provider = expected_provider
+                    .is_none()
+                    .then(|| {
+                        this.default_member_provider(this.project_provider_scope(&draft_project))
+                    })
+                    .flatten()
+                    .map(|p| p.id);
+                let Some(member) = this
+                    .quest_ui
+                    .draft_members_by_plan
+                    .get_mut(&plan_id)
+                    .and_then(|members| members.iter_mut().find(|m| m.id == member_id))
+                else {
+                    return;
+                };
+                if member.provider_id == expected_provider {
+                    apply_member_model_choice(member, default_provider.as_deref(), change);
+                }
+            },
+            cx,
+        );
         let pid_cycle_m = plan.id.clone();
         div()
             .h_flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
@@ -826,23 +858,9 @@ impl SameAppView {
                     .h_flex()
                     .items_center()
                     .gap_1()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new(("qb-review-member-prov", m_idx))
-                            .xsmall()
-                            .outline()
-                            .disabled(!editable)
-                            .label(prov_label)
-                            .tooltip(t(
-                                lang,
-                                "クリックでプロバイダを切り替え",
-                                "Click to cycle provider",
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cycle_draft_member_provider(&pid_cycle_p, m_idx);
-                                cx.notify();
-                            })),
-                    )
+                    .min_w_0()
+                    .flex_wrap()
+                    .child(picker)
                     .child(
                         Button::new(("qb-review-member-mode", m_idx))
                             .xsmall()
@@ -861,6 +879,29 @@ impl SameAppView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+fn apply_member_model_choice(
+    member: &mut PlannedPartyMember,
+    default_provider: Option<&str>,
+    change: ModelPickerChange,
+) {
+    match change {
+        ModelPickerChange::Provider(provider_id) if member.provider_id != provider_id => {
+            member.provider_id = provider_id;
+            member.model = None;
+        }
+        ModelPickerChange::Model { provider_id, model }
+            if member.provider_id.as_deref().or(default_provider) == Some(provider_id.as_str()) =>
+        {
+            // An explicit model belongs to the provider whose list supplied it.
+            if model.is_some() && member.provider_id.is_none() {
+                member.provider_id = Some(provider_id);
+            }
+            member.model = model;
+        }
+        _ => {}
     }
 }
 
@@ -1041,6 +1082,39 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn draft_model_choice_stays_bound_to_its_provider() {
+        let mut draft = member("m1", Some(ApprovalMode::Ask));
+        apply_member_model_choice(
+            &mut draft,
+            Some("first"),
+            ModelPickerChange::Model {
+                provider_id: "first".into(),
+                model: Some("first-model".into()),
+            },
+        );
+        assert_eq!(draft.provider_id.as_deref(), Some("first"));
+        assert_eq!(draft.model.as_deref(), Some("first-model"));
+
+        apply_member_model_choice(
+            &mut draft,
+            Some("first"),
+            ModelPickerChange::Provider(Some("second".into())),
+        );
+        assert_eq!(draft.provider_id.as_deref(), Some("second"));
+        assert_eq!(draft.model, None);
+        apply_member_model_choice(
+            &mut draft,
+            Some("first"),
+            ModelPickerChange::Model {
+                provider_id: "first".into(),
+                model: Some("first-model".into()),
+            },
+        );
+        assert_eq!(draft.model, None);
+        assert_eq!(draft.approval_mode, Some(ApprovalMode::Ask));
     }
 
     #[test]

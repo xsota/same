@@ -80,12 +80,16 @@ pub enum SameEvent {
     },
     SlashCommandsUpdated {
         session_id: String,
+        #[serde(default)]
+        target: Option<String>,
         commands: Vec<SlashCommandInfo>,
     },
     /// The models an agent offers for a session, and the one in use.
     ModelsUpdated {
         session_id: String,
         provider_id: String,
+        #[serde(default)]
+        target: Option<String>,
         models: Vec<ModelInfo>,
         current: Option<String>,
     },

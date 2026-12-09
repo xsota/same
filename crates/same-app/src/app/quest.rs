@@ -1830,36 +1830,6 @@ impl SameAppView {
         row.into_any_element()
     }
 
-    pub(super) fn cycle_draft_member_provider(&mut self, plan_id: &str, member_idx: usize) {
-        let ids: Vec<String> = self
-            .workspace_providers()
-            .into_iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.id)
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
-            return;
-        };
-        let Some(member) = members.get_mut(member_idx) else {
-            return;
-        };
-        let next = match member.provider_id.as_deref() {
-            None => Some(ids[0].clone()),
-            Some(cur) => match ids.iter().position(|id| id == cur) {
-                Some(pos) if pos + 1 < ids.len() => Some(ids[pos + 1].clone()),
-                _ => None,
-            },
-        };
-        if member.provider_id != next {
-            member.provider_id = next;
-            // Clear model override so an incompatible model from the previous provider is not frozen on approval.
-            member.model = None;
-        }
-    }
-
     pub(super) fn cycle_draft_member_approval_mode(&mut self, plan_id: &str, member_idx: usize) {
         let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
             return;

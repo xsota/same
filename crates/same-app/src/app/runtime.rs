@@ -1821,6 +1821,7 @@ impl SameAppView {
 
             let effort = self.prompt_effort(
                 &provider,
+                self.project_model_target(&project.id).as_deref(),
                 claimed_member.model.as_deref(),
                 Some(&session_id),
                 None,
@@ -2164,8 +2165,13 @@ impl SameAppView {
                 .is_global_enabled_for_project(&project.id);
             let explicit_skill_pairs = self.resolve_member_explicit_skills(member, &project.id);
 
-            let effort =
-                self.prompt_effort(&provider, member.model.as_deref(), Some(&session_id), None);
+            let effort = self.prompt_effort(
+                &provider,
+                self.project_model_target(&project.id).as_deref(),
+                member.model.as_deref(),
+                Some(&session_id),
+                None,
+            );
             let start_res = self.agent_manager.try_start_prompt(PromptRequest {
                 session_id: session_id.clone(),
                 external_session_id,
@@ -3211,6 +3217,7 @@ impl SameAppView {
 
         let effort = self.prompt_effort(
             &provider,
+            self.project_model_target(&project.id).as_deref(),
             leader_session.model.as_deref(),
             Some(&leader_sid),
             leader_session.effort.clone(),
@@ -3446,6 +3453,7 @@ impl SameAppView {
 
         let effort = self.prompt_effort(
             &provider,
+            self.project_model_target(&project.id).as_deref(),
             leader_session.model.as_deref(),
             Some(&leader_sid),
             leader_session.effort.clone(),
@@ -3587,13 +3595,20 @@ impl SameAppView {
                     )
                 });
         }
+        self.default_member_provider(scope)
+            .ok_or_else(|| format!("No enabled provider available for member '{}'", member.name))
+    }
+
+    pub(super) fn default_member_provider(
+        &self,
+        scope: same_core::ProviderEnvScope,
+    ) -> Option<same_core::ProviderConfig> {
         let scoped_providers = self.config.providers_for_scope(scope);
         scoped_providers
             .iter()
             .find(|p| p.id == self.config.default_provider_id && p.enabled)
             .cloned()
             .or_else(|| scoped_providers.into_iter().find(|p| p.enabled))
-            .ok_or_else(|| format!("No enabled provider available for member '{}'", member.name))
     }
 }
 
