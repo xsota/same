@@ -8,7 +8,7 @@
 
 use super::global_inbox::{quest_dot_color, QuestDigest, RailGroup};
 use super::quest_board::QuestBoardOverlay;
-use super::responsive::{BOARD_RAIL_WIDTH, RAIL_COLLAPSED_WIDTH};
+use super::responsive::RAIL_COLLAPSED_WIDTH;
 use super::*;
 
 /// Which surface a Quest row lives on (decides what a click does).
@@ -628,7 +628,7 @@ impl SameAppView {
     /// Width of the Board rail for the current state.
     pub(super) fn board_rail_width(&self) -> f32 {
         if self.board_rail_expanded() {
-            BOARD_RAIL_WIDTH
+            self.left_sidebar_width
         } else {
             RAIL_COLLAPSED_WIDTH
         }

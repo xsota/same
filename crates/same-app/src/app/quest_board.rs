@@ -376,9 +376,6 @@ pub(super) struct QuestBoardUiState {
     /// Right pane (Inspector / Leader) visible. Its width survives collapse.
     pub right_pane_open: bool,
     pub right_tab: BoardRightTab,
-    pub right_pane_width: f32,
-    /// Drag-resizing the right pane: `Some((start mouse x, start width))`.
-    pub right_pane_drag: Option<(f32, f32)>,
     pub card_density: CardDensity,
     /// Party & Quota: provider quota / token stats section expanded.
     pub quota_section_open: bool,
@@ -473,8 +470,6 @@ impl QuestBoardUiState {
             leader_feed_synced: std::cell::RefCell::new(LeaderFeedSync::default()),
             right_pane_open: true,
             right_tab: BoardRightTab::Leader,
-            right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
-            right_pane_drag: None,
             card_density: CardDensity::Standard,
             quota_section_open: false,
             timeline_focus_attempt: None,
@@ -778,10 +773,6 @@ fn quest_stage_index(status: QuestStatus) -> usize {
     }
 }
 
-fn clamp_right_pane_width(w: f32) -> f32 {
-    w.clamp(RIGHT_PANE_MIN_WIDTH, RIGHT_PANE_MAX_WIDTH)
-}
-
 /// Fixed height of the Timeline Gantt band (top pane).
 const TIMELINE_GANTT_HEIGHT: f32 = 184.0;
 
@@ -822,11 +813,6 @@ fn kanban_card_warning(task: &BoardTaskItem, lang: Language) -> Option<(String, 
         .filter(|r| !r.trim().is_empty())
         .map(|r| (r.clone(), false))
 }
-
-/// Default / min / max width of the Board right pane (Inspector / Leader).
-const RIGHT_PANE_DEFAULT_WIDTH: f32 = 360.0;
-const RIGHT_PANE_MIN_WIDTH: f32 = 280.0;
-const RIGHT_PANE_MAX_WIDTH: f32 = 720.0;
 
 fn is_member_proposal_plan(plan: &QuestPlan) -> bool {
     plan.summary.starts_with("[Member Proposal]")
@@ -2204,7 +2190,6 @@ impl SameAppView {
             None
         };
 
-        let dragging = self.quest_board_ui.right_pane_drag.is_some();
         div()
             .id("qb-root")
             .relative()
@@ -2213,31 +2198,6 @@ impl SameAppView {
             .h_full()
             .min_w_0()
             .bg(theme.background)
-            .when(dragging, |el| {
-                el.cursor_col_resize()
-                    .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                        if let Some((start_x, start_w)) = this.quest_board_ui.right_pane_drag {
-                            let x = f32::from(ev.position.x);
-                            this.quest_board_ui.right_pane_width =
-                                clamp_right_pane_width(start_w + (start_x - x));
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.quest_board_ui.right_pane_drag = None;
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.quest_board_ui.right_pane_drag = None;
-                            cx.notify();
-                        }),
-                    )
-            })
             .child(left_rail)
             .child(main_area)
             .when_some(right_pane, |el, pane| el.child(pane))
@@ -2247,8 +2207,8 @@ impl SameAppView {
     /// [`super::responsive::right_pane_layout`]).
     pub(super) fn board_right_pane_layout(&self) -> (f32, bool) {
         super::responsive::right_pane_layout(
-            self.quest_board_ui.right_pane_width,
-            RIGHT_PANE_MIN_WIDTH,
+            self.right_sidebar_width,
+            super::responsive::RIGHT_SIDEBAR_MIN_WIDTH,
             self.viewport_width,
             self.board_rail_width(),
         )
@@ -2433,26 +2393,11 @@ impl SameAppView {
         };
 
         let (width, overlay) = self.board_right_pane_layout();
-        let resize_handle = div()
-            .id("qb-right-pane-resize")
-            .absolute()
-            .left(px(-3.0))
-            .top_0()
-            .bottom_0()
-            .w(px(6.0))
-            .cursor_col_resize()
-            .hover(|s| s.bg(accent().opacity(0.35)))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                    this.quest_board_ui.right_pane_drag = Some((
-                        f32::from(ev.position.x),
-                        this.quest_board_ui.right_pane_width,
-                    ));
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
+        let resize_handle = self.render_sidebar_resize_handle(
+            "qb-right-pane-resize",
+            super::responsive::SidebarSide::Right,
+            cx,
+        );
 
         div()
             .relative()
@@ -2882,13 +2827,21 @@ impl SameAppView {
             .map(|s| (s.id.clone(), self.session_title(s)));
 
         let rail = div()
+            .relative()
             .v_flex()
             .w(px(self.board_rail_width()))
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
             .border_r_1()
-            .border_color(theme.border);
+            .border_color(theme.border)
+            .when(expanded, |el| {
+                el.child(self.render_sidebar_resize_handle(
+                    "qb-left-rail-resize",
+                    super::responsive::SidebarSide::Left,
+                    cx,
+                ))
+            });
 
         if !expanded {
             return rail
@@ -8909,9 +8862,18 @@ mod tests {
         assert_eq!(quest_stage_index(QuestStatus::AwaitingApproval), 1);
         assert_eq!(quest_stage_index(QuestStatus::Paused), 2);
         assert_eq!(quest_stage_index(QuestStatus::Completed), 3);
-        assert_eq!(clamp_right_pane_width(10.0), RIGHT_PANE_MIN_WIDTH);
-        assert_eq!(clamp_right_pane_width(5000.0), RIGHT_PANE_MAX_WIDTH);
-        assert_eq!(clamp_right_pane_width(400.0), 400.0);
+        assert_eq!(
+            crate::app::responsive::clamp_right_sidebar_width(10.0),
+            crate::app::responsive::RIGHT_SIDEBAR_MIN_WIDTH
+        );
+        assert_eq!(
+            crate::app::responsive::clamp_right_sidebar_width(5000.0),
+            crate::app::responsive::RIGHT_SIDEBAR_MAX_WIDTH
+        );
+        assert_eq!(
+            crate::app::responsive::clamp_right_sidebar_width(400.0),
+            400.0
+        );
         assert!(KANBAN_COLUMN_MIN_WIDTH == 200.0);
     }
 }

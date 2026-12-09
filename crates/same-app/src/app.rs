@@ -723,6 +723,12 @@ pub struct SameAppView {
     sidebar_user_expanded: Option<bool>,
     /// Explicit Quest Board rail open/closed choice; `None` follows the breakpoint.
     board_rail_user_expanded: Option<bool>,
+    /// Shared width of the expanded left sidebar / Board left rail (persisted in `AppConfig`).
+    left_sidebar_width: f32,
+    /// Shared width of the right sidebar (chat right panel / Board right pane, persisted in `AppConfig`).
+    right_sidebar_width: f32,
+    /// Active drag-resize state for either the left or right sidebar.
+    active_sidebar_resize: Option<responsive::SidebarResizeDrag>,
     /// Whether the "Done" group of the Board rail / sidebar Quest list is expanded.
     quest_done_group_open: bool,
     /// Per-Quest summaries of every project (sidebar rows, Board rail, global inbox).
@@ -1294,6 +1300,9 @@ impl SameAppView {
         let extensions_ui = extensions::ExtensionsUiState::new(&storage);
         let provider_version_cache = paths.data_dir.join("provider_version_cache.json");
         let initial_submit_key = config.submit_key;
+        let left_sidebar_width = responsive::resolve_left_sidebar_width(config.left_sidebar_width);
+        let right_sidebar_width =
+            responsive::resolve_right_sidebar_width(config.right_sidebar_width);
         let mut app = Self {
             rt,
             paths,
@@ -1310,6 +1319,9 @@ impl SameAppView {
             viewport_height: px(0.0),
             sidebar_user_expanded: None,
             board_rail_user_expanded: None,
+            left_sidebar_width,
+            right_sidebar_width,
+            active_sidebar_resize: None,
             quest_done_group_open: false,
             quest_digests: HashMap::new(),
             global_inbox: global_inbox::GlobalInboxState::new(cx),
@@ -6895,8 +6907,9 @@ impl SameAppView {
             return self.render_sidebar_collapsed(cx);
         }
         div()
+            .relative()
             .v_flex()
-            .w(px(responsive::SIDEBAR_WIDTH))
+            .w(px(self.left_sidebar_width))
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
@@ -6904,6 +6917,11 @@ impl SameAppView {
             .border_color(theme.border)
             .p_3()
             .gap_2()
+            .child(self.render_sidebar_resize_handle(
+                "chat-left-sidebar-resize",
+                responsive::SidebarSide::Left,
+                cx,
+            ))
             .when_some(self.render_running_sessions_section(cx), |el, sec| {
                 el.child(sec)
             })
@@ -12434,10 +12452,9 @@ impl SameAppView {
     fn render_right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
 
-        // Never wider than the window minus the collapsed sidebar rail and a margin.
-        let width =
-            (self.viewport_width - responsive::RAIL_COLLAPSED_WIDTH - 16.0).clamp(280.0, 380.0);
+        let (width, _) = self.chat_right_panel_layout();
         div()
+            .relative()
             .v_flex()
             .w(px(width))
             .h_full()
@@ -12447,6 +12464,11 @@ impl SameAppView {
             .border_color(theme.border)
             .p_3()
             .gap_2()
+            .child(self.render_sidebar_resize_handle(
+                "chat-right-panel-resize",
+                responsive::SidebarSide::Right,
+                cx,
+            ))
             .child(
                 div()
                     .v_flex()
@@ -13159,13 +13181,14 @@ impl Render for SameAppView {
         self.viewport_height = viewport.height;
         // Side panes that would float over (and hide) the content collapse once when the
         // window gets narrow; explicit opens afterwards still show them as drawers.
+        // Skip auto-collapsing mid-drag so resizing a sidebar never closes the opposite pane.
         let board_overlay = self.board_right_pane_layout().1;
-        if board_overlay && !self.board_pane_was_overlay {
+        if self.active_sidebar_resize.is_none() && board_overlay && !self.board_pane_was_overlay {
             self.quest_board_ui.right_pane_open = false;
         }
         self.board_pane_was_overlay = board_overlay;
-        let chat_overlay = self.breakpoint().is_compact();
-        if chat_overlay && !self.chat_panel_was_overlay {
+        let chat_overlay = self.chat_right_panel_layout().1;
+        if self.active_sidebar_resize.is_none() && chat_overlay && !self.chat_panel_was_overlay {
             self.show_right_panel = false;
         }
         self.chat_panel_was_overlay = chat_overlay;
@@ -13215,8 +13238,8 @@ impl Render for SameAppView {
 
         let theme = cx.theme().clone();
         let inbox_items = self.collect_inbox_items();
-        let bp = self.breakpoint();
-        let right_panel_overlay = bp.is_compact();
+        let right_panel_overlay = self.chat_right_panel_layout().1;
+        let resizing_sidebar = self.active_sidebar_resize.is_some();
         div()
             .id("same-root")
             .relative()
@@ -13446,6 +13469,45 @@ impl Render for SameAppView {
                 el.child(p)
             })
             .when_some(self.render_command_palette(cx), |el, p| el.child(p))
+            .when(resizing_sidebar, |el| {
+                // Full-window capture layer sits above `.occlude()` overlay drawers so
+                // dragging smoothly shrinks/expands them, and finishes the drag if the
+                // mouse button was released outside the window.
+                el.child(
+                    div()
+                        .id("sidebar-resize-capture")
+                        .absolute()
+                        .inset_0()
+                        .cursor_col_resize()
+                        .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                            if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                                if this.finish_sidebar_resize() {
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            if this.update_sidebar_resize(f32::from(ev.position.x)) {
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if this.finish_sidebar_resize() {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if this.finish_sidebar_resize() {
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                )
+            })
     }
 }
 

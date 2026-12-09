@@ -182,6 +182,13 @@ pub struct AppConfig {
     /// Provider CLI version check and update settings (separate from SAME self-updater).
     #[serde(default)]
     pub provider_updates: ProviderUpdateConfig,
+    /// Persisted width of the left sidebar / Board left rail in px. `None` uses the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_sidebar_width: Option<f32>,
+    /// Persisted width of the right sidebar (chat right panel / Board right pane) in px.
+    /// `None` uses the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_sidebar_width: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,6 +419,8 @@ impl Default for AppConfig {
             default_workdir_mode: WorkdirMode::default(),
             memory: MemoryConfig::default(),
             provider_updates: ProviderUpdateConfig::default(),
+            left_sidebar_width: None,
+            right_sidebar_width: None,
         }
     }
 }
@@ -799,5 +808,32 @@ impl RetentionConfig {
     /// Days before archiving, or `None` when archiving is off.
     pub fn archive_after(&self) -> Option<u32> {
         (self.archive_after_days > 0).then(|| self.archive_after_days.min(MAX_RETENTION_DAYS))
+    }
+}
+
+#[cfg(test)]
+mod sidebar_width_tests {
+    use super::AppConfig;
+
+    #[test]
+    fn sidebar_widths_default_to_none_and_round_trip() {
+        // Legacy config without sidebar width fields loads both as None.
+        let legacy: AppConfig = toml::from_str("").expect("empty config should deserialize");
+        assert_eq!(legacy.left_sidebar_width, None);
+        assert_eq!(legacy.right_sidebar_width, None);
+
+        // None fields are omitted when serialized.
+        let serialized_default = toml::to_string(&legacy).expect("serialize default");
+        assert!(!serialized_default.contains("left_sidebar_width"));
+        assert!(!serialized_default.contains("right_sidebar_width"));
+
+        // Explicit values round-trip cleanly.
+        let mut custom = AppConfig::default();
+        custom.left_sidebar_width = Some(312.5);
+        custom.right_sidebar_width = Some(480.0);
+        let raw = toml::to_string(&custom).expect("serialize custom");
+        let parsed: AppConfig = toml::from_str(&raw).expect("deserialize custom");
+        assert_eq!(parsed.left_sidebar_width, Some(312.5));
+        assert_eq!(parsed.right_sidebar_width, Some(480.0));
     }
 }

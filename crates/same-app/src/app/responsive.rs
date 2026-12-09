@@ -5,16 +5,29 @@
 //! [`SameAppView::breakpoint`](super::SameAppView::breakpoint) so they do not need a
 //! `Window` parameter. All decisions live in pure functions so they can be unit-tested.
 
+use gpui::prelude::*;
+use gpui::{div, px, AnyElement, Context, MouseButton, MouseDownEvent};
+
+use crate::theme::accent;
+
 /// Width below which the layout is [`Breakpoint::Compact`].
 pub(super) const COMPACT_MAX_WIDTH: f32 = 960.0;
 /// Width from which the layout is [`Breakpoint::Wide`].
 pub(super) const WIDE_MIN_WIDTH: f32 = 1280.0;
 /// Width of a collapsed sidebar / Board rail (icon rail).
 pub(super) const RAIL_COLLAPSED_WIDTH: f32 = 56.0;
-/// Width of the expanded chat sidebar.
-pub(super) const SIDEBAR_WIDTH: f32 = 272.0;
-/// Width of the expanded Quest Board left rail.
-pub(super) const BOARD_RAIL_WIDTH: f32 = 244.0;
+/// Default width of the expanded left sidebar / Board left rail.
+pub(super) const LEFT_SIDEBAR_DEFAULT_WIDTH: f32 = 272.0;
+/// Minimum width of the expanded left sidebar / Board left rail.
+pub(super) const LEFT_SIDEBAR_MIN_WIDTH: f32 = 200.0;
+/// Maximum width of the expanded left sidebar / Board left rail.
+pub(super) const LEFT_SIDEBAR_MAX_WIDTH: f32 = 480.0;
+/// Default width of the right sidebar (chat right panel / Board right pane).
+pub(super) const RIGHT_SIDEBAR_DEFAULT_WIDTH: f32 = 360.0;
+/// Minimum width of the right sidebar (chat right panel / Board right pane).
+pub(super) const RIGHT_SIDEBAR_MIN_WIDTH: f32 = 280.0;
+/// Maximum width of the right sidebar (chat right panel / Board right pane).
+pub(super) const RIGHT_SIDEBAR_MAX_WIDTH: f32 = 720.0;
 /// Margin kept around a modal so it never touches the window edges.
 pub(super) const MODAL_MARGIN: f32 = 32.0;
 /// Smallest width the main content column (chat feed / Board body) should keep.
@@ -117,6 +130,93 @@ pub(super) fn page_padding(bp: Breakpoint) -> f32 {
     }
 }
 
+/// Which sidebar edge is currently being drag-resized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidebarSide {
+    Left,
+    Right,
+}
+
+/// Active drag state for resizing either the left or right sidebar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SidebarResizeDrag {
+    pub side: SidebarSide,
+    pub start_x: f32,
+    pub start_width: f32,
+}
+
+impl SidebarResizeDrag {
+    /// Computes the clamped sidebar width for the current pointer X coordinate.
+    /// When `viewport > 0`, left sidebar drags are also bounded so the main column
+    /// (and an open right pane, if `right_pane_open`) retain their minimum widths.
+    pub(super) fn resized_width(self, current_x: f32, viewport: f32, right_pane_open: bool) -> f32 {
+        match self.side {
+            SidebarSide::Left => {
+                let raw = self.start_width + (current_x - self.start_x);
+                clamp_left_sidebar_width_for_viewport(raw, viewport, right_pane_open)
+            }
+            SidebarSide::Right => {
+                clamp_right_sidebar_width(self.start_width + (self.start_x - current_x))
+            }
+        }
+    }
+}
+
+/// Clamps a left sidebar width to `[LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH]`.
+/// Non-finite values fall back to [`LEFT_SIDEBAR_DEFAULT_WIDTH`].
+pub(super) fn clamp_left_sidebar_width(w: f32) -> f32 {
+    if !w.is_finite() {
+        return LEFT_SIDEBAR_DEFAULT_WIDTH;
+    }
+    w.clamp(LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH)
+}
+
+/// Clamps a left sidebar width against both the static `[min, max]` bounds and the
+/// current viewport so dragging the left sidebar wider does not push an open right
+/// pane into overlay mode.
+pub(super) fn clamp_left_sidebar_width_for_viewport(
+    w: f32,
+    viewport: f32,
+    right_pane_open: bool,
+) -> f32 {
+    let clamped = clamp_left_sidebar_width(w);
+    if !viewport.is_finite() || viewport <= 0.0 {
+        return clamped;
+    }
+    let reserved_right = if right_pane_open {
+        RIGHT_SIDEBAR_MIN_WIDTH
+    } else {
+        0.0
+    };
+    let max_for_viewport = (viewport - MAIN_MIN_WIDTH - reserved_right)
+        .max(LEFT_SIDEBAR_MIN_WIDTH)
+        .min(LEFT_SIDEBAR_MAX_WIDTH);
+    clamped.min(max_for_viewport)
+}
+
+/// Resolves a persisted left sidebar width from `AppConfig`.
+pub(super) fn resolve_left_sidebar_width(saved: Option<f32>) -> f32 {
+    saved
+        .map(clamp_left_sidebar_width)
+        .unwrap_or(LEFT_SIDEBAR_DEFAULT_WIDTH)
+}
+
+/// Resolves a persisted right sidebar width from `AppConfig`.
+pub(super) fn resolve_right_sidebar_width(saved: Option<f32>) -> f32 {
+    saved
+        .map(clamp_right_sidebar_width)
+        .unwrap_or(RIGHT_SIDEBAR_DEFAULT_WIDTH)
+}
+
+/// Clamps a right sidebar width to `[RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH]`.
+/// Non-finite values fall back to [`RIGHT_SIDEBAR_DEFAULT_WIDTH`].
+pub(super) fn clamp_right_sidebar_width(w: f32) -> f32 {
+    if !w.is_finite() {
+        return RIGHT_SIDEBAR_DEFAULT_WIDTH;
+    }
+    w.clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH)
+}
+
 /// Layout of a resizable right pane: `(width, as_overlay)`. Docked (shrunk down to
 /// `min_pane` if needed) while the main column keeps [`MAIN_MIN_WIDTH`]; otherwise an
 /// overlay drawer as wide as the preferred width allows inside the window.
@@ -179,6 +279,110 @@ impl super::SameAppView {
     /// Width for a modal / centered card that would like `desired` px.
     pub(super) fn modal_w(&self, desired: f32) -> gpui::Pixels {
         gpui::px(modal_width(desired, self.viewport_width))
+    }
+
+    /// Current width of the chat left sidebar (expanded or collapsed icon rail).
+    pub(super) fn chat_sidebar_width(&self) -> f32 {
+        if self.sidebar_expanded() {
+            self.left_sidebar_width
+        } else {
+            RAIL_COLLAPSED_WIDTH
+        }
+    }
+
+    /// `(width, as_overlay)` of the chat right panel for the current window.
+    pub(super) fn chat_right_panel_layout(&self) -> (f32, bool) {
+        right_pane_layout(
+            self.right_sidebar_width,
+            RIGHT_SIDEBAR_MIN_WIDTH,
+            self.viewport_width,
+            self.chat_sidebar_width(),
+        )
+    }
+
+    /// Begins drag-resizing the left or right sidebar.
+    pub(super) fn start_sidebar_resize(&mut self, side: SidebarSide, start_x: f32) {
+        let start_width = match side {
+            SidebarSide::Left => self.left_sidebar_width,
+            SidebarSide::Right => self.right_sidebar_width,
+        };
+        self.active_sidebar_resize = Some(SidebarResizeDrag {
+            side,
+            start_x,
+            start_width,
+        });
+    }
+
+    /// Updates the active sidebar width while dragging. Returns `true` if a drag is active.
+    pub(super) fn update_sidebar_resize(&mut self, current_x: f32) -> bool {
+        let Some(drag) = self.active_sidebar_resize else {
+            return false;
+        };
+        let right_pane_open = match self.active_view {
+            super::MainView::QuestBoard => self.quest_board_ui.right_pane_open,
+            super::MainView::Chat => self.show_right_panel,
+            super::MainView::Settings => false,
+        };
+        let next = drag.resized_width(current_x, self.viewport_width, right_pane_open);
+        match drag.side {
+            SidebarSide::Left => self.left_sidebar_width = next,
+            SidebarSide::Right => self.right_sidebar_width = next,
+        }
+        true
+    }
+
+    /// Ends the active sidebar drag and persists the updated width to `AppConfig`
+    /// only if the width actually changed.
+    pub(super) fn finish_sidebar_resize(&mut self) -> bool {
+        let Some(drag) = self.active_sidebar_resize.take() else {
+            return false;
+        };
+        let current = match drag.side {
+            SidebarSide::Left => self.left_sidebar_width,
+            SidebarSide::Right => self.right_sidebar_width,
+        };
+        if (current - drag.start_width).abs() > f32::EPSILON {
+            match drag.side {
+                SidebarSide::Left => {
+                    self.config.left_sidebar_width = Some(self.left_sidebar_width);
+                }
+                SidebarSide::Right => {
+                    self.config.right_sidebar_width = Some(self.right_sidebar_width);
+                }
+            }
+            self.save_config();
+        }
+        true
+    }
+
+    /// Shared vertical resize handle placed on the inner edge of a left or right sidebar.
+    /// The parent sidebar container must be `.relative()`.
+    pub(super) fn render_sidebar_resize_handle(
+        &self,
+        id: &'static str,
+        side: SidebarSide,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handle = div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(6.0))
+            .cursor_col_resize()
+            .hover(|s| s.bg(accent().opacity(0.35)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.start_sidebar_resize(side, f32::from(ev.position.x));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        match side {
+            SidebarSide::Left => handle.right(px(-3.0)).into_any_element(),
+            SidebarSide::Right => handle.left(px(-3.0)).into_any_element(),
+        }
     }
 }
 
@@ -271,5 +475,96 @@ mod tests {
         assert_eq!(split_aux_actions(4, Breakpoint::Medium), (2, 2));
         assert_eq!(split_aux_actions(4, Breakpoint::Compact), (0, 4));
         assert_eq!(split_aux_actions(1, Breakpoint::Medium), (1, 0));
+    }
+
+    #[test]
+    fn sidebar_widths_clamp_and_handle_non_finite() {
+        assert_eq!(clamp_left_sidebar_width(50.0), LEFT_SIDEBAR_MIN_WIDTH);
+        assert_eq!(clamp_left_sidebar_width(900.0), LEFT_SIDEBAR_MAX_WIDTH);
+        assert_eq!(clamp_left_sidebar_width(300.0), 300.0);
+        assert_eq!(
+            clamp_left_sidebar_width(f32::NAN),
+            LEFT_SIDEBAR_DEFAULT_WIDTH
+        );
+        assert_eq!(
+            clamp_left_sidebar_width(f32::INFINITY),
+            LEFT_SIDEBAR_DEFAULT_WIDTH
+        );
+
+        assert_eq!(clamp_right_sidebar_width(10.0), RIGHT_SIDEBAR_MIN_WIDTH);
+        assert_eq!(clamp_right_sidebar_width(5000.0), RIGHT_SIDEBAR_MAX_WIDTH);
+        assert_eq!(clamp_right_sidebar_width(400.0), 400.0);
+        assert_eq!(
+            clamp_right_sidebar_width(f32::NAN),
+            RIGHT_SIDEBAR_DEFAULT_WIDTH
+        );
+    }
+
+    #[test]
+    fn sidebar_resize_drag_direction_and_bounds() {
+        let left = SidebarResizeDrag {
+            side: SidebarSide::Left,
+            start_x: 272.0,
+            start_width: 272.0,
+        };
+        assert_eq!(left.resized_width(322.0, 1600.0, true), 322.0);
+        assert_eq!(
+            left.resized_width(0.0, 1600.0, true),
+            LEFT_SIDEBAR_MIN_WIDTH
+        );
+        assert_eq!(
+            left.resized_width(1000.0, 1600.0, true),
+            LEFT_SIDEBAR_MAX_WIDTH
+        );
+        // Viewport-aware cap: 1100 - 420 (main) - 280 (right min) = 400.
+        assert_eq!(left.resized_width(1000.0, 1100.0, true), 400.0);
+        // With right pane closed, full max width fits in 1100px.
+        assert_eq!(
+            left.resized_width(1000.0, 1100.0, false),
+            LEFT_SIDEBAR_MAX_WIDTH
+        );
+
+        let right = SidebarResizeDrag {
+            side: SidebarSide::Right,
+            start_x: 1000.0,
+            start_width: 360.0,
+        };
+        assert_eq!(right.resized_width(950.0, 1600.0, true), 410.0);
+        assert_eq!(
+            right.resized_width(1200.0, 1600.0, true),
+            RIGHT_SIDEBAR_MIN_WIDTH
+        );
+        assert_eq!(
+            right.resized_width(0.0, 1600.0, true),
+            RIGHT_SIDEBAR_MAX_WIDTH
+        );
+    }
+
+    #[test]
+    fn resolve_saved_sidebar_widths_handles_defaults_and_out_of_range() {
+        assert_eq!(resolve_left_sidebar_width(None), LEFT_SIDEBAR_DEFAULT_WIDTH);
+        assert_eq!(resolve_left_sidebar_width(Some(320.0)), 320.0);
+        assert_eq!(
+            resolve_left_sidebar_width(Some(9999.0)),
+            LEFT_SIDEBAR_MAX_WIDTH
+        );
+        assert_eq!(
+            resolve_left_sidebar_width(Some(f32::NAN)),
+            LEFT_SIDEBAR_DEFAULT_WIDTH
+        );
+
+        assert_eq!(
+            resolve_right_sidebar_width(None),
+            RIGHT_SIDEBAR_DEFAULT_WIDTH
+        );
+        assert_eq!(resolve_right_sidebar_width(Some(420.0)), 420.0);
+        assert_eq!(
+            resolve_right_sidebar_width(Some(10.0)),
+            RIGHT_SIDEBAR_MIN_WIDTH
+        );
+        assert_eq!(
+            resolve_right_sidebar_width(Some(f32::INFINITY)),
+            RIGHT_SIDEBAR_DEFAULT_WIDTH
+        );
     }
 }
