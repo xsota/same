@@ -294,8 +294,8 @@ mod tests {
     fn rebase_keeps_the_place_under_the_root() {
         assert_eq!(
             rebase_scratch_path("/old/scratch/quests/q1", "/old/scratch", "/new/scratch")
-                .as_deref(),
-            Some("/new/scratch/quests/q1")
+                .map(PathBuf::from),
+            Some(Path::new("/new/scratch").join("quests").join("q1"))
         );
         assert_eq!(
             rebase_scratch_path("/old/scratch", "/old/scratch", "/new/scratch").as_deref(),
