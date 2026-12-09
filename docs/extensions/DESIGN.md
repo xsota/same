@@ -532,7 +532,7 @@ event_hooks = ["quest_runtime_hooks"]
 | `t7` | `ee07bf0` | `PromptMcpContext` / `McpScopeContext` / `NativeMcpPolicy` への `quest_extension_enabled` 追加、`McpScope::Quest` スキップ、`is_quest_native_tool_name()` トップレベルガード、`call_native_tool()` および `McpGatewayServer::list_tools()` のライブ SQLite `extensions` 検証（Fail-Closed）、E2E テスト追加 |
 | `t8` | `f3b93da` | `Settings → Extensions` 画面（`app/extensions.rs`）、Human-in-Control 無効化確認ダイアログ、アトミック無効化/再有効化ライフサイクル、`nav` / `quest` ストリップ / `quest_board` / `global_inbox` / `command_palette` / `handle_same_event` / `send_prompt`（Fail-Closed Read Only + 通知バナー）/ `retention` / 無音 startup recovery の各ゲート実装 |
 | `t9` | `09c6590` | `same-app` のプロンプト/ランタイム配信 5 箇所へ Fail-Closed のライブ SQLite チェック（`quest_extension_enabled_from_storage()`）を配線し、無効化/再有効化・ストラディングゼロ・データ非削除・MCP ライブ DB 遮断の統合テストを拡充 |
-| `t11` | `6c6f218` | 設計/PoC/3OS CI ブランチ（`195eb2c`, `653cbdc`, `b50b2bd`）統合および `t10` レビュー指摘 3 点の修正: (1) Windows MCP テストの `temp_dir` 化 (`same-agent/src/mcp.rs`)、(2) バックグラウンド retention の Fail-Closed 化（`.unwrap_or(false)` in `app/retention.rs`）、(3) 全ワークスペース横断の稼働中 Quest/Task カウント `Storage::count_active_quest_runs_and_tasks()` とマルチワークスペーステスト追加 |
+| `t11` | `6c6f218` | ブランチ統合（`quest/ext-t1-design` → `195eb2c`、`quest/ext-t3-gpui-canvas` → `653cbdc`、`ci/3os-workflow` → `b50b2bd`）および `t10` レビュー指摘 3 点の修正: (1) Windows MCP テストの `temp_dir` 化 (`same-agent/src/mcp.rs`)、(2) バックグラウンド retention の Fail-Closed 化（`.unwrap_or(false)` in `app/retention.rs`）、(3) 全ワークスペース横断の稼働中 Quest/Task カウント `Storage::count_active_quest_runs_and_tasks()` とマルチワークスペーステスト追加 |
 
 ### 7.2 ユーザー決定事項の記録（2026-12-08）
 
