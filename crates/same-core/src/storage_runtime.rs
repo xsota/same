@@ -2491,6 +2491,25 @@ impl Storage {
         })
     }
 
+    /// Counts active (`Running` or `Pausing`) Quest runs and in-flight Party Member tasks across
+    /// all workspaces and projects, matching the exact scope of
+    /// [`Self::pause_all_active_quest_runs_for_disable`].
+    pub fn count_active_quest_runs_and_tasks(&self) -> Result<(usize, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let active_runs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM quest_runs WHERE status IN ('running', 'pausing')",
+            [],
+            |r| r.get(0),
+        )?;
+        let active_tasks: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM quest_tasks
+             WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((active_runs.max(0) as usize, active_tasks.max(0) as usize))
+    }
+
     /// Atomically pauses all active Quest runs across all projects when disabling the `same.quest`
     /// extension, reusing the exact transition semantics of [`Self::recover_interrupted_runs_detailed`].
     /// Never leaves any run stranded in `Pausing` and never deletes Quest data or worktrees.

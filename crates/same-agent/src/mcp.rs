@@ -470,16 +470,9 @@ mod tests {
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
-        let plan_claude = prepare_mcp_delivery(
-            &ctx,
-            &claude,
-            "s1",
-            &tmp,
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude = prepare_mcp_delivery(&ctx, &claude, "s1", &tmp, true, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_claude.active_server_count, 0);
         assert!(plan_claude
             .claude_args
@@ -487,16 +480,10 @@ mod tests {
         assert!(plan_claude.codex_args.is_empty());
 
         let codex_mock = mock_codex_provider(r#"[{"name":"native_srv","enabled":true}]"#);
-        let plan_codex = prepare_mcp_delivery(
-            &ctx,
-            &codex_mock,
-            "s1",
-            &tmp,
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_codex =
+            prepare_mcp_delivery(&ctx, &codex_mock, "s1", &tmp, true, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert_eq!(
             plan_codex.codex_args,
             vec!["-c", "mcp_servers.native_srv.enabled=false"]
@@ -508,16 +495,11 @@ mod tests {
             "__nonexistent_codex_binary_999__",
             vec![],
         );
-        assert!(prepare_mcp_delivery(
-            &ctx,
-            &codex_broken,
-            "s1",
-            &tmp,
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .is_err());
+        assert!(
+            prepare_mcp_delivery(&ctx, &codex_broken, "s1", &tmp, true, &ExecTarget::Host,)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -545,16 +527,9 @@ mod tests {
         };
 
         let claude = test_provider(ProviderKind::ClaudeCli, "claude", vec![]);
-        let plan_claude = prepare_mcp_delivery(
-            &ctx,
-            &claude,
-            "s1",
-            &tmp,
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude = prepare_mcp_delivery(&ctx, &claude, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_claude.active_server_count, 1);
         assert!(plan_claude.profile_id.is_some());
         assert!(plan_claude
@@ -563,30 +538,16 @@ mod tests {
 
         // Mock Codex having an existing `same_mcp_gateway` entry to verify collision avoidance.
         let codex = mock_codex_provider(r#"[{"name":"same_mcp_gateway","enabled":true}]"#);
-        let plan_codex = prepare_mcp_delivery(
-            &ctx,
-            &codex,
-            "s1",
-            &tmp,
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_codex = prepare_mcp_delivery(&ctx, &codex, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_codex.codex_args.len(), 2);
         assert!(plan_codex.codex_args[1].starts_with("mcp_servers.same_mcp_gateway_2="));
 
         let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
-        let plan_acp = prepare_mcp_delivery(
-            &ctx,
-            &acp,
-            "s1",
-            &tmp,
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_acp = prepare_mcp_delivery(&ctx, &acp, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_eq!(plan_acp.acp_mcp_servers.len(), 1);
         assert_eq!(plan_acp.acp_mcp_servers[0].name, "same");
 
@@ -629,16 +590,10 @@ mod tests {
         let codex = mock_codex_provider("[]");
         let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
 
-        let plan_claude_a = prepare_mcp_delivery(
-            &ctx_a,
-            &claude,
-            "s1",
-            &tmp,
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude_a =
+            prepare_mcp_delivery(&ctx_a, &claude, "s1", &tmp, false, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert_eq!(plan_claude_a.active_server_count, 0);
         assert!(plan_claude_a.native_tools_enabled);
         assert!(plan_claude_a.profile_id.is_some());
@@ -656,62 +611,36 @@ mod tests {
             "writable native-only Claude session must use a non-conflicting gateway key"
         );
 
-        let plan_claude_ro = prepare_mcp_delivery(
-            &ctx_a,
-            &claude,
-            "s1",
-            &tmp,
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_claude_ro =
+            prepare_mcp_delivery(&ctx_a, &claude, "s1", &tmp, true, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert!(plan_claude_ro
             .claude_args
             .contains(&"--strict-mcp-config".to_string()));
 
-        let plan_codex_a = prepare_mcp_delivery(
-            &ctx_a,
-            &codex,
-            "s1",
-            &tmp,
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_codex_a =
+            prepare_mcp_delivery(&ctx_a, &codex, "s1", &tmp, false, &ExecTarget::Host)
+                .await
+                .unwrap();
         assert!(plan_codex_a.native_tools_enabled);
         assert!(plan_codex_a
             .codex_args
             .iter()
             .any(|a| a.starts_with("mcp_servers.same_mcp_gateway=")));
 
-        let plan_acp_a = prepare_mcp_delivery(
-            &ctx_a,
-            &acp,
-            "s1",
-            &tmp,
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_acp_a = prepare_mcp_delivery(&ctx_a, &acp, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert!(plan_acp_a.native_tools_enabled);
         assert_eq!(plan_acp_a.acp_mcp_servers.len(), 1);
         assert_eq!(plan_acp_a.acp_mcp_servers[0].name, "same");
 
         // Switching project MUST produce a different mcp_hash & profile_id so pooled
         // provider processes never reuse Project A's MCP policy for Project B.
-        let plan_acp_b = prepare_mcp_delivery(
-            &ctx_b,
-            &acp,
-            "s1",
-            &tmp,
-            false,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_acp_b = prepare_mcp_delivery(&ctx_b, &acp, "s1", &tmp, false, &ExecTarget::Host)
+            .await
+            .unwrap();
         assert_ne!(plan_acp_a.mcp_hash, plan_acp_b.mcp_hash);
         assert_ne!(plan_acp_a.profile_id, plan_acp_b.profile_id);
     }
@@ -719,9 +648,10 @@ mod tests {
     #[tokio::test]
     async fn quest_extension_toggle_changes_delivery_hash_and_persisted_policy() {
         let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let tmp = std::env::temp_dir();
         let ctx_enabled = PromptMcpContext {
             storage: storage.clone(),
-            db_path: PathBuf::from("/tmp/test.db"),
+            db_path: tmp.join("test.db"),
             workspace_id: Some("ws1".into()),
             project_id: Some("proj-a".into()),
             quest_id: Some("quest-1".into()),
@@ -741,26 +671,13 @@ mod tests {
         };
 
         let acp = test_provider(ProviderKind::Acp, "opencode", vec!["acp".into()]);
-        let plan_on = prepare_mcp_delivery(
-            &ctx_enabled,
-            &acp,
-            "s1",
-            Path::new("/tmp"),
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
-        let plan_off = prepare_mcp_delivery(
-            &ctx_disabled,
-            &acp,
-            "s1",
-            Path::new("/tmp"),
-            true,
-            &ExecTarget::Host,
-        )
-        .await
-        .unwrap();
+        let plan_on = prepare_mcp_delivery(&ctx_enabled, &acp, "s1", &tmp, true, &ExecTarget::Host)
+            .await
+            .unwrap();
+        let plan_off =
+            prepare_mcp_delivery(&ctx_disabled, &acp, "s1", &tmp, true, &ExecTarget::Host)
+                .await
+                .unwrap();
 
         assert_ne!(plan_on.mcp_hash, plan_off.mcp_hash);
         assert_ne!(plan_on.profile_id, plan_off.profile_id);

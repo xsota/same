@@ -124,9 +124,11 @@ impl SameAppView {
         let protected = self.retention_protected();
         let storage = self.storage.clone();
         let task = cx.background_spawn(async move {
+            // Fail-Closed: on DB read error, treat Quest as disabled so retention never sweeps
+            // Quest data while extension state is unknown.
             let include_quests = storage
                 .is_extension_enabled(same_core::QUEST_EXTENSION_ID)
-                .unwrap_or(true);
+                .unwrap_or(false);
             storage.apply_retention(Utc::now(), Some(archive_after), &protected, include_quests)
         });
         cx.spawn_in(window, async move |this, cx| {

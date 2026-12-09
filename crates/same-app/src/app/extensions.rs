@@ -13,8 +13,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use same_core::{
-    ExtensionEntry, ExtensionKind, ExtensionRegistry, Language, Project, QuestRunStatus,
-    QuestTaskStatus, Storage, QUEST_EXTENSION_ID,
+    ExtensionEntry, ExtensionKind, ExtensionRegistry, Language, Storage, QUEST_EXTENSION_ID,
 };
 
 pub(super) struct ExtensionsUiState {
@@ -48,40 +47,12 @@ impl ExtensionsUiState {
 }
 
 /// Counts active (`Running` or `Pausing`) Quest runs and in-flight Party Member tasks across all
-/// given projects so the disable confirmation dialog can warn the user accurately.
-pub(super) fn count_active_quest_runs_and_tasks_in_storage(
-    storage: &Storage,
-    projects: &[Project],
-) -> (usize, usize) {
-    let mut active_runs = 0usize;
-    let mut active_tasks = 0usize;
-    for project in projects {
-        let quests = storage.list_quests(&project.id).unwrap_or_default();
-        for quest in &quests {
-            let runs = storage
-                .list_quest_runs(&quest.id, &project.id)
-                .unwrap_or_default();
-            for run in runs {
-                if matches!(
-                    run.status,
-                    QuestRunStatus::Running | QuestRunStatus::Pausing
-                ) {
-                    active_runs += 1;
-                    let tasks = storage.list_quest_tasks(&run.id).unwrap_or_default();
-                    active_tasks += tasks
-                        .iter()
-                        .filter(|task| {
-                            matches!(
-                                task.status,
-                                QuestTaskStatus::Running | QuestTaskStatus::CompletionReported
-                            ) || task.active_attempt_id.is_some()
-                        })
-                        .count();
-                }
-            }
-        }
-    }
-    (active_runs, active_tasks)
+/// workspaces and projects so the disable confirmation dialog matches the scope of
+/// [`Storage::pause_all_active_quest_runs_for_disable`].
+pub(super) fn count_active_quest_runs_and_tasks_in_storage(storage: &Storage) -> (usize, usize) {
+    storage
+        .count_active_quest_runs_and_tasks()
+        .unwrap_or((0, 0))
 }
 
 fn extension_kind_label(kind: ExtensionKind, lang: Language) -> &'static str {
@@ -132,11 +103,7 @@ impl SameAppView {
         }
 
         let (active_runs, active_tasks) = if extension_id == QUEST_EXTENSION_ID {
-            let projects = self
-                .storage
-                .list_projects(&self.workspace.id)
-                .unwrap_or_else(|_| self.projects.clone());
-            count_active_quest_runs_and_tasks_in_storage(&self.storage, &projects)
+            count_active_quest_runs_and_tasks_in_storage(&self.storage)
         } else {
             (0, 0)
         };
@@ -791,14 +758,109 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            count_active_quest_runs_and_tasks_in_storage(&storage, std::slice::from_ref(&proj)),
+            count_active_quest_runs_and_tasks_in_storage(&storage),
             (1, 1)
         );
 
         let report = storage.pause_all_active_quest_runs_for_disable().unwrap();
         assert_eq!(report.paused_runs_count, 1);
         assert_eq!(
-            count_active_quest_runs_and_tasks_in_storage(&storage, std::slice::from_ref(&proj)),
+            count_active_quest_runs_and_tasks_in_storage(&storage),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn count_active_quest_runs_and_tasks_spans_all_workspaces() {
+        let storage = Storage::open_in_memory().unwrap();
+        let ws1 = storage.create_workspace("WS-1").unwrap();
+        let ws2 = storage.create_workspace("WS-2").unwrap();
+        let proj1 = storage
+            .create_project(&ws1.id, "Proj-1", "/tmp/ws1-p1", "")
+            .unwrap();
+        let proj2 = storage
+            .create_project(&ws2.id, "Proj-2", "/tmp/ws2-p2", "")
+            .unwrap();
+
+        let make_active_run = |proj_id: &str, quest_title: &str| {
+            let leader = storage
+                .create_session(proj_id, None, "Leader", "claude", None)
+                .unwrap();
+            let quest = storage
+                .create_quest_clarifying(proj_id, quest_title, "Goal", "")
+                .unwrap();
+            storage
+                .set_quest_leader_session(&quest.id, proj_id, &leader.id)
+                .unwrap();
+            let members = vec![PlannedPartyMember {
+                id: "dev".into(),
+                name: "Dev".into(),
+                role: "developer".into(),
+                description: "Dev".into(),
+                provider_id: Some("claude".into()),
+                model: None,
+                skills: vec![],
+                approval_mode: Some(ApprovalMode::Ask),
+                constraints: vec![],
+            }];
+            let tasks = vec![PlannedTask {
+                id: "pt1".into(),
+                title: "Task 1".into(),
+                description: "desc".into(),
+                assigned_member_id: "dev".into(),
+                depends_on: vec![],
+                can_run_parallel: false,
+                acceptance_criteria: vec![],
+            }];
+            let plan = storage
+                .propose_quest_plan(
+                    &quest.id,
+                    proj_id,
+                    Some(&leader.id),
+                    "Plan".into(),
+                    members,
+                    tasks,
+                )
+                .unwrap();
+            storage
+                .approve_quest_plan(&quest.id, proj_id, &plan.id, plan.revision, None)
+                .unwrap();
+            let (run, _members, run_tasks) = storage
+                .start_quest_run(&quest.id, proj_id, &plan.id, plan.revision, None, 2, 2)
+                .unwrap();
+            let member_session = storage
+                .create_session(proj_id, Some(&quest.id), "Dev Session", "claude", None)
+                .unwrap();
+            storage
+                .claim_task_attempt(
+                    &run.id,
+                    &run_tasks[0].id,
+                    &member_session.id,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap();
+            run
+        };
+
+        let _run1 = make_active_run(&proj1.id, "Q-WS1");
+        let run2 = make_active_run(&proj2.id, "Q-WS2");
+        let (pausing_run2, _) = storage
+            .request_pause_quest_run(&run2.id, &proj2.id)
+            .unwrap();
+        assert_eq!(pausing_run2.status, same_core::QuestRunStatus::Pausing);
+
+        assert_eq!(
+            count_active_quest_runs_and_tasks_in_storage(&storage),
+            (2, 2)
+        );
+
+        let report = storage.pause_all_active_quest_runs_for_disable().unwrap();
+        assert_eq!(report.paused_runs_count, 2);
+        assert_eq!(report.interrupted_tasks_count, 2);
+        assert_eq!(
+            count_active_quest_runs_and_tasks_in_storage(&storage),
             (0, 0)
         );
     }
