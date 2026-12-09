@@ -714,6 +714,8 @@ pub struct SameAppView {
     active_view: MainView,
     /// Window width captured at the top of `render` (see [`responsive`]).
     viewport_width: f32,
+    /// Window height captured at the top of `render` for permission cards in the chat feed.
+    viewport_height: gpui::Pixels,
     /// Explicit chat sidebar open/closed choice; `None` follows the breakpoint.
     sidebar_user_expanded: Option<bool>,
     /// Explicit Quest Board rail open/closed choice; `None` follows the breakpoint.
@@ -1300,6 +1302,7 @@ impl SameAppView {
             _prompt_sub: prompt_sub,
             active_view: MainView::Chat,
             viewport_width: 0.0,
+            viewport_height: px(0.0),
             sidebar_user_expanded: None,
             board_rail_user_expanded: None,
             quest_done_group_open: false,
@@ -13132,7 +13135,9 @@ impl SameAppView {
 
 impl Render for SameAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.viewport_width = f32::from(window.viewport_size().width);
+        let viewport = window.viewport_size();
+        self.viewport_width = f32::from(viewport.width);
+        self.viewport_height = viewport.height;
         // Side panes that would float over (and hide) the content collapse once when the
         // window gets narrow; explicit opens afterwards still show them as drawers.
         let board_overlay = self.board_right_pane_layout().1;

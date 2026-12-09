@@ -2,13 +2,18 @@
 //! diffs and keyboard answers), question cards, plan cards, and OS
 //! notifications when the agent waits in the background.
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
 use super::{NoteKind, SameAppView};
 use crate::i18n::t;
 use crate::theme::{status_amber, status_green, status_red};
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, AppContext, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, App, AppContext, Context, Div, Entity,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, OngoingScroll, ParentElement,
+    Pixels, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -18,6 +23,154 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt
 use same_core::{
     ApprovalMode, Language, PermissionOption, PermissionRequest, Session, UserInputRequest,
 };
+
+#[derive(IntoElement)]
+struct PermissionScroll<F: FnOnce(ScrollHandle, &mut Window, &mut App) -> Div + 'static> {
+    id: &'static str,
+    build_area: F,
+    diff: Option<Div>,
+}
+
+impl<F: FnOnce(ScrollHandle, &mut Window, &mut App) -> Div + 'static> PermissionScroll<F> {
+    fn new(id: &'static str, build_area: F) -> Self {
+        Self {
+            id,
+            build_area,
+            diff: None,
+        }
+    }
+}
+
+impl<F: FnOnce(ScrollHandle, &mut Window, &mut App) -> Div + 'static> RenderOnce
+    for PermissionScroll<F>
+{
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (scroll, gesture) = window
+            .use_keyed_state(self.id, cx, |_, _| {
+                (
+                    ScrollHandle::new(),
+                    Rc::new(RefCell::new(OngoingScroll::default())),
+                )
+            })
+            .read(cx)
+            .clone();
+        let mut area = (self.build_area)(scroll.clone(), window, cx);
+        let diff_scroll = self.diff.as_ref().map(|_| {
+            window
+                .use_keyed_state("permission-diff", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone()
+        });
+        if let Some((diff, handle)) = self.diff.zip(diff_scroll.as_ref()) {
+            area = area.child(
+                diff.id("permission-diff")
+                    .track_scroll(handle)
+                    .overflow_hidden(),
+            );
+        }
+        let view = window.current_view();
+        area.id(self.id)
+            .track_scroll(&scroll)
+            .overflow_hidden()
+            .on_scroll(move |event, window, cx| {
+                let delta =
+                    permission_scroll_delta(&mut gesture.borrow_mut(), event, window.line_height());
+                if delta.x != px(0.0) {
+                    if let Some(diff) = diff_scroll
+                        .as_ref()
+                        .filter(|d| d.bounds().contains(&event.position))
+                    {
+                        let mut offset = diff.offset();
+                        let next = (offset.x + delta.x).clamp(-diff.max_offset().x, px(0.0));
+                        if next != offset.x {
+                            offset.x = next;
+                            diff.set_offset(offset);
+                            cx.notify(view);
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                let mut offset = scroll.offset();
+                let next = (offset.y + delta.y).clamp(-scroll.max_offset().y, px(0.0));
+                if next != offset.y {
+                    offset.y = next;
+                    scroll.set_offset(offset);
+                    cx.notify(view);
+                    cx.stop_propagation();
+                }
+            })
+    }
+}
+
+fn permission_scroll_delta(
+    gesture: &mut OngoingScroll,
+    event: &gpui::ScrollEvent,
+    line_height: Pixels,
+) -> gpui::Point<Pixels> {
+    let mut delta = event.delta.pixel_delta(line_height);
+    if event.delta.precise() {
+        gesture.filter(&mut delta, event.touch_phase);
+    }
+    if delta.x.abs() > delta.y.abs() {
+        delta.y = px(0.0);
+    } else {
+        delta.x = px(0.0);
+    }
+    delta
+}
+
+fn permission_choice_footer(
+    choices: Vec<(SharedString, Button)>,
+    max_height: Pixels,
+) -> impl IntoElement {
+    PermissionScroll::new("permission-choices", move |scroll, window, cx| {
+        let last_focus = window
+            .use_keyed_state("permission-choice-focus", cx, |_, _| {
+                Rc::new(Cell::new(None))
+            })
+            .read(cx)
+            .clone();
+        let mut row = div().h_flex().flex_shrink_0().gap_2().flex_wrap();
+        let mut focused_choice = None;
+        for (index, (id, button)) in choices.into_iter().enumerate() {
+            let focus = window
+                .use_keyed_state(id, cx, |_, cx| cx.focus_handle())
+                .read(cx);
+            if focus.is_focused(window) {
+                focused_choice = Some(index);
+            }
+            row = row.child(button.track_focus(focus));
+        }
+        let view = window.current_view();
+        div()
+            .v_flex()
+            .flex_shrink_0()
+            .max_h(max_height)
+            .child(row.on_children_prepainted(move |bounds, window, cx| {
+                let viewport = scroll.bounds();
+                let focus_layout = focused_choice.map(|index| (index, viewport.size));
+                if last_focus.replace(focus_layout) == focus_layout {
+                    return;
+                }
+                let Some(button) = focused_choice.and_then(|index| bounds.get(index)) else {
+                    return;
+                };
+                let mut offset = scroll.offset();
+                let adjustment = if button.top() < viewport.top() {
+                    viewport.top() - button.top()
+                } else {
+                    (viewport.bottom() - button.bottom()).min(px(0.0))
+                };
+                let next = (offset.y + adjustment).clamp(-scroll.max_offset().y, px(0.0));
+                if next != offset.y {
+                    offset.y = next;
+                    scroll.set_offset(offset);
+                    window.defer(cx, move |_, cx| cx.notify(view));
+                }
+            }))
+    })
+}
 
 /// Separates a proposed plan from the reply in a stored message. An HTML
 /// comment, so it stays invisible if the text is shown as markdown.
@@ -527,10 +680,69 @@ impl SameAppView {
         } else {
             Some(req.description.clone())
         };
-        let req_id_cancel = req.request_id.clone();
+        let mut choices: Vec<_> = req
+            .options
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                let req_id = req.request_id.clone();
+                let id = SharedString::from(format!("perm-{req_id}-{}", opt.id));
+                let label = if i < 9 {
+                    format!("{} {}", i + 1, opt.name)
+                } else {
+                    opt.name
+                };
+                let button = Button::new(id.clone())
+                    .small()
+                    .map(|b| match opt.kind.as_str() {
+                        "allow_once" => b.primary(),
+                        k if k.starts_with("reject") => b.danger(),
+                        _ => b.outline(),
+                    })
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.answer_permission(&req_id, Some(opt.id.clone()), window, cx);
+                    }));
+                (id, button)
+            })
+            .collect();
+        if !has_reject {
+            let req_id = req.request_id.clone();
+            let id = SharedString::from(format!("perm-cancel-{req_id}"));
+            let button = Button::new(id.clone())
+                .small()
+                .danger()
+                .label(t(lang, "拒否", "Deny"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.answer_permission(&req_id, None, window, cx);
+                }));
+            choices.push((id, button));
+        }
+        let body = div()
+            .v_flex()
+            .min_h_0()
+            .gap_2()
+            .child(div().flex_shrink_0().text_sm().child(req.title))
+            .when_some(detail, |el, detail| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .p_2()
+                        .rounded(px(4.0))
+                        .bg(theme.background)
+                        .font_family(theme.mono_font_family.clone())
+                        .child(detail),
+                )
+            });
+        let mut body = PermissionScroll::new("permission-body", move |_, _, _| body);
+        body.diff = req.diff.as_deref().map(|diff| self.render_diff(diff, cx));
+
         div()
             .id(SharedString::from(format!("perm-card-{}", req.request_id)))
             .v_flex()
+            // Leave room for the chat chrome and composer at the minimum window height.
+            .max_h(self.viewport_height * 0.5)
             .p_3()
             .gap_2()
             .rounded(px(8.0))
@@ -547,6 +759,8 @@ impl SameAppView {
             .child(
                 div()
                     .h_flex()
+                    .flex_shrink_0()
+                    .flex_wrap()
                     .justify_between()
                     .child(
                         div()
@@ -566,72 +780,16 @@ impl SameAppView {
                         )))
                     }),
             )
-            .child(div().text_sm().child(req.title.clone()))
-            .when_some(detail, |el, detail| {
-                el.child(
-                    div()
-                        .id(SharedString::from(format!("perm-desc-{}", req.request_id)))
-                        .max_h(px(160.0))
-                        .overflow_y_scroll()
-                        .text_xs()
-                        .p_2()
-                        .rounded(px(4.0))
-                        .bg(theme.background)
-                        .font_family(theme.mono_font_family.clone())
-                        .child(detail),
-                )
-            })
-            .when_some(req.diff.clone(), |el, diff: String| {
-                el.child(self.render_diff(&req.request_id, &diff, cx))
-            })
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .children(req.options.into_iter().enumerate().map(|(i, opt)| {
-                        let req_id = req.request_id.clone();
-                        let opt_id = opt.id.clone();
-                        let kind = opt.kind.clone();
-                        let label = if i < 9 {
-                            format!("{} {}", i + 1, opt.name)
-                        } else {
-                            opt.name
-                        };
-                        Button::new(SharedString::from(format!("perm-{}-{}", req_id, opt_id)))
-                            .small()
-                            .map(|b| match kind.as_str() {
-                                "allow_once" => b.primary(),
-                                k if k.starts_with("reject") => b.danger(),
-                                _ => b.outline(),
-                            })
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.answer_permission(&req_id, Some(opt_id.clone()), window, cx);
-                            }))
-                    }))
-                    .when(!has_reject, |el| {
-                        el.child(
-                            Button::new(SharedString::from(format!(
-                                "perm-cancel-{}",
-                                req_id_cancel
-                            )))
-                            .small()
-                            .danger()
-                            .label(t(lang, "拒否", "Deny"))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.answer_permission(&req_id_cancel, None, window, cx);
-                                },
-                            )),
-                        )
-                    }),
-            )
+            .child(body)
+            .child(permission_choice_footer(
+                choices,
+                self.viewport_height * 0.2,
+            ))
             .into_any_element()
     }
 
     /// A unified diff with added and removed lines colored.
-    fn render_diff(&self, key: &str, diff: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diff(&self, diff: &str, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let green: gpui::Hsla = status_green().into();
         let red: gpui::Hsla = status_red().into();
@@ -640,11 +798,15 @@ impl SameAppView {
             .lines()
             .take(MAX_DIFF_LINES)
             .map(|line| {
-                let row = div().px_2().whitespace_nowrap().child(if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line.to_string()
-                });
+                let row = div()
+                    .min_w_full()
+                    .px_2()
+                    .whitespace_nowrap()
+                    .child(if line.is_empty() {
+                        " ".to_string()
+                    } else {
+                        line.to_string()
+                    });
                 match classify_diff_line(line) {
                     DiffLine::Header => row.text_color(theme.muted_foreground),
                     DiffLine::Hunk => row.text_color(theme.muted_foreground).bg(theme.secondary),
@@ -656,10 +818,9 @@ impl SameAppView {
             })
             .collect();
         div()
-            .id(SharedString::from(format!("diff-{key}")))
             .v_flex()
-            .max_h(px(320.0))
-            .overflow_scroll()
+            .items_start()
+            .flex_shrink_0()
             .py_1()
             .rounded(px(4.0))
             .bg(theme.background)
@@ -674,7 +835,6 @@ impl SameAppView {
                         .child(format!("… {} more lines", total - MAX_DIFF_LINES)),
                 )
             })
-            .into_any_element()
     }
 
     pub(super) fn render_user_input(
@@ -992,6 +1152,32 @@ mod tests {
     use super::*;
     use same_core::{UserQuestion, UserQuestionOption};
 
+    #[test]
+    fn permission_diff_and_body_use_one_axis_per_gesture() {
+        use gpui::{point, ScrollDelta, ScrollEvent, TouchPhase};
+
+        let mut gesture = OngoingScroll::default();
+        let mut scroll = |x, y, touch_phase| {
+            permission_scroll_delta(
+                &mut gesture,
+                &ScrollEvent {
+                    delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                    touch_phase,
+                    ..ScrollEvent::default()
+                },
+                px(20.0),
+            )
+        };
+        assert_eq!(
+            scroll(12.0, 2.0, TouchPhase::Started),
+            point(px(12.0), px(0.0))
+        );
+        assert_eq!(scroll(5.0, 6.0, TouchPhase::Moved), point(px(5.0), px(0.0)));
+        assert_eq!(
+            scroll(2.0, 12.0, TouchPhase::Started),
+            point(px(0.0), px(12.0))
+        );
+    }
     fn opt(id: &str, kind: &str) -> PermissionOption {
         PermissionOption {
             id: id.into(),

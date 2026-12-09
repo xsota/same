@@ -18,7 +18,7 @@ use crate::theme::{
     accent_text, status_amber, status_border, status_green, status_red, status_surface,
 };
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight, Hsla,
+    div, prelude::FluentBuilder as _, px, relative, AnyElement, Context, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Window,
 };
@@ -546,9 +546,12 @@ impl SameAppView {
         let lang = self.config.language;
         let (visible, overflow) = split_inbox(items);
 
+        let permission_card = self.render_board_permission_card(quest, cx);
         let mut strip = div()
             .v_flex()
             .flex_shrink_0()
+            // Leave room for the board and let the expanded card shrink before the rows.
+            .when(permission_card.is_some(), |el| el.max_h(relative(0.5)))
             .px_4()
             .py_0p5()
             .bg(theme.background)
@@ -571,6 +574,7 @@ impl SameAppView {
                 div()
                     .id(("qb-inbox-row", ix))
                     .h_flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap_2()
                     .h(px(INBOX_ROW_HEIGHT))
@@ -634,38 +638,43 @@ impl SameAppView {
                 })
                 .collect();
             strip = strip.child(
-                div().h_flex().h(px(INBOX_ROW_HEIGHT)).items_center().child(
-                    Button::new("qb-inbox-more")
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::ChevronDown)
-                        .label(more_label(overflow.len(), lang))
-                        .dropdown_menu(move |menu, _, _| {
-                            let mut menu = menu;
-                            for (label, action, disabled) in entries.iter().cloned() {
-                                let v = view.clone();
-                                let qid = qid.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(label)
-                                        .disabled(disabled || action.is_none())
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(action) = action.as_ref() {
-                                                let _ = v.update(cx, |this, cx| {
-                                                    this.run_board_inbox_action(
-                                                        &qid, action, window, cx,
-                                                    );
-                                                });
-                                            }
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                ),
+                div()
+                    .h_flex()
+                    .flex_shrink_0()
+                    .h(px(INBOX_ROW_HEIGHT))
+                    .items_center()
+                    .child(
+                        Button::new("qb-inbox-more")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ChevronDown)
+                            .label(more_label(overflow.len(), lang))
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu;
+                                for (label, action, disabled) in entries.iter().cloned() {
+                                    let v = view.clone();
+                                    let qid = qid.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .disabled(disabled || action.is_none())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(action) = action.as_ref() {
+                                                    let _ = v.update(cx, |this, cx| {
+                                                        this.run_board_inbox_action(
+                                                            &qid, action, window, cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
             );
         }
 
-        if let Some(card) = self.render_board_permission_card(quest, cx) {
+        if let Some(card) = permission_card {
             strip = strip.child(card);
         }
 
@@ -703,6 +712,7 @@ impl SameAppView {
         Some(
             div()
                 .v_flex()
+                .min_h_0()
                 .gap_1()
                 .mb_1()
                 .p_2()
@@ -712,32 +722,44 @@ impl SameAppView {
                 .border_color(status_border(status_amber()))
                 .child(
                     div()
+                        .id(SharedString::from(format!("qb-perm-body-{rid}")))
+                        .v_flex()
+                        .min_h_0()
+                        .gap_1()
+                        .overflow_y_scroll()
                         .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(status_amber())
-                        .child(icon_label(
-                            IconName::TriangleAlert,
-                            format!(
-                                "{} — [{session_title}] {}",
-                                t(lang, "ユーザーの判断が必要です", "User decision required"),
-                                perm.title
-                            ),
-                        )),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(status_amber())
+                                .child(icon_label(
+                                    IconName::TriangleAlert,
+                                    format!(
+                                        "{} — [{session_title}] {}",
+                                        t(
+                                            lang,
+                                            "ユーザーの判断が必要です",
+                                            "User decision required"
+                                        ),
+                                        perm.title
+                                    ),
+                                )),
+                        )
+                        .when(!perm.description.trim().is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(theme.foreground)
+                                    .child(perm.description.clone()),
+                            )
+                        }),
                 )
-                .when(!perm.description.trim().is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("qb-perm-card-desc")
-                            .max_h(px(140.0))
-                            .overflow_y_scroll()
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(perm.description.clone()),
-                    )
-                })
                 .child(
                     div()
                         .h_flex()
+                        .flex_shrink_0()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_1()
