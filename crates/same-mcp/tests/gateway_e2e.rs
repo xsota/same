@@ -1754,3 +1754,346 @@ async fn quest_extension_disable_hides_and_rejects_live_and_policy_while_memory_
     gw_leader.shutdown().await;
     gw_member.shutdown().await;
 }
+
+#[tokio::test]
+async fn quest_extension_mcp_gating_e2e_on_temp_db_across_disable_and_reenable() {
+    let temp_dir = std::env::temp_dir().join(format!("same-mcp-ext-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let db_path = temp_dir.join("same.db");
+
+    let storage = Arc::new(Storage::open(&db_path).unwrap());
+    let registry = same_core::ExtensionRegistry::builtin();
+    let ws = storage.create_workspace("WS-TempDb").unwrap();
+    let proj = storage
+        .create_project(&ws.id, "ProjTempDb", "/tmp/proj-tempdb", "")
+        .unwrap();
+    let leader = storage
+        .create_session(&proj.id, None, "Leader TempDb", "claude", None)
+        .unwrap();
+    let member_sess = storage
+        .create_session(&proj.id, None, "Member TempDb", "claude", None)
+        .unwrap();
+    let quest = storage
+        .create_quest_clarifying(&proj.id, "TempDb MCP Gate Quest", "E2E MCP gate", "")
+        .unwrap();
+    storage
+        .set_quest_leader_session(&quest.id, &proj.id, &leader.id)
+        .unwrap();
+    let plan = storage
+        .propose_quest_plan(
+            &quest.id,
+            &proj.id,
+            Some(&leader.id),
+            "Plan v1".into(),
+            vec![same_core::PlannedPartyMember {
+                id: "dev-1".into(),
+                name: "Dev 1".into(),
+                role: "developer".into(),
+                description: "Core".into(),
+                provider_id: Some("claude".into()),
+                model: None,
+                skills: vec![],
+                approval_mode: Some(same_core::ApprovalMode::AcceptEdits),
+                constraints: vec![],
+            }],
+            vec![same_core::PlannedTask {
+                id: "t1".into(),
+                title: "Implement".into(),
+                description: "".into(),
+                assigned_member_id: "dev-1".into(),
+                depends_on: vec![],
+                can_run_parallel: true,
+                acceptance_criteria: vec![],
+            }],
+        )
+        .unwrap();
+    storage
+        .approve_quest_plan(&quest.id, &proj.id, &plan.id, plan.revision, None)
+        .unwrap();
+    let (run, _, tasks) = storage
+        .start_quest_run(&quest.id, &proj.id, &plan.id, plan.revision, None, 1, 1)
+        .unwrap();
+    let (task, attempt, _) = storage
+        .claim_task_attempt(
+            &run.id,
+            &tasks[0].id,
+            &member_sess.id,
+            Some("/tmp/proj-tempdb".into()),
+            None,
+            false,
+        )
+        .unwrap();
+
+    // Separate Storage handle pointing to the same on-disk SQLite file (simulates separate
+    // `same mcp serve` process reading live extension state from same.db).
+    let gateway_storage = Arc::new(Storage::open(&db_path).unwrap());
+
+    let leader_policy = resolve_mcp_policy(
+        &gateway_storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(leader.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyLeader,
+            allow_quest_planning_mutations: true,
+            quest_extension_enabled: gateway_storage
+                .is_extension_enabled(same_core::QUEST_EXTENSION_ID)
+                .unwrap_or(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let member_policy = resolve_mcp_policy(
+        &gateway_storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(member_sess.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyMember,
+            task_id: Some(task.id.clone()),
+            attempt_id: Some(attempt.id.clone()),
+            allow_task_reporting_in_read_only: true,
+            quest_extension_enabled: gateway_storage
+                .is_extension_enabled(same_core::QUEST_EXTENSION_ID)
+                .unwrap_or(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let gw_leader = McpGatewayServer::new(
+        "prof-tempdb-leader".into(),
+        Some(leader.id.clone()),
+        leader_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(gateway_storage.clone()),
+        None,
+    );
+    let gw_member = McpGatewayServer::new(
+        "prof-tempdb-member".into(),
+        Some(member_sess.id.clone()),
+        member_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(gateway_storage.clone()),
+        None,
+    );
+
+    let (cl, sl) = tokio::io::duplex(64 * 1024);
+    let hl = tokio::spawn({
+        let gw = gw_leader.clone();
+        async move {
+            let r = gw.serve(sl).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let leader_client = TestClient.serve(cl).await.unwrap();
+
+    let (cm, sm) = tokio::io::duplex(64 * 1024);
+    let hm = tokio::spawn({
+        let gw = gw_member.clone();
+        async move {
+            let r = gw.serve(sm).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let member_client = TestClient.serve(cm).await.unwrap();
+
+    // 1. Enabled: list exposes Quest/Task tools and calls succeed.
+    let leader_tools_before: Vec<String> = leader_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(leader_tools_before.contains(&"quest_get".to_string()));
+    assert!(leader_tools_before.contains(&"party_get_status".to_string()));
+    assert_ne!(
+        leader_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("quest_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+    assert_ne!(
+        member_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("task_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+
+    // 2. Disable `same.quest` via the app's Storage handle (pause runs + ExtensionRegistry::set_enabled(false)).
+    storage.pause_all_active_quest_runs_for_disable().unwrap();
+    registry
+        .set_enabled(&storage, None, same_core::QUEST_EXTENSION_ID, false)
+        .unwrap();
+
+    // Separate gateway Storage handle immediately observes disabled state: list hidden + call rejected.
+    let leader_tools_disabled: Vec<String> = leader_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(leader_tools_disabled.contains(&"memory_list".to_string()));
+    assert!(!leader_tools_disabled
+        .iter()
+        .any(|n| same_mcp::is_quest_native_tool_name(n)));
+
+    let member_tools_disabled: Vec<String> = member_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(member_tools_disabled.contains(&"memory_list".to_string()));
+    assert!(!member_tools_disabled
+        .iter()
+        .any(|n| same_mcp::is_quest_native_tool_name(n)));
+
+    assert_eq!(
+        leader_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("quest_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+    assert_eq!(
+        member_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("task_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+
+    // 3. Re-enable `same.quest`: tools reappear in list and calls succeed again.
+    registry
+        .set_enabled(&storage, None, same_core::QUEST_EXTENSION_ID, true)
+        .unwrap();
+
+    let leader_tools_restored: Vec<String> = leader_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(leader_tools_restored.contains(&"quest_get".to_string()));
+    assert!(leader_tools_restored.contains(&"party_get_status".to_string()));
+
+    let member_tools_restored: Vec<String> = member_client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(member_tools_restored.contains(&"task_get".to_string()));
+
+    assert_ne!(
+        leader_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("quest_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+
+    // After re-enable, resuming the paused run and claiming a fresh attempt restores PartyMember task_get execution.
+    storage.resume_quest_run(&run.id, &proj.id).unwrap();
+    let resumed_tasks = storage.list_quest_tasks(&run.id).unwrap();
+    let (reclaimed_task, new_attempt, _) = storage
+        .claim_task_attempt(
+            &run.id,
+            &resumed_tasks[0].id,
+            &member_sess.id,
+            Some("/tmp/proj-tempdb".into()),
+            None,
+            false,
+        )
+        .unwrap();
+    let resumed_member_policy = resolve_mcp_policy(
+        &gateway_storage,
+        &McpScopeContext {
+            workspace_id: Some(ws.id.clone()),
+            project_id: Some(proj.id.clone()),
+            quest_id: Some(quest.id.clone()),
+            session_id: Some(member_sess.id.clone()),
+            read_only: true,
+            native_mcp_enabled: true,
+            native_role: same_mcp::NativeMcpRole::PartyMember,
+            task_id: Some(reclaimed_task.id.clone()),
+            attempt_id: Some(new_attempt.id.clone()),
+            allow_task_reporting_in_read_only: true,
+            quest_extension_enabled: gateway_storage
+                .is_extension_enabled(same_core::QUEST_EXTENSION_ID)
+                .unwrap_or(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gw_resumed_member = McpGatewayServer::new(
+        "prof-tempdb-member-resumed".into(),
+        Some(member_sess.id.clone()),
+        resumed_member_policy,
+        PathBuf::from("."),
+        ExecTarget::Host,
+        Some(gateway_storage.clone()),
+        None,
+    );
+    let (cm2, sm2) = tokio::io::duplex(64 * 1024);
+    let hm2 = tokio::spawn({
+        let gw = gw_resumed_member.clone();
+        async move {
+            let r = gw.serve(sm2).await.unwrap();
+            let _ = r.waiting().await;
+        }
+    });
+    let resumed_member_client = TestClient.serve(cm2).await.unwrap();
+    assert_ne!(
+        resumed_member_client
+            .peer()
+            .call_tool(CallToolRequestParams::new("task_get"))
+            .await
+            .unwrap()
+            .is_error,
+        Some(true)
+    );
+
+    resumed_member_client.cancel().await.unwrap();
+    let _ = hm2.await;
+    gw_resumed_member.shutdown().await;
+
+    leader_client.cancel().await.unwrap();
+    member_client.cancel().await.unwrap();
+    let _ = hl.await;
+    let _ = hm.await;
+    gw_leader.shutdown().await;
+    gw_member.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

@@ -1426,7 +1426,8 @@ impl SameAppView {
     /// up to concurrency and parallelism constraints. Also injects any pending durable
     /// [`MemberInstruction`]s into the dispatched task prompt.
     pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if !self.is_quest_enabled() {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
             return;
         }
         let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
@@ -1864,7 +1865,7 @@ impl SameAppView {
                     task_id: Some(claimed_task.id.clone()),
                     attempt_id: Some(attempt.id.clone()),
                     allow_task_reporting_in_read_only: true,
-                    quest_extension_enabled: true,
+                    quest_extension_enabled: quest_enabled,
                 }),
             });
 
@@ -1938,7 +1939,8 @@ impl SameAppView {
         run_id: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_quest_enabled() {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
             return;
         }
         let Some(run) = self.storage.get_quest_run(run_id).ok().flatten() else {
@@ -2204,7 +2206,7 @@ impl SameAppView {
                     task_id: None,
                     attempt_id: None,
                     allow_task_reporting_in_read_only: false,
-                    quest_extension_enabled: true,
+                    quest_extension_enabled: quest_enabled,
                 }),
             });
 
@@ -3068,6 +3070,10 @@ impl SameAppView {
         instruction: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
+            return false;
+        }
         let Some(leader_sid) = quest.leader_session_id.clone() else {
             return false;
         };
@@ -3249,7 +3255,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
-                quest_extension_enabled: true,
+                quest_extension_enabled: quest_enabled,
             }),
         });
 
@@ -3287,7 +3293,8 @@ impl SameAppView {
     /// Delivers queued [`same_core::LeaderEvent`]s to the Quest's Party Leader session if it is
     /// currently idle. If the Leader is busy, events remain durably queued until its turn ends.
     pub(super) fn deliver_pending_leader_events(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if !self.is_quest_enabled() {
+        let quest_enabled = self.quest_extension_enabled_from_storage();
+        if !self.is_quest_enabled() || !quest_enabled {
             return;
         }
         let pending = self
@@ -3483,7 +3490,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
-                quest_extension_enabled: true,
+                quest_extension_enabled: quest_enabled,
             }),
         });
 

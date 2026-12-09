@@ -5379,7 +5379,7 @@ impl SameAppView {
 
         let workdir_mode = self.session_workdir_mode(&session.id);
         let read_only = workdir_mode == WorkdirMode::ReadOnly;
-        let quest_enabled = self.is_quest_enabled();
+        let quest_enabled = self.quest_extension_enabled_from_storage();
         // Load the Quest attached to this session (if any) directly from SQLite so handover,
         // ReadOnly enforcement, and MCP updates are always authoritative. Fail closed if a
         // quest_id is attached but cannot be loaded or when `same.quest` is disabled.
@@ -5981,7 +5981,7 @@ impl SameAppView {
                 task_id: None,
                 attempt_id: None,
                 allow_task_reporting_in_read_only: false,
-                quest_extension_enabled: true,
+                quest_extension_enabled: quest_enabled,
             }),
         });
         if let Err(err) = start_res {

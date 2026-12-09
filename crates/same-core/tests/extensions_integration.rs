@@ -302,3 +302,350 @@ fn pause_all_active_quest_runs_for_disable_pauses_running_and_pausing_without_da
         .iter()
         .any(|e| e.kind == LeaderEventKind::RunInterrupted));
 }
+
+#[test]
+fn disable_and_reenable_keeps_quests_plans_runs_tasks_and_session_links_intact() {
+    let db_path = temp_db_path("disable-reenable-data-intact");
+    let registry = ExtensionRegistry::builtin();
+    let events = EventBus::new(16);
+
+    let (proj_id, quest_id, leader_id, plan_id, plan_rev, run_id, member_sess_id, task_ids) = {
+        let storage = Storage::open(&db_path).unwrap();
+        let ws = storage.create_workspace("WS-Intact").unwrap();
+        let proj = storage
+            .create_project(&ws.id, "Proj-Intact", "/tmp/proj-intact", "")
+            .unwrap();
+        let leader = storage
+            .create_session(&proj.id, None, "Leader Session", "claude", None)
+            .unwrap();
+        let quest = storage
+            .create_quest_clarifying(
+                &proj.id,
+                "Preserve Data Quest",
+                "Initial request",
+                "Keep all data",
+            )
+            .unwrap();
+        storage
+            .set_quest_leader_session(&quest.id, &proj.id, &leader.id)
+            .unwrap();
+
+        let members = vec![PlannedPartyMember {
+            id: "dev-1".into(),
+            name: "Core Dev".into(),
+            role: "developer".into(),
+            description: "Implements features".into(),
+            provider_id: Some("claude".into()),
+            model: Some("sonnet".into()),
+            skills: vec![],
+            approval_mode: Some(ApprovalMode::AcceptEdits),
+            constraints: vec![],
+        }];
+        let tasks = vec![
+            PlannedTask {
+                id: "t1".into(),
+                title: "First task".into(),
+                description: "Step 1".into(),
+                assigned_member_id: "dev-1".into(),
+                depends_on: vec![],
+                can_run_parallel: false,
+                acceptance_criteria: vec!["Step 1 done".into()],
+            },
+            PlannedTask {
+                id: "t2".into(),
+                title: "Second task".into(),
+                description: "Step 2".into(),
+                assigned_member_id: "dev-1".into(),
+                depends_on: vec!["t1".into()],
+                can_run_parallel: false,
+                acceptance_criteria: vec!["Step 2 done".into()],
+            },
+        ];
+        let plan = storage
+            .propose_quest_plan(
+                &quest.id,
+                &proj.id,
+                Some(&leader.id),
+                "Two-step plan".into(),
+                members,
+                tasks,
+            )
+            .unwrap();
+        storage
+            .approve_quest_plan(&quest.id, &proj.id, &plan.id, plan.revision, None)
+            .unwrap();
+
+        let (run, _members, run_tasks) = storage
+            .start_quest_run(&quest.id, &proj.id, &plan.id, plan.revision, None, 2, 2)
+            .unwrap();
+        let member_sess = storage
+            .create_session(&proj.id, Some(&quest.id), "Member Session", "claude", None)
+            .unwrap();
+        let task_ids: Vec<String> = run_tasks.iter().map(|t| t.id.clone()).collect();
+
+        // Execute disable sequence: pause active runs -> flip enabled = false.
+        storage.pause_all_active_quest_runs_for_disable().unwrap();
+        registry
+            .set_enabled(&storage, Some(&events), QUEST_EXTENSION_ID, false)
+            .unwrap();
+
+        (
+            proj.id,
+            quest.id,
+            leader.id,
+            plan.id,
+            plan.revision,
+            run.id,
+            member_sess.id,
+            task_ids,
+        )
+    };
+
+    // Reopen DB while disabled: data and session.quest_id links must remain intact.
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
+
+        let leader_sess = storage
+            .get_session(&leader_id)
+            .unwrap()
+            .expect("leader session preserved");
+        assert_eq!(leader_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+
+        let member_sess = storage
+            .get_session(&member_sess_id)
+            .unwrap()
+            .expect("member session preserved");
+        assert_eq!(member_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+
+        // Re-enable same.quest.
+        registry
+            .set_enabled(&storage, Some(&events), QUEST_EXTENSION_ID, true)
+            .unwrap();
+    }
+
+    // Reopen DB after re-enable and verify every Quest entity and association is intact.
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        assert!(registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
+
+        let quest = storage
+            .get_quest_scoped(&quest_id, &proj_id)
+            .unwrap()
+            .expect("quest intact after re-enable");
+        assert_eq!(quest.title, "Preserve Data Quest");
+        assert_eq!(quest.initial_request, "Initial request");
+        assert_eq!(quest.context_summary, "Keep all data");
+        assert_eq!(quest.leader_session_id.as_deref(), Some(leader_id.as_str()));
+        assert_eq!(quest.status, QuestStatus::Paused);
+
+        let plans = storage.list_quest_plans(&quest_id, &proj_id).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].id, plan_id);
+        assert_eq!(plans[0].revision, plan_rev);
+        assert_eq!(plans[0].tasks.len(), 2);
+
+        let run = storage
+            .get_quest_run(&run_id)
+            .unwrap()
+            .expect("run intact after re-enable");
+        assert_eq!(run.plan_id, plan_id);
+        assert_eq!(run.plan_revision, plan_rev);
+        assert_eq!(run.status, QuestRunStatus::Paused);
+
+        let tasks = storage.list_quest_tasks(&run_id).unwrap();
+        assert_eq!(tasks.len(), 2);
+        let stored_task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(stored_task_ids, task_ids);
+
+        let leader_sess = storage.get_session(&leader_id).unwrap().unwrap();
+        assert_eq!(leader_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+        let member_sess = storage.get_session(&member_sess_id).unwrap().unwrap();
+        assert_eq!(member_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+    }
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}
+
+#[test]
+fn disabling_during_active_run_pauses_cleanly_and_is_resumable_after_reenable() {
+    let db_path = temp_db_path("disable-during-run-resume");
+    let registry = ExtensionRegistry::builtin();
+    let events = EventBus::new(16);
+
+    let (proj1, q1_id, run1_id, member1_sess, proj2, q2_id, run2_id) = {
+        let storage = Storage::open(&db_path).unwrap();
+        let (p1, q1, _l1, r1, m1_sess, _a1) =
+            make_approved_quest_with_run(&storage, "Active Running Quest");
+        let (p2, q2, _l2, r2, _m2_sess, _a2) =
+            make_approved_quest_with_run(&storage, "Active Pausing Quest");
+        storage.request_pause_quest_run(&r2, &p2).unwrap();
+        assert_eq!(
+            storage.get_quest_run(&r2).unwrap().unwrap().status,
+            QuestRunStatus::Pausing
+        );
+
+        // Disable while run1 is Running and run2 is Pausing.
+        let report = storage.pause_all_active_quest_runs_for_disable().unwrap();
+        assert_eq!(report.paused_runs_count, 2);
+        assert_eq!(report.interrupted_tasks_count, 2);
+        assert_eq!(report.interrupted_attempts_count, 2);
+
+        registry
+            .set_enabled(&storage, Some(&events), QUEST_EXTENSION_ID, false)
+            .unwrap();
+
+        (p1, q1, r1, m1_sess, p2, q2, r2)
+    };
+
+    // Reopen DB: verify no stranded Pausing/Running runs, tasks, or attempts, then re-enable and resume.
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
+
+        for (rid, qid) in [(&run1_id, &q1_id), (&run2_id, &q2_id)] {
+            let run = storage.get_quest_run(rid).unwrap().unwrap();
+            assert_eq!(run.status, QuestRunStatus::Paused);
+            assert_eq!(
+                storage.get_quest(qid).unwrap().unwrap().status,
+                QuestStatus::Paused
+            );
+
+            let tasks = storage.list_quest_tasks(rid).unwrap();
+            assert!(tasks.iter().all(|t| t.status != QuestTaskStatus::Running));
+            assert!(tasks.iter().all(|t| t.active_attempt_id.is_none()));
+            assert_eq!(tasks[0].status, QuestTaskStatus::Interrupted);
+            assert_eq!(tasks[0].attempt_count, 0);
+
+            let attempts = storage.list_task_attempts(rid).unwrap();
+            assert!(attempts
+                .iter()
+                .all(|a| a.status != TaskAttemptStatus::Running && a.finished_at.is_some()));
+        }
+
+        // Re-enable same.quest: runs MUST remain Paused (no auto-resume).
+        registry
+            .set_enabled(&storage, Some(&events), QUEST_EXTENSION_ID, true)
+            .unwrap();
+        assert_eq!(
+            storage.get_quest_run(&run1_id).unwrap().unwrap().status,
+            QuestRunStatus::Paused
+        );
+        assert_eq!(
+            storage.get_quest_run(&run2_id).unwrap().unwrap().status,
+            QuestRunStatus::Paused
+        );
+
+        // Explicit resume succeeds and allows re-claiming the interrupted task cleanly.
+        let resumed1 = storage.resume_quest_run(&run1_id, &proj1).unwrap();
+        assert_eq!(resumed1.status, QuestRunStatus::Running);
+        assert_eq!(
+            storage.get_quest(&q1_id).unwrap().unwrap().status,
+            QuestStatus::Running
+        );
+
+        let tasks1 = storage.list_quest_tasks(&run1_id).unwrap();
+        assert_eq!(tasks1[0].status, QuestTaskStatus::Ready);
+        let (reclaimed_task, new_attempt, _member) = storage
+            .claim_task_attempt(
+                &run1_id,
+                &tasks1[0].id,
+                &member1_sess,
+                Some("/tmp/wt-dev-1".into()),
+                Some("quest/dev-1".into()),
+                true,
+            )
+            .unwrap();
+        assert_eq!(reclaimed_task.status, QuestTaskStatus::Running);
+        assert_eq!(reclaimed_task.attempt_count, 1);
+        assert_eq!(new_attempt.status, TaskAttemptStatus::Running);
+
+        // Run 2 (previously Pausing) is also cleanly resumable.
+        let resumed2 = storage.resume_quest_run(&run2_id, &proj2).unwrap();
+        assert_eq!(resumed2.status, QuestRunStatus::Running);
+    }
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}
+
+#[test]
+fn startup_recovery_while_disabled_pauses_in_flight_runs_without_data_loss() {
+    let db_path = temp_db_path("startup-recovery-while-disabled");
+    let registry = ExtensionRegistry::builtin();
+
+    let (proj1, q1_id, leader1_id, run1_id, member1_sess, proj2, q2_id, run2_id) = {
+        let storage = Storage::open(&db_path).unwrap();
+        let (p1, q1, l1, r1, m1_sess, _a1) =
+            make_approved_quest_with_run(&storage, "Crash Running Quest");
+        let (p2, q2, _l2, r2, _m2_sess, _a2) =
+            make_approved_quest_with_run(&storage, "Crash Pausing Quest");
+        storage.request_pause_quest_run(&r2, &p2).unwrap();
+
+        // Simulate `same.quest` being disabled on disk while in-flight runs remain unpaused
+        // (e.g., process crash before disable cleanup completed).
+        storage
+            .set_extension_enabled(QUEST_EXTENSION_ID, false)
+            .unwrap();
+
+        (p1, q1, l1, r1, m1_sess, p2, q2, r2)
+    };
+
+    // Simulate application startup while `same.quest` is disabled.
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
+
+        let report = storage.recover_interrupted_runs_detailed().unwrap();
+        assert_eq!(report.recovered_runs.len(), 2);
+
+        // Extension remains disabled after silent startup recovery.
+        assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
+
+        // Both runs are safely Paused with no stranded Running/Pausing tasks or attempts.
+        for (rid, qid) in [(&run1_id, &q1_id), (&run2_id, &q2_id)] {
+            assert_eq!(
+                storage.get_quest_run(rid).unwrap().unwrap().status,
+                QuestRunStatus::Paused
+            );
+            assert_eq!(
+                storage.get_quest(qid).unwrap().unwrap().status,
+                QuestStatus::Paused
+            );
+            let tasks = storage.list_quest_tasks(rid).unwrap();
+            assert_eq!(tasks[0].status, QuestTaskStatus::Interrupted);
+            assert_eq!(tasks[0].attempt_count, 0);
+            assert!(tasks[0].active_attempt_id.is_none());
+
+            let attempts = storage.list_task_attempts(rid).unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].status, TaskAttemptStatus::Interrupted);
+            assert!(attempts[0].finished_at.is_some());
+
+            let members = storage.list_party_members(rid).unwrap();
+            assert_eq!(members[0].status, PartyMemberStatus::Paused);
+            assert_eq!(members[0].workdir_path.as_deref(), Some("/tmp/wt-dev-1"));
+            assert_eq!(members[0].branch_name.as_deref(), Some("quest/dev-1"));
+        }
+
+        // All quest/session links remain intact.
+        let leader = storage.get_session(&leader1_id).unwrap().unwrap();
+        assert_eq!(leader.quest_id.as_deref(), Some(q1_id.as_str()));
+        let member = storage.get_session(&member1_sess).unwrap().unwrap();
+        assert_eq!(member.quest_id.as_deref(), Some(q1_id.as_str()));
+
+        // Re-enable later and verify both recovered runs can be resumed cleanly.
+        registry
+            .set_enabled(&storage, None, QUEST_EXTENSION_ID, true)
+            .unwrap();
+        assert_eq!(
+            storage.resume_quest_run(&run1_id, &proj1).unwrap().status,
+            QuestRunStatus::Running
+        );
+        assert_eq!(
+            storage.resume_quest_run(&run2_id, &proj2).unwrap().status,
+            QuestRunStatus::Running
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}

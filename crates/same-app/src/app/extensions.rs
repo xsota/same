@@ -96,6 +96,15 @@ impl SameAppView {
         self.extensions_ui.quest_enabled
     }
 
+    /// Authoritative SQLite check for whether `same.quest` is enabled for prompt/MCP dispatch.
+    /// Fail-Closed: returns `false` on storage error so Quest tools/dispatch are never exposed
+    /// when extension state cannot be confirmed.
+    pub(super) fn quest_extension_enabled_from_storage(&self) -> bool {
+        self.storage
+            .is_extension_enabled(QUEST_EXTENSION_ID)
+            .unwrap_or(false)
+    }
+
     /// Reloads extension entries and cached enabled flags from SQLite.
     pub(super) fn refresh_extensions_state(&mut self) {
         if let Ok(entries) = self.extensions_ui.registry.list(&self.storage) {
