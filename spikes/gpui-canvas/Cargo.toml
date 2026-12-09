@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "poc-gpui-canvas"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+# Pinned to the exact same version as the root SAME workspace Cargo.lock
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11", "font-kit"] }
+# Trimmed wasmtime profile recommended by t2 (docs/extensions/poc-wasm-runtime.md)
+wasmtime = { version = "51.0.1", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+    "anyhow",
+    "wat",
+] }
+
+# Match root workspace dev optimization so GPUI renders at full frame rate in dev builds too
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false

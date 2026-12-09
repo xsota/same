@@ -1,0 +1,16 @@
+package same:extension@0.1.0;
+
+interface host {
+    log: func(msg: string) -> result<_, string>;
+    read-kv: func(key: string) -> result<string, string>;
+    notify: func(title: string) -> result<_, string>;
+}
+
+world extension {
+    import host;
+
+    export run-demo: func() -> result<string, string>;
+    export infinite-loop: func();
+    export oom-grow: func(pages: u32) -> s32;
+    export trap-unreachable: func();
+}
