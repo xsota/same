@@ -1,31 +1,32 @@
 # SAME Extension System — Phase 0 設計書
 
 - **対象バージョン基準**: SAME `v0.17.0` (`aa79f75`)
-- **ステータス**: Phase 0 設計（`t5` レビュー・`t2`/`t3` PoC 結果反映済み・チェックポイント承認用）
+- **ステータス**: Phase 0 設計承認済み（2026-12-08）・Phase 1 最小スライス実装完了（As-built 記録済み）
 - **適用スコープ**: 本 Quest は **Phase 0（設計・PoC）+ Phase 1（最小スライス実装）** まで。Phase 2 以降は後続 Quest で段階実施する。
 - **基本原則**: ローカルファースト・テレメトリなし・アカウント不要・Windows/macOS/Linux 対応・`t(lang, ja, en)` i18n・WCAG AA・**Human in Control** 厳守。
 
 ---
 
-## ユーザーレビュー向け決定事項（Decisions for User Review）
+## ユーザーレビュー向け決定事項（Decisions for User Review — **解決済み / Resolved 2026-12-08**）
 
-Phase 1 実装（`t6`〜`t9`）へ進む前に、以下の設計判断についてチェックポイントで確認・合意をいただきたい。
+> **決定済み（2026-12-08 ユーザー承認）**: 以下の 4 項目はすべてチェックポイントにてユーザー合意・確定済みであり、Phase 1 実装（`t6`〜`t11`）へ反映されている。
 
-1. **`same.quest` 無効化中の Quest 紐付きセッション（`sessions.quest_id IS NOT NULL`）の UX（Fail-Closed 方針下の選択）**
+1. **`same.quest` 無効化中の Quest 紐付きセッション（`sessions.quest_id IS NOT NULL`）の UX（Fail-Closed 方針下の選択） — 【決定: 案 A 採用】**
    - **前提（変更不可の安全原則）**: `same.quest` 無効化中は、Quest コンテキスト（Party Leader スキル、Quest スナップショット、`[Quest: ...]` プレフィックス、`PromptMcpContext` の Quest フィールド）を**一切注入しない**。同時に、旧 Leader / Quest 紐付きセッションが拡張無効化によって書き込み権限を獲得してしまう権限昇格を防ぐため、**Read Only 強制も解除しない（Fail-Closed）**。
-   - **案 A（推奨・本設計書 §3.3(2) で採用）**: **Read Only（`ApprovalMode::Plan`, `read_only = true`, `allow_quest_planning_mutations = false`）のままプロンプト送信を許可**し、チャット上部に「このセッションは無効化中の `same.quest` に紐付いているため Read Only で動作します（Quest ツール無効）」の非ブロッキング通知バナーを表示する。既存履歴の参照や読み取り専用の質問継続を妨げず、かつ安全境界を維持できる。
-   - **案 B（代替案）**: 履歴の閲覧のみ許可し、入力コンポーザーをロックして「`same.quest` を再有効化するか新規チャットを開始してください」の通知バナーを表示する。
-2. **将来の Sandboxed Extension ランタイム選定（Phase 4 向け、`docs/extensions/poc-wasm-runtime.md` on `quest/ext-t2-wasm-poc` の実測結果）**
-   - **`wasmtime 51.0.1`（trimmed features, Component Model + WIT）— 推奨**: 型付き WIT 契約による多言語対応、**epoch interruption（wall-clock タイムアウト）+ fuel** の二重制御、Cranelift JIT によるゲーム等への十分な実行性能が強み。トレードオフは stripped バイナリ **+14.50 MiB**・クリーンリリースビルド **+134.5s**（Phase 4 で独立 crate 化しインクリメンタルビルドへの影響を隔離する前提）。
-   - **`wasmi 2.0.5`（Core WASM インタプリタ）— フォールバック候補**: stripped バイナリ **+2.31 MiB**・クリーンリリースビルド **+17.3s**・純 Rust で軽量だが、WIT/Component Model 非対応かつ fuel のみ（wall-clock epoch 中断なし）。バイナリ増加を `< +3 MiB` に厳格制限したい場合に選択する。
-3. **将来の Sandboxed Extension UI サーフェス選定（Phase 4 向け、`docs/extensions/poc-gpui-canvas.md` on `quest/ext-t3-gpui-canvas` の実測結果）**
-   - **二層ネイティブ GPUI モデル — 推奨**:
+   - **採用案 — 案 A（実装済み）**: **Read Only（`ApprovalMode::Plan`, `read_only = true`, `allow_quest_planning_mutations = false`）のままプロンプト送信を許可**し、チャット上部に「このセッションは無効化中の `same.quest` に紐付いているため Read Only で動作します（ファイル変更・Quest ツール無効）」の非ブロッキング通知バナーを表示する（あわせて Settings → Extensions への遷移ボタンを配置）。既存履歴の参照や読み取り専用の質問継続を妨げず、かつ安全境界を維持できる。
+   - **不採用 — 案 B**: 入力コンポーザーを完全ロックする案は見送り。
+2. **将来の Sandboxed Extension ランタイム選定（Phase 4 向け、`docs/extensions/poc-wasm-runtime.md` の実測結果） — 【決定: `wasmtime` trimmed + Component Model / WIT 採用】**
+   - **採用方針 — `wasmtime`（trimmed features, Component Model + WIT）**: 型付き WIT 契約による多言語対応、**epoch interruption（wall-clock タイムアウト）+ fuel** の二重制御、Cranelift JIT によるゲーム等への十分な実行性能を採用。PoC 実測（`wasmtime 51.0.1`）のトレードオフである stripped バイナリ **+14.50 MiB**・クリーンリリースビルド **+134.5s** は Phase 4 で独立 crate 化してインクリメンタルビルドへの影響を隔離する。
+   - **不採用（フォールバック位置づけ） — `wasmi 2.0.5`（Core WASM インタプリタ）**: 軽量（+2.31 MiB / +17.3s）だが WIT/Component Model 非対応かつ wall-clock epoch 中断なしのため第一候補から除外。
+3. **将来の Sandboxed Extension UI サーフェス選定（Phase 4 向け、`docs/extensions/poc-gpui-canvas.md` の実測結果） — 【決定: 二層ネイティブ GPUI 採用、Embedded WebView 不採用】**
+   - **採用方針 — 二層ネイティブ GPUI モデル**:
      - **デフォルト（標準パネル・設定・ダッシュボード・フォーム等）**: **Declarative UI Tree（`WASM → gpui-component`）**。SAME のテーマ・フォント・`t(lang, ja, en)`・WCAG AA・キーボード操作を自動継承し、イベント駆動でアイドル時 CPU `0%`。
      - **2D 描画・ゲーム・カスタム可視化向け**: **Batched GPUI `canvas` 描画コマンド**（パックドバイナリ `list<u8>`）。実測 WASM コストは `2.64 µs/frame`（headless）/ `15.8 µs/frame`（60 FPS 実機ループ、`~0.10%` CPU）で、非アクティブ 2 FPS・非表示 0 FPS（`0.00%` CPU）へ確実にスロットリング可能。
-   - **Embedded WebView（`wry` / WebView2 / WebKitGTK）— 不採用**: 3OS 固有ランタイム依存と GPUI ウィンドウ埋め込み/z-order 問題（特に Wayland/WebKitGTK）、ブラウザエンジン起因のメモリ増・サンドボックス攻撃面拡大、テーマ・フォーカス/a11y 分断のため採用しない。
-4. **Phase 1 実装スコープ・永続化方針の確認**
+   - **不採用確定 — Embedded WebView（`wry` / WebView2 / WebKitGTK）**: 3OS 固有ランタイム依存と GPUI ウィンドウ埋め込み/z-order 問題（特に Wayland/WebKitGTK）、ブラウザエンジン起因のメモリ増・サンドボックス攻撃面拡大、テーマ・フォーカス/a11y 分断のため不採用。
+4. **Phase 1 実装スコープ・永続化方針の確認 — 【決定: 承認済み】**
+   - Phase 1 の最小スライス範囲（「拡張点が先、crate 分離は後」、`same.quest` コードを既存 crate に残したまま登録口と有効/無効ゲートを通す）を承認。
    - Extension 有効状態の単一の真実の源（SoT）は SQLite `extensions` テーブル（`user_version` 7→8）とし、`same mcp serve` も `list_tools()` および毎回の `quest_*`/`party_*`/`task_*` `call_native_tool()` 呼び出し時にライブ DB 状態を参照して非公開・拒否する（`config.toml` には持たない）。
-   - Phase 1 の TOML マニフェストパーサーは同梱 `same.quest` 記述子用の単一・最小構造体 `ExtensionDescriptor`（`id` / `name.{ja,en}` / `description.{ja,en}` / `version` / `kind` / `official` / `default_enabled`）に限定し、Phase 4+ の `[runtime]` / `[capabilities]` 等は後続 Phase へ延期する。
+   - Phase 1 の TOML マニフェストパーサーは同梱 `same.quest` 記述子用の単一・最小構造体 `ExtensionDescriptor` に限定し、Phase 4+ の `[runtime]` / `[capabilities]` 等は後続 Phase へ延期する。
    - GUI 実機確認はユーザー側で隔離した `XDG_DATA_HOME` / `XDG_CONFIG_HOME` 上にて実施する（本番 `same.db` には触れない）。
 
 ---
@@ -516,3 +517,47 @@ event_hooks = ["quest_runtime_hooks"]
 | **Phase 3** | Event Gateway & Storage Namespace | `SameEvent` のうち外部公開可能なイベントをサニタイズ・トピック化し、購読フィルタ・レート制限を備えた Event Gateway を導入。Extension 単位の隔離ストレージ（専用 SQLite ファイルまたはプレフィックス付き KV）を実装。 | Native Extension が Kernel 内部構造体へ直接アクセスせず、Event Gateway と Storage API のみで動作。 |
 | **Phase 4** | Sandboxed Extension Runtime (WASM) | Phase 0 PoC（`t2`/`t3`）の結論を踏まえ、Wasmtime Component Model + WIT ベースのホストランタイム（独立 crate）および**二層ネイティブ GPUI UI サーフェス**（Declarative UI `WASM → gpui-component` + `ContentMask` 制約付き Batched GPUI `canvas`、WebView 不採用）を実装。専用バックグラウンドワーカー＋ダブルバッファリング、3 段階フレームスロットリング、Manifest ローダー、Capability 承認 UI、fuel/epoch/メモリ/WIT ペイロード上限、`Faulted` 隔離を導入。 | 本体再ビルドなしでローカル `.wasm` Extension をロード・有効化・無効化・アンインストール可能。 |
 | **Phase 5** | 第三者事例（ゲーム等）・SDK/CLI・ローカル配布 | サンプル Sandboxed Extension（例: 休憩用ローカルミニゲーム、カスタムワークスペースパネル）の実装で API の実用性を検証。Extension 作成用テンプレート/CLI と、ローカルファイル/Git リリースからの手動導入フロー（テレメトリなし・アカウント不要）を整備。 | コミュニティ開発者がドキュメントとテンプレートのみで新規 Extension を作成・導入可能。 |
+
+---
+
+## 7. Phase 1 実装結果 / As-built
+
+2026-12-08 のユーザー承認に基づき、Phase 1 最小スライスをブランチ `quest/ext-t9-integ` に統合・実装した。
+
+### 7.1 実装コミット一覧
+
+| タスク | コミット | 主な実装内容 |
+| --- | --- | --- |
+| `t6` | `e642f1f` | `same-core::extensions`（`ExtensionId`、`ExtensionDescriptor`/TOML パーサー、`ExtensionRegistry`）、SQLite `user_version` v7→v8（`extensions` / `extension_migrations`）、`SameEvent::ExtensionStateChanged`、`Storage::pause_all_active_quest_runs_for_disable()`（`DisableQuestRunsReport`）、`Storage::apply_retention(..., include_quests)` ゲート、統合テスト追加 |
+| `t7` | `ee07bf0` | `PromptMcpContext` / `McpScopeContext` / `NativeMcpPolicy` への `quest_extension_enabled` 追加、`McpScope::Quest` スキップ、`is_quest_native_tool_name()` トップレベルガード、`call_native_tool()` および `McpGatewayServer::list_tools()` のライブ SQLite `extensions` 検証（Fail-Closed）、E2E テスト追加 |
+| `t8` | `f3b93da` | `Settings → Extensions` 画面（`app/extensions.rs`）、Human-in-Control 無効化確認ダイアログ、アトミック無効化/再有効化ライフサイクル、`nav` / `quest` ストリップ / `quest_board` / `global_inbox` / `command_palette` / `handle_same_event` / `send_prompt`（Fail-Closed Read Only + 通知バナー）/ `retention` / 無音 startup recovery の各ゲート実装 |
+| `t9` | `09c6590` | `same-app` のプロンプト/ランタイム配信 5 箇所へ Fail-Closed のライブ SQLite チェック（`quest_extension_enabled_from_storage()`）を配線し、無効化/再有効化・ストラディングゼロ・データ非削除・MCP ライブ DB 遮断の統合テストを拡充 |
+| `t11` | `6c6f218` | 設計/PoC/3OS CI ブランチ（`195eb2c`, `653cbdc`, `b50b2bd`）統合および `t10` レビュー指摘 3 点の修正: (1) Windows MCP テストの `temp_dir` 化 (`same-agent/src/mcp.rs`)、(2) バックグラウンド retention の Fail-Closed 化（`.unwrap_or(false)` in `app/retention.rs`）、(3) 全ワークスペース横断の稼働中 Quest/Task カウント `Storage::count_active_quest_runs_and_tasks()` とマルチワークスペーステスト追加 |
+
+### 7.2 ユーザー決定事項の記録（2026-12-08）
+
+冒頭「ユーザーレビュー向け決定事項」の 4 項目は 2026-12-08 に以下の通り確定した:
+
+1. **決定 1 = 案 A**: `same.quest` 無効化中の Quest 紐付きセッションは Fail-Closed Read Only（`ApprovalMode::Plan`, `read_only = true`, `allow_quest_planning_mutations = false`）のまま送信を許可し、非ブロッキング通知バナーを表示する（Quest コンテキスト/ツールは一切注入しない）。
+2. **決定 2 = `wasmtime`（trimmed features）+ Component Model / WIT**: Phase 4 以降の Sandboxed Extension ランタイムとして選定。
+3. **決定 3 = 二層ネイティブ GPUI（WebView 不採用）**: Phase 4 以降の Sandboxed Extension UI サーフェスとして Declarative UI（`WASM → gpui-component`）+ `ContentMask` 制約付き Batched GPUI `canvas` を採用し、Embedded WebView は不採用。
+4. **決定 4 = Phase 1 スコープおよび SQLite SoT 承認**: 「拡張点が先、crate 分離は後」の Phase 1 最小スライス、および SQLite `extensions` テーブル（`user_version` v8）を単一の真実の源（SoT）とする方針を承認。
+
+### 7.3 Phase 0 設計からの差分・補足（Deviations & Refinements）
+
+Phase 1 実装では基本設計をすべて満たしつつ、安全性・一貫性向上のため以下の細部を拡充・調整した:
+
+1. **`ExtensionId` バリデーション済み newtype の導入（§3.2(a) からの強化）**:
+   - 設計案では `ExtensionDescriptor.id: String` としていたが、実装（`crates/same-core/src/extensions.rs`）では §5.1 の構文・長さ・予約名前空間ルールをデシリアライズ時から強制する `ExtensionId(String)` を導入し、`ExtensionDescriptor::validate()` で `official` フラグと `same.*` 名前空間の整合性も検証している。
+2. **`SameEvent::ExtensionStateChanged` と `set_enabled` シグネチャ（§3.2(a) からの拡張）**:
+   - `ExtensionRegistry::set_enabled(&self, storage: &Storage, events: Option<&EventBus>, id: &str, enabled: bool)` は任意の `EventBus` を受け取り、`SameEvent::ExtensionStateChanged { extension_id, enabled }` を発行して UI キャッシュ（`refresh_extensions_state()`）と同期する。
+3. **Storage ヘルパーの追加（`get_extension_enabled` / `count_active_quest_runs_and_tasks` / `DisableQuestRunsReport`）**:
+   - `Storage::is_extension_enabled()` は行未存在時に Fail-Closed（`false`）を返し、レジストリ側フォールバック用に `Storage::get_extension_enabled() -> Result<Option<bool>>` を分離した。
+   - `Storage::count_active_quest_runs_and_tasks()`（`t11` で追加）により、無効化確認ダイアログが `pause_all_active_quest_runs_for_disable()` と完全一致する全ワークスペース横断の稼働中 Run/Task 件数を表示する。
+   - `pause_all_active_quest_runs_for_disable()` は `recover_interrupted_runs_detailed()` と共通の `pause_active_quest_runs_tx()` ヘルパーを共有し、一時停止した各 Run へ `LeaderEventKind::RunInterrupted` 監査イベントを記録したうえで `DisableQuestRunsReport` を返す。
+4. **プロンプト・ランタイム配信および Retention における Fail-Closed SQLite 直接参照（`t9` / `t11` 強化）**:
+   - `same-app` の UI 描画は高速キャッシュ `is_quest_enabled()` を用いる一方、セキュリティ境界となる `send_prompt`・ランタイム配信 4 箇所（`quest_extension_enabled_from_storage()`）およびバックグラウンド retention（`app/retention.rs`）は SQLite `extensions` を直接参照し、DB 読取エラー時は Fail-Closed（`false`）とする。
+5. **非同期 Leader Triage 完了の安全処理と UI 細部**:
+   - `same.quest` 無効化後に遅延到着した `UiAsyncMsg::LeaderPermissionTriaged` は `on_leader_permission_triaged` を呼ばず `respond_permission(&request_id, None)` で安全に拒否/キャンセルする。
+   - 無効化確認ダイアログの確定ボタン文言は稼働中 Run 有無で動的切替（「一時停止して無効化」/「無効化する」）、無効化中の Quest 紐付きセッションバナーには `Settings → Extensions` への直接遷移ボタンを添えた。
+   - 同梱マニフェスト `BUNDLED_QUEST_MANIFEST_TOML` の `version` は `env!("CARGO_PKG_VERSION")` で本体バージョンと自動同期する。
