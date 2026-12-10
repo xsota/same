@@ -91,7 +91,7 @@ for spec in 16:16x16 32:16x16@2x 32:32x32 64:32x32@2x 128:128x128 \
             256:128x128@2x 256:256x256 512:256x256@2x 512:512x512 1024:512x512@2x; do
   px="${spec%%:*}"
   name="${spec#*:}"
-  src="$icon_dir/same-icon-$px.png"
+  src="$icon_dir/same-icon-macos-$px.png"
   [ -f "$src" ] || die "missing icon source: $src"
   cp "$src" "$iconset/icon_$name.png"
 done
@@ -107,7 +107,7 @@ types = [("icp4", 16), ("icp5", 32), ("icp6", 64), ("ic07", 128), ("ic08", 256),
          ("ic09", 512), ("ic10", 1024), ("ic11", 32), ("ic12", 64), ("ic13", 256), ("ic14", 512)]
 body = b""
 for t, px in types:
-    data = (src / f"same-icon-{px}.png").read_bytes()
+    data = (src / f"same-icon-macos-{px}.png").read_bytes()
     body += t.encode() + struct.pack(">I", len(data) + 8) + data
 out.write_bytes(b"icns" + struct.pack(">I", len(body) + 8) + body)
 PY

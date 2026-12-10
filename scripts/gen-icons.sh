@@ -2,6 +2,7 @@
 # Regenerates the raster icons in assets/brand from the SVG sources.
 #   same-icon.svg : app icon with its background tile (desktop / taskbar / favicon)
 #   shark-egg.svg : Shark Egg (mascot) alone on a transparent background (README, in-app)
+#   same-icon-macos.svg : the app icon on Apple's icon grid (SAME.app / .icns)
 # Needs ImageMagick (`convert`).
 set -euo pipefail
 cd "$(dirname "$0")/../assets/brand"
@@ -14,6 +15,9 @@ render() { # svg size out
 mkdir -p png
 for s in 16 24 32 48 64 128 256 512 1024; do
   render same-icon.svg "$s" "png/same-icon-$s.png"
+done
+for s in 16 32 64 128 256 512 1024; do
+  render same-icon-macos.svg "$s" "png/same-icon-macos-$s.png"
 done
 for s in 128 256 512; do
   render shark-egg.svg "$s" "png/shark-egg-$s.png"
