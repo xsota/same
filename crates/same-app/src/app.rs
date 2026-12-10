@@ -3935,12 +3935,16 @@ impl SameAppView {
             return;
         }
         let version = release.version.clone();
+        let lang = self.config.language;
         self.update_state = UpdateState::Downloading(release.clone());
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
-            let result = updater::download_and_install(&release)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let result = updater::download_and_install(&release).await.map_err(|e| {
+                match e.downcast_ref::<updater::BundleNotWritable>() {
+                    Some(reason) => bundle_not_writable_message(reason, lang),
+                    None => format!("{e:#}"),
+                }
+            });
             let _ = tx.send(UiAsyncMsg::UpdateInstalled { version, result });
         });
     }
@@ -8794,6 +8798,19 @@ fn settings_card(theme: &Theme) -> Div {
         .bg(theme.sidebar)
         .border_1()
         .border_color(theme.border)
+}
+
+/// Localized explanation of why SAME.app cannot update itself in place.
+fn bundle_not_writable_message(reason: &updater::BundleNotWritable, lang: Language) -> String {
+    use updater::BundleNotWritable as R;
+    match (reason, lang) {
+        (R::Translocated, Language::Ja) => "SAME が一時的な場所（App Translocation）から実行されています。SAME.app を「アプリケーション」フォルダへ移動し、そこから起動してからアップデートしてください".to_string(),
+        (R::Translocated, Language::En) => "SAME is running from a temporary location (App Translocation). Move SAME.app to the Applications folder, open it from there, then update again".to_string(),
+        (R::ReadOnlyVolume(p), Language::Ja) => format!("{} は読み取り専用のボリューム上にあります。SAME.app を「アプリケーション」フォルダへコピーしてからアップデートしてください", p.display()),
+        (R::ReadOnlyVolume(p), Language::En) => format!("{} is on a read-only volume. Copy SAME.app to the Applications folder and update from there", p.display()),
+        (R::PermissionDenied(p), Language::Ja) => format!("{} への書き込み権限がありません。最新の DMG から SAME.app を再インストールするか、書き込み可能なフォルダへ移動してください", p.display()),
+        (R::PermissionDenied(p), Language::En) => format!("No permission to write to {}. Reinstall SAME.app from the latest DMG, or move it to a folder you can write to", p.display()),
+    }
 }
 
 /// One labelled setting: text on the left, the control on the right.

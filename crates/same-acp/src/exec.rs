@@ -799,6 +799,207 @@ fn merge_unix_paths(inherited: &str, extra: &str) -> String {
     parts.join(":")
 }
 
+/// What [`import_login_shell_env`] changed (names only, never values).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportedShellEnv {
+    /// The shell the environment came from.
+    pub shell: String,
+    /// Whether PATH was extended.
+    pub path_updated: bool,
+    /// How many other variables were set or changed.
+    pub vars_set: usize,
+}
+
+/// Copies the environment of the user's login + interactive shell into this
+/// process, for GUI launches (Finder, Dock, Spotlight) that start with
+/// launchd's minimal environment. Every process SAME spawns afterwards (ACP
+/// agents, MCP servers, git, provider CLIs) then sees the same PATH and
+/// variables (API keys, proxies, version-manager setup) as in a terminal.
+///
+/// Blocking, bounded by `timeout`, and must run before any other thread is
+/// started (it modifies the process environment). Returns `None` when the
+/// shell could not be run or printed nothing usable; the environment is left
+/// untouched then. Values are never logged.
+pub fn import_login_shell_env(timeout: std::time::Duration) -> Option<ImportedShellEnv> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let shell = user_login_shell();
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let probe = format!("printf '\\n{ENV_MARKER}\\n'; env -0");
+    let mut cmd = std::process::Command::new(&shell);
+    cmd.args(["-l", "-i", "-c", &probe])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // Profiles that `cd` or read relative files should not depend on where
+    // the app was launched from (`/` under Finder).
+    if let Some(home) = &home {
+        cmd.current_dir(home);
+    }
+    let stdout = run_with_timeout(cmd, timeout)?;
+    let marker = format!("\n{ENV_MARKER}\n");
+    let pos = stdout
+        .windows(marker.len())
+        .position(|w| w == marker.as_bytes())?;
+    let vars = parse_env0(&stdout[pos + marker.len()..]);
+    let login_path = vars
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .filter(|p| !p.is_empty())?;
+
+    let mut imported = ImportedShellEnv {
+        shell: shell.clone(),
+        ..Default::default()
+    };
+    for (k, v) in vars {
+        if forwardable(&k) && std::env::var(&k).ok().as_ref() != Some(&v) {
+            std::env::set_var(&k, &v);
+            imported.vars_set += 1;
+        }
+    }
+    // The shell's order wins (as in a terminal); directories only launchd
+    // had are kept at the end.
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    let merged = merge_unix_paths(&login_path, &inherited);
+    if merged != inherited {
+        std::env::set_var("PATH", &merged);
+        imported.path_updated = true;
+    }
+    clear_path_cache();
+    Some(imported)
+}
+
+/// The user's login shell: `$SHELL` when it points at an existing file, else
+/// the account database entry, else the platform default.
+fn user_login_shell() -> String {
+    if let Some(shell) = std::env::var("SHELL")
+        .ok()
+        .filter(|s| Path::new(s).is_absolute() && Path::new(s).is_file())
+    {
+        return shell;
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    let from_db = if cfg!(target_os = "macos") && !user.is_empty() {
+        std::process::Command::new("/usr/bin/dscl")
+            .args([".", "-read", &format!("/Users/{user}"), "UserShell"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .strip_prefix("UserShell:")
+                    .map(|s| s.trim().to_string())
+            })
+    } else if !user.is_empty() {
+        std::process::Command::new("getent")
+            .args(["passwd", &user])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .rsplit(':')
+                    .next()
+                    .map(str::to_string)
+            })
+    } else {
+        None
+    };
+    from_db
+        .filter(|s| Path::new(s).is_absolute() && Path::new(s).is_file())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }
+        })
+}
+
+/// Runs `cmd` and returns its stdout, or `None` on spawn failure or when it
+/// does not finish within `timeout` (it is killed then). A background job
+/// started by a profile (an agent, a `&` command) can keep the pipe open
+/// after the shell exits, so once the shell has exited, whatever it wrote is
+/// returned after a short grace period instead of waiting for EOF.
+fn run_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+    const EXIT_GRACE: Duration = Duration::from_millis(300);
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.spawn().ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    // Read on a helper thread so a chatty profile cannot fill the pipe and
+    // block the shell while we wait. The thread is abandoned if a background
+    // job keeps the pipe open.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut output = Vec::new();
+    let mut eof = false;
+    let mut exited_at: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if !eof {
+            match rx.recv_timeout(Duration::from_millis(20).min(deadline - now)) {
+                Ok(chunk) => output.extend_from_slice(&chunk),
+                Err(RecvTimeoutError::Disconnected) => eof = true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if exited_at.is_none() {
+            match child.try_wait() {
+                Ok(Some(_)) => exited_at = Some(Instant::now()),
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        if let Some(at) = exited_at {
+            if eof || at.elapsed() >= EXIT_GRACE {
+                // Pick up anything already delivered by the reader.
+                while let Ok(chunk) = rx.try_recv() {
+                    output.extend_from_slice(&chunk);
+                }
+                return Some(output);
+            }
+        }
+    }
+}
+
 fn host_path_cache() -> &'static Mutex<Option<Option<String>>> {
     static CACHE: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
@@ -1207,5 +1408,45 @@ mod tests {
         assert!(std::fs::read_to_string(&out)
             .unwrap()
             .contains("ok from powershell"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_returns_output_or_gives_up() {
+        let mut ok = std::process::Command::new("sh");
+        ok.args(["-c", "printf hello"]).stdout(Stdio::piped());
+        assert_eq!(
+            run_with_timeout(ok, std::time::Duration::from_secs(10)).as_deref(),
+            Some(&b"hello"[..])
+        );
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 30"]).stdout(Stdio::piped());
+        let started = std::time::Instant::now();
+        assert_eq!(
+            run_with_timeout(slow, std::time::Duration::from_millis(200)),
+            None
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+        // The shell exits but a background job keeps stdout open: what the
+        // shell wrote is still returned, without waiting for the timeout.
+        let mut lingering = std::process::Command::new("sh");
+        lingering
+            .args(["-c", "sleep 30 & printf hi"])
+            .stdout(Stdio::piped());
+        let started = std::time::Instant::now();
+        assert_eq!(
+            run_with_timeout(lingering, std::time::Duration::from_secs(20)).as_deref(),
+            Some(&b"hi"[..])
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_is_an_existing_absolute_path() {
+        let shell = user_login_shell();
+        assert!(Path::new(&shell).is_absolute(), "{shell}");
+        assert!(Path::new(&shell).is_file(), "{shell}");
     }
 }

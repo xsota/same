@@ -166,6 +166,41 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 Pre-built binaries are available on [GitHub Releases](https://github.com/xsota/same/releases/latest) for Windows (`x86_64`), macOS (`aarch64` / `x86_64`), and Linux (`x86_64`, built on Ubuntu 24.04 LTS / requires glibc 2.39+).
 
+### macOS
+
+SAME for macOS ships as an app bundle (`SAME.app`).
+
+1. **Pick your architecture.** Open the **Apple menu → About This Mac**. If **Chip** says *Apple M…*, download `same-macos-aarch64.dmg`. If it says **Processor** … *Intel*, download `same-macos-x86_64.dmg`.
+2. **Install.** Open the DMG and drag **SAME** onto the **Applications** folder. Then launch it from Finder, Launchpad, Spotlight or the Dock.
+3. **Gatekeeper.** SAME is not yet signed with an Apple Developer ID or notarized, so the first launch is blocked with a warning that SAME "cannot be opened", "could not be verified" or "is damaged and can't be opened".
+   - **Option 1:** Open **System Settings → Privacy & Security**, scroll to the message about SAME, click **Open Anyway**, and confirm.
+   - **Option 2:** In Terminal, run `xattr -dr com.apple.quarantine /Applications/SAME.app` once. Use this one if macOS says the app "is damaged"; that message is also caused by the download quarantine flag.
+   - You can check the download against `SHA256SUMS.txt` from the same release with `shasum -a 256 same-macos-*.dmg`.
+
+**Agents and the environment.** When SAME starts from Finder, it reads the environment of your login shell (`$SHELL -l -i`): `PATH` (Homebrew, npm, volta / nvm / asdf / mise …) and exported variables. ACP agents, provider CLIs and MCP servers therefore see the same setup as in Terminal. Variable values are never written to the logs. To skip this step, set `SAME_SKIP_LOGIN_SHELL_ENV=1`.
+
+**Command line.** The executable inside the bundle is the same `same` CLI, for example:
+
+```bash
+/Applications/SAME.app/Contents/MacOS/same --version
+/Applications/SAME.app/Contents/MacOS/same mcp serve --profile <profile-id>
+# Optional: put it on your PATH
+ln -s /Applications/SAME.app/Contents/MacOS/same /usr/local/bin/same
+```
+
+**Updates.** Use **Settings → About → Check for updates**. SAME downloads `same-macos-<arch>.app.zip`, verifies its SHA-256 against `SHA256SUMS.txt`, and checks the new app (bundle ID, version, and that it runs on this Mac). Only then does it replace `SAME.app` as a whole, putting the previous app back if anything fails, and relaunch. SAME.app must be in a folder you can write to, such as `/Applications`. Running it straight from the DMG or from Downloads (App Translocation) shows an error explaining how to move it.
+
+**Moving from the standalone binary (0.18.0 and earlier).** Earlier releases shipped a bare `same` binary, which cannot update itself to SAME.app. Quit it, delete the old `same` binary, and install SAME.app from the DMG as above. Settings, the database and session history live in `~/Library/Application Support/rip.shark.same/` and carry over as they are. Updating or reinstalling SAME.app never touches that folder.
+
+**Building the bundle locally.**
+
+```bash
+cargo build --release --target aarch64-apple-darwin --bin same
+scripts/package-macos.sh --target aarch64-apple-darwin   # writes dist/same-macos-aarch64.{dmg,app.zip}
+```
+
+The script signs ad-hoc by default. Set `MACOS_SIGN_IDENTITY` to a Developer ID identity in your keychain to sign with the hardened runtime, which notarization requires.
+
 ```bash
 # Build and run SAME (optionally pass a project directory to open immediately)
 cargo run -p same-app -- /path/to/your/project

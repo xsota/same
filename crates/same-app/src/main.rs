@@ -38,11 +38,15 @@ fn main() {
         )
         .init();
 
-    let first_arg = args.get(1).cloned();
+    // Older macOS versions pass a process serial number (`-psn_0_12345`)
+    // to apps opened from Finder; it is not a project path.
+    let first_arg = args.get(1).cloned().filter(|a| !a.starts_with("-psn_"));
     if matches!(first_arg.as_deref(), Some("--version" | "-V")) {
         println!("same {}", updater::display_version());
         return;
     }
+    #[cfg(target_os = "macos")]
+    prepare_gui_launch_environment();
     let initial_dir = first_arg.map(PathBuf::from);
 
     gpui_platform::application()
@@ -82,6 +86,48 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+/// Makes a launch from Finder, the Dock, Spotlight or Launchpad behave like
+/// one from a terminal. launchd starts GUI apps with a minimal environment
+/// (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`) in `/`, so CLIs installed with
+/// Homebrew, npm or version managers, and variables exported in shell
+/// profiles, would be missing for agents and MCP servers.
+///
+/// Runs before any other thread exists, since it changes the process
+/// environment. A failure only logs a warning; the app still starts.
+#[cfg(target_os = "macos")]
+fn prepare_gui_launch_environment() {
+    use std::io::IsTerminal;
+
+    // Launched from a terminal: the environment is already the user's.
+    let from_terminal = std::io::stdin().is_terminal() || std::io::stdout().is_terminal();
+    let opted_out = std::env::var_os("SAME_SKIP_LOGIN_SHELL_ENV").is_some();
+    if !from_terminal && !opted_out {
+        match same_agent::exec::import_login_shell_env(std::time::Duration::from_secs(10)) {
+            // Names and counts only: values may hold secrets.
+            Some(env) => tracing::info!(
+                shell = %env.shell,
+                path_updated = env.path_updated,
+                vars_set = env.vars_set,
+                "Imported login shell environment"
+            ),
+            None => tracing::warn!(
+                "Could not read the login shell environment; agents may not find CLIs installed outside the system PATH"
+            ),
+        }
+    }
+
+    // Finder starts apps in `/`; fall back to the home folder for anything
+    // that defaults to the working directory.
+    let cwd_is_root = std::env::current_dir()
+        .map(|d| d.parent().is_none())
+        .unwrap_or(true);
+    if cwd_is_root {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let _ = std::env::set_current_dir(home);
+        }
+    }
 }
 
 fn run_mcp_serve_cli(args: &[String]) -> anyhow::Result<()> {
