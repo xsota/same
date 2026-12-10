@@ -32,14 +32,14 @@ jobs:
             archive: zip
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset_name: same-macos-aarch64.tar.gz
+            asset_name: same-macos-aarch64
             bin_name: same
-            archive: tar.gz
+            archive: app
           - os: macos-latest
             target: x86_64-apple-darwin
-            asset_name: same-macos-x86_64.tar.gz
+            asset_name: same-macos-x86_64
             bin_name: same
-            archive: tar.gz
+            archive: app
 
     steps:
       - name: Checkout
@@ -121,11 +121,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -DestinationPath "dist/${{ matrix.asset_name }}" -Force
 
+      - name: Package (macOS app bundle, DMG, app.zip)
+        if: matrix.archive == 'app'
+        shell: bash
+        env:
+          # Optional: a Developer ID identity imported into the keychain by an
+          # earlier step. Unset means ad-hoc signing.
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          scripts/package-macos.sh \
+            --target "${{ matrix.target }}" \
+            --bin "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" \
+            --out dist
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}*
           if-no-files-found: error
 
   release:
@@ -139,6 +152,29 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Verify release assets
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            same-linux-x86_64.tar.gz
+            same-windows-x86_64.zip
+            same-macos-aarch64.dmg
+            same-macos-aarch64.app.zip
+            same-macos-x86_64.dmg
+            same-macos-x86_64.app.zip
+          )
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "Missing or empty release asset: $f" >&2
+              missing=1
+            fi
+          done
+          ls -l
+          exit "$missing"
 
       - name: Generate SHA256SUMS
         working-directory: dist
