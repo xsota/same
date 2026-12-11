@@ -37,21 +37,25 @@ pub(super) enum QuestPermissionCacheDecision {
 }
 
 /// Builds a lossless signature for a Party Member permission request so per-run,
-/// per-session deduplication only matches identical operations (including exact
-/// whitespace and any file diff). Returns `None` when no concrete operation detail
-/// or diff is available.
+/// per-session, per-attempt deduplication only matches identical operations
+/// (preserving exact whitespace in detail and diff). Returns `None` when concrete
+/// operation data is missing (e.g. empty detail/diff, or a file-edit request whose
+/// diff payload is unavailable).
 pub(super) fn quest_permission_signature(
     title: &str,
     detail: &str,
     diff: Option<&str>,
 ) -> Option<String> {
     let t = title.trim();
-    let d = detail.trim();
-    let df = diff.map(str::trim).filter(|s| !s.is_empty());
-    if d.is_empty() && df.is_none() {
+    let has_detail = !detail.trim().is_empty();
+    let has_diff = diff.is_some_and(|d| !d.trim().is_empty());
+    if !has_detail && !has_diff {
         return None;
     }
-    Some(format!("{t}\0{d}\0{}", df.unwrap_or("")))
+    if (t == "Edit files" || t.starts_with("Edit ")) && !has_diff {
+        return None;
+    }
+    Some(format!("{t}\0{detail}\0{}", diff.unwrap_or("")))
 }
 
 pub(super) struct QuestUiState {
@@ -632,30 +636,14 @@ impl SameAppView {
                     let _ = self.storage.set_session_effort(&sess.id, effort.as_deref());
                     sess.effort = effort;
                 }
-                let leader_workdir_path = inherited_workdir
-                    .as_ref()
-                    .filter(|w| !w.path.is_empty())
-                    .map(|w| w.path.clone())
-                    .or_else(|| {
-                        // The Quest's root: the project folder, or for
-                        // "No project" the Quest's own scratch folder (shared
-                        // with its Party Members), recorded so the leader
-                        // keeps it even if the Quest is later deleted.
-                        self.project_by_id(pid).map(|p| {
-                            let dir = Self::quest_root_dir(&p, &quest.id);
-                            same_core::paths::simplify_path(&dir.to_string_lossy())
-                        })
-                    });
-                if let Some(wd_path) = leader_workdir_path {
-                    let branch = inherited_workdir
-                        .as_ref()
-                        .and_then(|w| w.branch_name.clone())
+                if let Some(inherited) = inherited_workdir.as_ref().filter(|w| !w.path.is_empty()) {
+                    let wd_path = inherited.path.clone();
+                    let branch = inherited
+                        .branch_name
+                        .clone()
                         .or_else(|| self.cached_branch_for_path(std::path::Path::new(&wd_path)))
                         .or_else(|| same_core::current_branch(std::path::Path::new(&wd_path)));
-                    let base_branch = inherited_workdir
-                        .as_ref()
-                        .and_then(|w| w.base_branch.clone())
-                        .or_else(|| branch.clone());
+                    let base_branch = inherited.base_branch.clone().or_else(|| branch.clone());
                     let sw = same_core::SessionWorkdir {
                         session_id: sess.id.clone(),
                         mode: same_core::WorkdirMode::Shared,
@@ -667,6 +655,24 @@ impl SameAppView {
                     };
                     let _ = self.storage.upsert_session_workdir(&sw);
                     self.session_workdirs.insert(sess.id.clone(), sw);
+                } else if let Some(project) = self.project_by_id(pid) {
+                    if project.scratch {
+                        let dir = Self::quest_root_dir(&project, &quest.id);
+                        let wd_path = same_core::paths::simplify_path(&dir.to_string_lossy());
+                        let sw = same_core::SessionWorkdir {
+                            session_id: sess.id.clone(),
+                            mode: same_core::WorkdirMode::Shared,
+                            path: wd_path,
+                            base_branch: None,
+                            branch_name: None,
+                            is_worktree: false,
+                            created_at: chrono::Utc::now(),
+                        };
+                        let _ = self.storage.upsert_session_workdir(&sw);
+                        self.session_workdirs.insert(sess.id.clone(), sw);
+                    } else {
+                        self.apply_default_workdir_mode(&sess.id, &project, Some(&quest.id));
+                    }
                 }
                 if let Err(err) = self
                     .storage
@@ -2378,11 +2384,21 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.is_some());
 
-        // Distinguishes different patches on the same file.
+        // Distinguishes different patches on the same file, including leading/trailing whitespace.
         let edit_a = quest_permission_signature("Edit a.rs", "", Some("+foo"));
-        let edit_b = quest_permission_signature("Edit a.rs", "", Some("+bar"));
+        let edit_b = quest_permission_signature("Edit a.rs", "", Some("+foo "));
         assert_ne!(edit_a, edit_b);
         assert!(edit_a.is_some());
+
+        // Skips caching incomplete file-edit requests that lack a diff payload.
+        assert_eq!(
+            quest_permission_signature("Edit files", "Grant write access", None),
+            None
+        );
+        assert_eq!(
+            quest_permission_signature("Edit a.rs", "Apply patch", Some("   ")),
+            None
+        );
     }
 
     fn sample_run(status: QuestRunStatus) -> QuestRun {

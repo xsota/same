@@ -3165,6 +3165,17 @@ impl SameAppView {
             .list_quest_questions(&quest.id, &project.id)
             .unwrap_or_default();
         let persisted_leader_wd = self.storage.get_session_workdir(&leader_sid).ok().flatten();
+        if self.session_has_unresolved_isolation(&leader_sid) {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    self.config.language,
+                    "Party Leader の Worktree 作成が未完了のため送信を保留しています。Leader セッションのヘッダーから再作成するか「共有 (Shared)」を選択してください。",
+                    "Party Leader worktree isolation is unresolved; retry worktree creation or explicitly choose Shared in the Leader session header.",
+                ),
+            );
+            return false;
+        }
         let leader_mode = leader_session
             .approval_mode
             .unwrap_or(self.config.default_approval_mode);
@@ -3414,6 +3425,13 @@ impl SameAppView {
         // project switches cannot point to the wrong checkout, respecting the Leader's
         // configured approval mode.
         let persisted_leader_wd = self.storage.get_session_workdir(&leader_sid).ok().flatten();
+        if self.session_has_unresolved_isolation(&leader_sid) {
+            self.logs.push(format!(
+                "[quest-runtime] skipping leader event delivery for quest '{}': Leader worktree isolation is unresolved",
+                quest.id
+            ));
+            return;
+        }
         let leader_mode = leader_session
             .approval_mode
             .unwrap_or(self.config.default_approval_mode);
