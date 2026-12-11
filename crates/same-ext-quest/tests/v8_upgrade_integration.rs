@@ -505,3 +505,54 @@ fn rolled_back_quest_delete_detaches_sessions_via_trigger() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn production_v10_migration_failure_rolls_back_and_preserves_data() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let conn = fixture.connect()?;
+    // Advance fixture to v9 and inject a dangling FK row (with foreign_keys OFF) so
+    // the production migrate_session_groups path executes the full sessions rebuild
+    // and then fails at its final PRAGMA foreign_key_check inside the transaction.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.execute_batch(
+        "UPDATE sessions SET approval_mode = 'plan' WHERE id = 'member';
+         UPDATE party_members SET approval_mode = 'plan' WHERE id = 'dev';
+         UPDATE session_workdirs SET mode = 'shared' WHERE session_id = 'member';
+         INSERT INTO messages (id, session_id, role, content, created_at)
+         VALUES ('broken-msg', 'missing-session', 'user', 'trigger fk failure', '2026-01-01');
+         PRAGMA user_version = 9;",
+    )?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    let expected = snapshot(&conn, false)?;
+    let counts = child_counts(&conn)?;
+    let indexes = session_indexes(&conn)?;
+    let fks_before: Vec<String> = conn
+        .prepare("SELECT \"table\" FROM pragma_foreign_key_list('sessions') ORDER BY \"table\"")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(fks_before, vec!["projects", "quests"]);
+    drop(conn);
+
+    let err = Storage::open_with(&fixture.path, same_ext_quest::storage_extensions())
+        .err()
+        .expect("production v10 migration should fail on foreign_key_check");
+    assert!(
+        format!("{err:#}").contains("Foreign key violation after rebuilding sessions"),
+        "unexpected error: {err:#}"
+    );
+
+    let conn = fixture.connect()?;
+    assert_eq!(user_version(&conn)?, 9);
+    assert!(!conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'sessions_new'")?
+        .exists([])?);
+    let fks_after: Vec<String> = conn
+        .prepare("SELECT \"table\" FROM pragma_foreign_key_list('sessions') ORDER BY \"table\"")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(fks_after, fks_before);
+    assert_eq!(session_indexes(&conn)?, indexes);
+    assert_eq!(child_counts(&conn)?, counts);
+    assert_preserved(expected, snapshot(&conn, false)?);
+    Ok(())
+}
