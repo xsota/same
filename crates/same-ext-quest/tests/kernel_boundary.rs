@@ -251,6 +251,62 @@ fn scan(source: &str, mut hit: impl FnMut(usize, &str, &str, bool)) {
     }
 }
 
+fn scan_sql(source: &str, mut hit: impl FnMut(usize, &str, &str, bool)) {
+    let mut offset = 0;
+    while offset < source.len() {
+        let rest = &source[offset..];
+        if rest.starts_with("--") {
+            offset += rest.find('\n').unwrap_or(rest.len());
+        } else if rest.starts_with("/*") {
+            offset += rest.find("*/").map_or(rest.len(), |end| end + 2);
+        } else if let Some(body) = rest.strip_prefix('\'') {
+            let start = offset + 1;
+            let bytes = body.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            let token = &body[..i];
+            if QUEST_TOOLS.contains(&token) && !forbidden(token) {
+                hit(start, token, token, true);
+            }
+            let mut index = 0;
+            while index < token.len() {
+                let sub = &token[index..];
+                let len = name_len(sub);
+                if len == 0 {
+                    index += sub.chars().next().unwrap().len_utf8();
+                    continue;
+                }
+                let name = &sub[..len];
+                if forbidden(name) {
+                    hit(start + index, name, token, true);
+                }
+                index += len;
+            }
+            offset += if i < bytes.len() { i + 2 } else { rest.len() };
+        } else {
+            let len = name_len(rest);
+            if len > 0 {
+                let name = &rest[..len];
+                if forbidden(name) {
+                    hit(offset, name, name, false);
+                }
+                offset += len;
+            } else {
+                offset += rest.chars().next().unwrap().len_utf8();
+            }
+        }
+    }
+}
+
 fn char_literal_len(source: &str) -> Option<usize> {
     let body = source.strip_prefix('\'')?;
     let first = body.chars().next()?;
@@ -287,8 +343,9 @@ fn scan_dir(
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
+            let is_sql = path.extension().is_some_and(|ext| ext == "sql");
             let source = fs::read_to_string(&path).unwrap();
-            scan(&source, |offset, symbol, token, literal| {
+            let mut on_hit = |offset: usize, symbol: &str, token: &str, literal: bool| {
                 let line_start = source[..offset].rfind('\n').map_or(0, |index| index + 1);
                 let line_end =
                     offset + source[offset..].find('\n').unwrap_or(source.len() - offset);
@@ -306,7 +363,12 @@ fn scan_dir(
                     println!("{name}:{line_number}: {symbol}");
                     *counts.entry(name.clone()).or_default() += 1;
                 }
-            });
+            };
+            if is_sql {
+                scan_sql(&source, &mut on_hit);
+            } else {
+                scan(&source, &mut on_hit);
+            }
         }
     }
 }
@@ -426,5 +488,26 @@ fn recognizes_symbols_and_literals_but_skips_rust_comments() {
             ("task_attempts", true),
             ("task_attempts", false),
         ]
+    );
+}
+
+#[test]
+fn recognizes_sql_literals_and_skips_sql_comments() {
+    let sql = "
+        -- Quest migration comment with task_attempts
+        /* party_member block comment */
+        SELECT 'task_get', 'request';
+        SELECT * FROM task_attempts;
+    ";
+    let mut hits = Vec::new();
+    scan_sql(sql, |offset, symbol, _, literal| {
+        assert!(sql[offset..].starts_with(symbol));
+        hits.push((symbol.to_owned(), literal));
+    });
+    assert_eq!(
+        hits.iter()
+            .map(|(name, lit)| (name.as_str(), *lit))
+            .collect::<Vec<_>>(),
+        [("task_get", true), ("task_attempts", false)]
     );
 }
