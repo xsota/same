@@ -606,17 +606,7 @@ impl SameAppView {
                 return None;
             }
         }
-        let supports_read_only = ws_providers
-            .iter()
-            .find(|p| p.id == provider_id)
-            .is_none_or(|p| same_agent::AgentManager::provider_capabilities(p).supports_read_only);
-        let initial_mode = if self.config.default_approval_mode == ApprovalMode::Plan
-            && !supports_read_only
-        {
-            ApprovalMode::Ask
-        } else {
-            self.config.default_approval_mode
-        };
+        let initial_mode = self.config.default_approval_mode;
         let title = format!("Leader: {}", quest.title);
         match self.storage.create_session(
             pid,

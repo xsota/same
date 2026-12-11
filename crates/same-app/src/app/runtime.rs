@@ -2546,18 +2546,24 @@ impl SameAppView {
         }
         let sid = &request.session_id;
         // Identify whether this session belongs to a Party Member in a Quest run.
-        // Scope cached permission decisions to the active `attempt.id` (or `None` for
-        // standalone follow-up instruction turns) so task revisions/retries re-triage.
-        let (run_id, quest_id, active_attempt_id, active_task_title) =
+        // Scope cached permission decisions to the active `attempt.id` or to the
+        // specific standalone follow-up instruction batch so separate turns/retries re-triage.
+        let (run_id, quest_id, active_turn_scope, active_task_title) =
             if let Ok(Some((task, attempt))) = self.storage.get_active_attempt_for_session(sid) {
-                (task.run_id, task.quest_id, Some(attempt.id), Some(task.title))
-            } else if let Some((inst_run_id, _, true)) =
+                (
+                    task.run_id,
+                    task.quest_id,
+                    Some(format!("attempt:{}", attempt.id)),
+                    Some(task.title),
+                )
+            } else if let Some((inst_run_id, inst_ids, true)) =
                 self.quest_ui.in_flight_member_instructions.get(sid)
             {
                 let Ok(Some(run)) = self.storage.get_quest_run(inst_run_id) else {
                     return false;
                 };
-                (run.id, run.quest_id, None, None)
+                let scope = (!inst_ids.is_empty()).then(|| format!("inst:{}", inst_ids.join(",")));
+                (run.id, run.quest_id, scope, None)
             } else {
                 return false;
             };
@@ -2607,12 +2613,21 @@ impl SameAppView {
             request.description.clone()
         };
 
-        let cache_key = super::quest::quest_permission_signature(
-            &request.title,
-            &detail,
-            request.diff.as_deref(),
-        )
-        .map(|sig| (run_id.clone(), sid.clone(), active_attempt_id.clone(), sig));
+        let cache_key = active_turn_scope.as_ref().and_then(|turn_scope| {
+            super::quest::quest_permission_signature(
+                &request.title,
+                &detail,
+                request.diff.as_deref(),
+            )
+            .map(|sig| {
+                (
+                    run_id.clone(),
+                    sid.clone(),
+                    Some(turn_scope.clone()),
+                    sig,
+                )
+            })
+        });
 
         if let Some(ref key) = cache_key {
             if let Some(&cached) = self.quest_ui.cached_member_permissions.get(key) {

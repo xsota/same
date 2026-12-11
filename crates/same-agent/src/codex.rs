@@ -1086,7 +1086,12 @@ fn codex_approval(
                 .unwrap_or_else(|| command_display(params));
             let command = raw_command.unwrap_or(&display);
             let mut desc = format!("$ {command}");
-            if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
+            if let Some(cwd) = params
+                .get("cwd")
+                .or_else(|| item.and_then(|i| i.get("cwd")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
                 desc.push_str(&format!("\n\ncwd: {cwd}"));
             }
             if let Some(host) = params
