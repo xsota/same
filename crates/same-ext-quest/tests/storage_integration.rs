@@ -619,6 +619,11 @@ fn startup_repairs_orphans_for_standalone_retention_and_restore() -> Result<()> 
         storage.set_extension_enabled(QUEST_EXTENSION_ID, false)?;
         storage.with_conn(|conn| {
             conn.execute("DELETE FROM quests WHERE id = ?1", [&deleted.id])?;
+            // Simulate a pre-trigger / externally corrupted dangling link to verify startup repair.
+            conn.execute(
+                "UPDATE sessions SET quest_id = ?1 WHERE id = ?2",
+                [&deleted.id, &orphan.id],
+            )?;
             Ok(())
         })?;
         assert!(storage.get_session(&orphan.id)?.unwrap().group_id.is_some());

@@ -15,11 +15,18 @@ pub fn storage_extensions() -> StorageExtensions<'static> {
         schemas: &[ExtensionSchema {
             extension_id: crate::QUEST_EXTENSION_ID,
             default_enabled: true,
-            migrations: &[ExtensionMigration {
-                version: 1,
-                description: "Quest storage baseline",
-                apply: migrate_baseline,
-            }],
+            migrations: &[
+                ExtensionMigration {
+                    version: 1,
+                    description: "Quest storage baseline",
+                    apply: migrate_baseline,
+                },
+                ExtensionMigration {
+                    version: 2,
+                    description: "Ensure Quest archive columns and delete-detach trigger",
+                    apply: migrate_v2_archive_columns_and_detach_trigger,
+                },
+            ],
         }],
         group_hooks: vec![Arc::new(QuestStorageHooks)],
     }
@@ -281,6 +288,35 @@ fn migrate_baseline(tx: &Transaction<'_>) -> Result<()> {
         ",
     )?;
 
+    Ok(())
+}
+
+fn migrate_v2_archive_columns_and_detach_trigger(tx: &Transaction<'_>) -> Result<()> {
+    for (col, def) in [
+        ("archived", "INTEGER NOT NULL DEFAULT 0"),
+        ("archived_at", "TEXT"),
+    ] {
+        let exists = tx
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('quests') WHERE name = '{col}'"
+            ))?
+            .exists([])?;
+        if !exists {
+            tx.execute_batch(&format!("ALTER TABLE quests ADD COLUMN {col} {def};"))?;
+        }
+    }
+    // Preserve ON DELETE SET NULL semantics for sessions.quest_id even if a
+    // rolled-back v0.19 client deletes a Quest row directly without calling
+    // set_session_group_tx.
+    tx.execute_batch(
+        "
+        CREATE TRIGGER IF NOT EXISTS trg_quests_after_delete_detach_sessions
+        AFTER DELETE ON quests
+        BEGIN
+            UPDATE sessions SET quest_id = NULL WHERE quest_id = OLD.id;
+        END;
+        ",
+    )?;
     Ok(())
 }
 

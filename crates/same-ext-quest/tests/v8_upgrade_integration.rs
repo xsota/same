@@ -55,6 +55,25 @@ fn assert_preserved(expected: Snapshot, actual: Snapshot) {
     }
 }
 
+fn assert_preserved_with_quest_v2(expected: Snapshot, mut actual: Snapshot) {
+    let migrations = actual
+        .get_mut("extension_migrations")
+        .expect("extension_migrations table");
+    let before_len = migrations.len();
+    // Columns are ordered alphabetically by snapshot():
+    // [0] applied_at, [1] extension_id, [2] version
+    migrations.retain(|row| {
+        !(row.get(1) == Some(&Value::Text("same.quest".into()))
+            && row.get(2) == Some(&Value::Integer(2)))
+    });
+    assert_eq!(
+        migrations.len() + 1,
+        before_len,
+        "expected same.quest migration v2 to be applied"
+    );
+    assert_preserved(expected, actual);
+}
+
 fn child_counts(conn: &Connection) -> Result<Vec<i64>> {
     [
         "messages",
@@ -123,7 +142,7 @@ fn upgrades_v8_with_only_the_expected_read_only_changes() -> Result<()> {
         );
         assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
         assert_eq!(child_counts(&conn)?, counts);
-        assert_preserved(expected.clone(), snapshot(&conn, false)?);
+        assert_preserved_with_quest_v2(expected.clone(), snapshot(&conn, false)?);
     }
     Ok(())
 }
@@ -319,7 +338,7 @@ fn upgrades_v9_preserving_session_children_and_associations() -> Result<()> {
     )?);
     let conn = fixture.connect()?;
     assert_eq!(user_version(&conn)?, 10);
-    assert_preserved(expected, snapshot(&conn, false)?);
+    assert_preserved_with_quest_v2(expected, snapshot(&conn, false)?);
     assert_eq!(child_counts(&conn)?, counts);
     assert_eq!(indexes, session_indexes(&conn)?);
     assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
@@ -362,11 +381,107 @@ fn baseline_can_run_again_without_changing_schema_or_data() -> Result<()> {
     let before = storage.with_conn(schema)?;
     let rows = storage.with_conn(|conn| snapshot(conn, false))?;
     let extensions = same_ext_quest::storage_extensions();
-    let migration = &extensions.schemas[0].migrations[0];
-    storage.with_tx(TransactionBehavior::Immediate, migration.apply)?;
+    for migration in extensions.schemas[0].migrations {
+        storage.with_tx(TransactionBehavior::Immediate, migration.apply)?;
+    }
     assert_eq!(storage.with_conn(schema)?, before);
     assert_preserved(rows, storage.with_conn(|conn| snapshot(conn, false))?);
     drop(storage);
     std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn repairs_missing_quest_archive_columns_when_v1_marker_already_exists() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let conn = fixture.connect()?;
+    // Simulate an interrupted legacy upgrade where extension_migrations already
+    // recorded same.quest v1 before quests.archived / quests.archived_at were added.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE quests_legacy (
+             id TEXT PRIMARY KEY,
+             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+             title TEXT NOT NULL,
+             goal TEXT NOT NULL DEFAULT '',
+             instructions TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'active',
+             pinned INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             initial_request TEXT NOT NULL DEFAULT '',
+             background TEXT NOT NULL DEFAULT '',
+             success_criteria_json TEXT NOT NULL DEFAULT '[]',
+             constraints_json TEXT NOT NULL DEFAULT '[]',
+             context_summary TEXT NOT NULL DEFAULT '',
+             context_sources_json TEXT NOT NULL DEFAULT '[]',
+             leader_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+             approved_plan_id TEXT,
+             parent_quest_id TEXT REFERENCES quests(id) ON DELETE SET NULL,
+             inherited_fields_json TEXT NOT NULL DEFAULT '[]'
+         );
+         INSERT INTO quests_legacy (
+             id, project_id, title, goal, instructions, status, pinned, created_at, updated_at,
+             initial_request, background, success_criteria_json, constraints_json,
+             context_summary, context_sources_json, leader_session_id, approved_plan_id,
+             parent_quest_id, inherited_fields_json
+         )
+         SELECT
+             id, project_id, title, goal, instructions, status, pinned, created_at, updated_at,
+             initial_request, background, success_criteria_json, constraints_json,
+             context_summary, context_sources_json, leader_session_id, approved_plan_id,
+             parent_quest_id, inherited_fields_json
+         FROM quests;
+         DROP TABLE quests;
+         ALTER TABLE quests_legacy RENAME TO quests;
+         CREATE INDEX idx_quests_project ON quests(project_id);
+         CREATE INDEX idx_quests_parent ON quests(parent_quest_id);
+         COMMIT;",
+    )?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    assert!(!conn
+        .prepare("SELECT 1 FROM pragma_table_info('quests') WHERE name IN ('archived', 'archived_at')")?
+        .exists([])?);
+    drop(conn);
+
+    let storage = Storage::open_with(&fixture.path, same_ext_quest::storage_extensions())?;
+    let quests = same_ext_quest::QuestCrud::list_quests(&storage, "proj")?;
+    assert_eq!(quests.len(), 1);
+    assert_eq!(quests[0].id, "q");
+    storage.with_conn(|conn| {
+        let cols: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('quests') WHERE name IN ('archived', 'archived_at') ORDER BY name")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(cols, vec!["archived", "archived_at"]);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn rolled_back_quest_delete_detaches_sessions_via_trigger() -> Result<()> {
+    let fixture = Fixture::new()?;
+    drop(Storage::open_with(
+        &fixture.path,
+        same_ext_quest::storage_extensions(),
+    )?);
+
+    // Simulate a rolled-back v0.19.0 client deleting a Quest directly via SQL
+    // (relying on database-level detachment rather than set_session_group_tx).
+    let conn = fixture.connect()?;
+    assert_eq!(user_version(&conn)?, 10);
+    let deleted = conn.execute("DELETE FROM quests WHERE id = 'q'", [])?;
+    assert_eq!(deleted, 1);
+
+    let linked: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT id, quest_id FROM sessions WHERE id IN ('leader', 'member') ORDER BY id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(
+        linked,
+        vec![("leader".into(), None), ("member".into(), None)]
+    );
     Ok(())
 }

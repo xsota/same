@@ -13543,7 +13543,8 @@ mod tests {
         );
         assert!(load_prompt_quest(&storage, &session, &project.id, false).is_none());
 
-        // Simulate an older client deleting the Quest with the v10 schema.
+        // Deleting the Quest directly (as a rolled-back v0.19 client would) detaches
+        // surviving sessions via the extension-owned delete trigger.
         storage.with_conn(|conn| {
             conn.execute("DELETE FROM quests WHERE id = ?1", [&quest.id])?;
             Ok(())
@@ -13551,8 +13552,11 @@ mod tests {
         let visible = storage.list_sessions(&project.id)?;
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, session.id);
-        assert_eq!(visible[0].group_id.as_deref(), Some(quest.id.as_str()));
+        assert_eq!(visible[0].group_id, None);
         assert!(load_prompt_quest(&storage, &visible[0], &project.id, true).is_none());
+        // Even if an in-memory session still holds a dangling group_id, prompt lookup
+        // must not attach missing Quest context.
+        assert!(load_prompt_quest(&storage, &session, &project.id, true).is_none());
         Ok(())
     }
 
