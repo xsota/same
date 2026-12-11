@@ -483,5 +483,25 @@ fn rolled_back_quest_delete_detaches_sessions_via_trigger() -> Result<()> {
         linked,
         vec![("leader".into(), None), ("member".into(), None)]
     );
+
+    // New inserts or updates pointing at a deleted/missing Quest must be rejected
+    // by the extension-owned triggers just as the legacy FK did.
+    let stale_insert = conn.execute(
+        "INSERT INTO sessions (id, project_id, quest_id, title, provider_id, created_at, updated_at)
+         VALUES ('stale', 'proj', 'q', 'Stale Quest link', 'codex', '2026-01-01', '2026-01-02')",
+        [],
+    );
+    assert!(
+        stale_insert.is_err(),
+        "expected insert with missing quest_id to be rejected"
+    );
+    let stale_update = conn.execute(
+        "UPDATE sessions SET quest_id = 'q' WHERE id = 'leader'",
+        [],
+    );
+    assert!(
+        stale_update.is_err(),
+        "expected update with missing quest_id to be rejected"
+    );
     Ok(())
 }

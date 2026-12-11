@@ -620,6 +620,7 @@ fn startup_repairs_orphans_for_standalone_retention_and_restore() -> Result<()> 
         storage.with_conn(|conn| {
             conn.execute("DELETE FROM quests WHERE id = ?1", [&deleted.id])?;
             // Simulate a pre-trigger / externally corrupted dangling link to verify startup repair.
+            conn.execute_batch("DROP TRIGGER IF EXISTS trg_sessions_before_update_check_quest;")?;
             conn.execute(
                 "UPDATE sessions SET quest_id = ?1 WHERE id = ?2",
                 [&deleted.id, &orphan.id],

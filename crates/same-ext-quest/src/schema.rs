@@ -305,15 +305,31 @@ fn migrate_v2_archive_columns_and_detach_trigger(tx: &Transaction<'_>) -> Result
             tx.execute_batch(&format!("ALTER TABLE quests ADD COLUMN {col} {def};"))?;
         }
     }
-    // Preserve ON DELETE SET NULL semantics for sessions.quest_id even if a
-    // rolled-back v0.19 client deletes a Quest row directly without calling
-    // set_session_group_tx.
+    // Preserve ON DELETE SET NULL and referential integrity for sessions.quest_id
+    // via extension-owned triggers so both Phase 2 and rolled-back v0.19 clients
+    // detach sessions on Quest delete and reject links to missing Quests.
     tx.execute_batch(
         "
         CREATE TRIGGER IF NOT EXISTS trg_quests_after_delete_detach_sessions
         AFTER DELETE ON quests
         BEGIN
             UPDATE sessions SET quest_id = NULL WHERE quest_id = OLD.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_sessions_before_insert_check_quest
+        BEFORE INSERT ON sessions
+        WHEN NEW.quest_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM quests WHERE id = NEW.quest_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_sessions_before_update_check_quest
+        BEFORE UPDATE OF quest_id ON sessions
+        WHEN NEW.quest_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM quests WHERE id = NEW.quest_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
         END;
         ",
     )?;
