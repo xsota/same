@@ -431,7 +431,7 @@ SAME の最重要不変原則である **Human in Control** との完全な整�
    - **Extension API 契約（Phase 2+ / 4+ 不変制約）**: Extension が Global Inbox や Command Palette に登録できるアクションは**「特定の画面・タブ・セッションへ移動する（Navigate）」のみ**。ワンクリック承認や暗黙の破壊的操作を登録・実行することは型レベルおよびランタイムレベルで禁止する。
    - **Phase 1 における `same.quest` 既存ビルトイン挙動の維持**: 既存の `PaletteCommand::QuestPrimary(Start|Pause|Resume)`（`crates/same-app/src/app/command_palette.rs:18,83-99`）はビルトイン Quest 操作として Phase 1 では維持し、`same.quest` 無効化時は Command Palette から完全に非表示・実行不可とする。将来の Extension 登録 API に実行系アクション（Start/Pause/Approve 等）は公開しない。
 3. **破壊的操作・無効化の明示確認**: Extension の無効化（特に `same.quest`）・アンインストール・権限昇格（Manifest 更新で新規 Capability が増えた場合）は、すべて明示的な確認ダイアログを必須とする。
-4. **既存 Quest 安全境界の完全維持**: Phase 1 導入後も Party Leader の Read Only（委譲専任）固定、`NativeMcpPolicy` のプロジェクト/セッション/タスク境界、startup recovery の非自動再開は一切緩和しない。
+4. **既存 Quest 安全境界の維持**: Phase 1 導入後も、`same.quest` 無効化時の Quest ツール/コンテキスト完全遮断、`NativeMcpPolicy` のプロジェクト/セッション/タスク境界、startup recovery の非自動再開は維持する（なお SAME 独自の Read Only モードは廃止され、既存セッションは通常チャットとしてユーザー設定の承認モードで継続可能）。
 
 ---
 
