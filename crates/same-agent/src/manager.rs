@@ -67,8 +67,6 @@ pub struct PromptRequest {
     pub exec: ExecPreference,
     /// The session's approval mode.
     pub mode: ApprovalMode,
-    /// When true, the session is restricted to read-only operations.
-    pub read_only: bool,
     /// Optional handoff-enriched prompt used automatically if resuming a stored
     /// native provider session fails and falls back to a brand-new session.
     pub fallback_handoff_prompt: Option<String>,
@@ -334,7 +332,6 @@ struct AcpSessionHandle {
     provider_id: String,
     target: ExecTarget,
     cwd: PathBuf,
-    read_only: bool,
     /// Skill launch args/env used when this ACP process was spawned; if they
     /// change between turns, the pooled process is replaced so the agent sees
     /// the updated skill roots.
@@ -410,8 +407,6 @@ pub struct AgentManager {
     /// Synchronized registry of currently running sessions (`session_id -> provider_id`)
     /// and providers currently undergoing a CLI update (blocks new turns for that provider).
     active_state: Arc<std::sync::Mutex<ActiveSessionState>>,
-    /// Sessions locked to Read Only mode; live approval-mode changes cannot elevate them.
-    read_only_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
     max_concurrent_sessions: Arc<AtomicUsize>,
 }
 
@@ -495,7 +490,6 @@ impl AgentManager {
             claude_controls: ClaudeControls::default(),
             codex_pool: Arc::new(CodexPool::default()),
             active_state: Arc::new(std::sync::Mutex::new(ActiveSessionState::default())),
-            read_only_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             // 0 = unlimited (default).
             max_concurrent_sessions: Arc::new(AtomicUsize::new(0)),
         };
@@ -741,11 +735,6 @@ impl AgentManager {
     /// ACP agent with matching modes switches too. Codex picks it up at its
     /// next turn.
     pub fn set_session_mode(&self, session_id: &str, mode: ApprovalMode) {
-        let mode = if self.read_only_sessions.lock().unwrap().contains(session_id) {
-            ApprovalMode::Plan
-        } else {
-            mode
-        };
         let previous = self
             .modes
             .lock()
@@ -817,7 +806,6 @@ impl AgentManager {
     pub fn release_session(&self, session_id: &str) {
         self.claude_controls.remove(session_id);
         self.modes.lock().unwrap().remove(session_id);
-        self.read_only_sessions.lock().unwrap().remove(session_id);
         let cutoff_gen = self.acp_generation.fetch_add(1, Ordering::SeqCst);
         let claude = self.claude_pool.clone();
         let codex = self.codex_pool.clone();
@@ -1586,16 +1574,10 @@ impl AgentManager {
         })
     }
 
-    pub fn validate_prompt_mode(
-        provider: &ProviderConfig,
-        mode: ApprovalMode,
-        read_only: bool,
-    ) -> Result<()> {
-        if (read_only || mode == ApprovalMode::Plan)
-            && !Self::provider_capabilities(provider).supports_read_only
-        {
+    pub fn validate_prompt_mode(provider: &ProviderConfig, mode: ApprovalMode) -> Result<()> {
+        if mode == ApprovalMode::Plan && !Self::provider_capabilities(provider).supports_read_only {
             anyhow::bail!(
-                "Provider '{}' cannot enforce Read Only execution",
+                "Provider '{}' does not support Plan mode",
                 provider.name
             );
         }
@@ -1608,7 +1590,7 @@ impl AgentManager {
         let predicted_provider = req
             .provider
             .for_scope(crate::predicted_env_scope(req.exec, &req.cwd));
-        Self::validate_prompt_mode(&predicted_provider, req.mode, req.read_only)?;
+        Self::validate_prompt_mode(&predicted_provider, req.mode)?;
         {
             let mut state = self.active_state.lock().unwrap();
             if state.updating_providers.contains(&req.provider.id) {
@@ -1639,24 +1621,11 @@ impl AgentManager {
             session_id: req.session_id.clone(),
         };
 
-        {
-            let mut ro = self.read_only_sessions.lock().unwrap();
-            if req.read_only {
-                ro.insert(req.session_id.clone());
-            } else {
-                ro.remove(&req.session_id);
-            }
-        }
-        let effective_mode = if req.read_only {
-            ApprovalMode::Plan
-        } else {
-            req.mode
-        };
         let manager = self.clone();
         self.modes
             .lock()
             .unwrap()
-            .insert(req.session_id.clone(), effective_mode);
+            .insert(req.session_id.clone(), req.mode);
         self.runtime.spawn(async move {
             let _run_guard = guard;
             let sid = req.session_id.clone();
@@ -1678,7 +1647,6 @@ impl AgentManager {
                 .insert(sid.clone(), cancel_tx);
 
             let mut req = req;
-            req.mode = effective_mode;
             let (target, scoped_provider, executable) = tokio::select! {
                 _ = &mut cancel_rx => {
                     manager.cancellers.lock().await.remove(&sid);
@@ -1799,19 +1767,11 @@ impl AgentManager {
                         &req.provider,
                         &req.session_id,
                         &req.cwd,
-                        req.read_only,
                         &target,
                     )
                     .await
                     {
                         Ok(plan) => Ok(plan),
-                        Err(err) if req.read_only => {
-                            // Fail closed in Read Only mode so native MCP configs
-                            // can never bypass SAME's Read Only restrictions.
-                            Err(err.context(
-                                "Failed to prepare MCP Gateway policy in Read Only mode",
-                            ))
-                        }
                         Err(err) => {
                             manager.events.publish(SameEvent::AgentLog {
                                 session_id: Some(req.session_id.clone()),
@@ -1821,9 +1781,6 @@ impl AgentManager {
                             Ok(crate::mcp::McpDeliveryPlan::default())
                         }
                     }
-                } else if req.read_only {
-                    crate::mcp::McpDeliveryPlan::read_only_lockdown(&req.provider, &req.cwd, &target)
-                        .await
                 } else {
                     Ok(crate::mcp::McpDeliveryPlan::default())
                 }
@@ -1880,7 +1837,6 @@ impl AgentManager {
                                 target: &target,
                                 prompt: &prompt,
                                 fallback_handoff_prompt: fallback_prompt.as_deref(),
-                                read_only: req.read_only,
                                 skill_args,
                                 skill_hash,
                                 mcp_args: &mcp_plan.claude_args,
@@ -1923,7 +1879,6 @@ impl AgentManager {
                                 prompt: &prompt,
                                 fallback_handoff_prompt: fallback_prompt.as_deref(),
                                 command: req.codex_command.as_ref(),
-                                read_only: req.read_only,
                                 images: &images,
                                 skill_roots,
                                 skill_hash,
@@ -2226,7 +2181,6 @@ impl AgentManager {
                     if handle.provider_id == req.provider.id
                         && handle.target == target
                         && handle.cwd == req.cwd
-                        && handle.read_only == req.read_only
                         && ext_ok
                         && handle.skill_args == wanted_skill_args
                         && handle.skill_env == wanted_skill_env
@@ -2299,15 +2253,11 @@ impl AgentManager {
                     crate::grok::session_meta(&req.provider, &delivery.acp_plugin_dirs);
             }
         }
-        let (client, mut acp_rx) = if req.read_only {
-            AcpClient::spawn_read_only(acp_cfg).await?
-        } else {
-            AcpClient::spawn_with_policy(
-                acp_cfg,
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            )
-            .await?
-        };
+        let (client, mut acp_rx) = AcpClient::spawn_with_policy(
+            acp_cfg,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await?;
 
         let client = Arc::new(client);
         let model_state: SharedModelState = Arc::new(Mutex::new(None));
@@ -2325,7 +2275,6 @@ impl AgentManager {
             let same_session_id = req.session_id.clone();
             let event_target = target.clone();
             let provider_id = req.provider.id.clone();
-            let session_read_only = req.read_only;
             let modes = self.modes.clone();
 
             tokio::spawn(async move {
@@ -2426,15 +2375,12 @@ impl AgentManager {
                             tool_call_id,
                             title,
                             description,
-                            mut options,
+                            options,
                             tool_call,
                             responder,
                             allow_automatic,
                             ..
                         } => {
-                            if session_read_only {
-                                options.retain(|o| o.kind != "allow_always");
-                            }
                             let is_edit =
                                 tool_call.get("kind").and_then(Value::as_str) == Some("edit");
                             let auto = if is_edit
@@ -2444,8 +2390,7 @@ impl AgentManager {
                             } else {
                                 AutoAllow::InFullAccess
                             };
-                            if !session_read_only
-                                && allow_automatic
+                            if allow_automatic
                                 && auto.allows(mode_of(&modes, &same_session_id))
                             {
                                 if let Some(opt) = options.iter().find(|o| o.kind == "allow_once") {
@@ -2661,7 +2606,6 @@ impl AgentManager {
                 provider_id: req.provider.id.clone(),
                 target,
                 cwd: req.cwd.clone(),
-                read_only: req.read_only,
                 skill_args: wanted_skill_args,
                 skill_env: wanted_skill_env,
                 skill_plugins: wanted_skill_plugins,
@@ -3259,7 +3203,6 @@ mod tests {
             attachments: Vec::new(),
             exec: ExecPreference::Auto,
             mode: ApprovalMode::Ask,
-            read_only: false,
             fallback_handoff_prompt: None,
             codex_command: None,
             skill_delivery: None,
@@ -3325,7 +3268,6 @@ mod tests {
                 attachments: Vec::new(),
                 exec: ExecPreference::Auto,
                 mode: ApprovalMode::FullAccess,
-                read_only: false,
                 fallback_handoff_prompt: None,
                 codex_command: None,
                 skill_delivery: None,
@@ -3758,7 +3700,6 @@ mod tests {
             attachments: vec![],
             exec: ExecPreference::Auto,
             mode: ApprovalMode::Ask,
-            read_only: false,
             fallback_handoff_prompt: None,
             codex_command: None,
             skill_delivery: None,

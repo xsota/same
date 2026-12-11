@@ -1539,18 +1539,8 @@ impl SameAppView {
                 }
             };
 
-            // Honor both Plan approval mode and explicit/default Read Only workdir setting.
-            let persisted_member_wd = self.storage.get_session_workdir(&session_id).ok().flatten();
-            let wd_read_only = persisted_member_wd
-                .as_ref()
-                .map(|w| w.mode == WorkdirMode::ReadOnly)
-                .unwrap_or(self.config.default_workdir_mode == WorkdirMode::ReadOnly);
-            let is_read_only = base_mode == ApprovalMode::Plan || wd_read_only;
-            let mode = if is_read_only {
-                ApprovalMode::Plan
-            } else {
-                base_mode
-            };
+            let mode = base_mode;
+            let is_plan_mode = mode == ApprovalMode::Plan;
 
             // If the target member session is already running (e.g. an interactive user turn,
             // follow-up instruction turn, or a just-finished turn whose AgentManager guard is
@@ -1565,19 +1555,19 @@ impl SameAppView {
             // - Reuse existing member workdir if already assigned (e.g. after pause/resume).
             // - For writable members in a Git repo, isolate into a dedicated worktree so
             //   parallel writers do not collide (and never auto-delete worktrees on finish).
-            // - For Read Only members or non-Git projects, use the project directory.
+            // - For Plan-mode members or non-Git projects, use the project directory.
             let can_reuse_existing = member
                 .workdir_path
                 .as_ref()
                 .is_some_and(|p| Path::new(p.as_str()).is_dir())
-                && (is_read_only || git_repo_root.is_none() || member.is_worktree);
+                && (is_plan_mode || git_repo_root.is_none() || member.is_worktree);
             let (workdir_path, branch_name, is_wt) = if can_reuse_existing {
                 (
                     member.workdir_path.clone().unwrap(),
                     member.branch_name.clone(),
                     member.is_worktree,
                 )
-            } else if !is_read_only {
+            } else if !is_plan_mode {
                 if let Some(ref repo) = git_repo_root {
                     let safe_member_slug = sanitize_git_branch_segment(
                         &member.planned_member_id,
@@ -1688,7 +1678,7 @@ impl SameAppView {
                 let norm = simplify_path(&project_dir.to_string_lossy());
                 let sw = SessionWorkdir {
                     session_id: session_id.clone(),
-                    mode: WorkdirMode::ReadOnly,
+                    mode: WorkdirMode::Shared,
                     path: norm.clone(),
                     base_branch: current_branch(&project_dir),
                     branch_name: current_branch(&project_dir),
@@ -1746,7 +1736,7 @@ impl SameAppView {
                 &attempt,
                 &prereq_tasks,
                 &members,
-                is_read_only,
+                is_plan_mode,
             );
 
             // Inject any queued additional mid-run instructions for this member / task.
@@ -1837,7 +1827,6 @@ impl SameAppView {
                 attachments: Vec::new(),
                 exec,
                 mode,
-                read_only: is_read_only,
                 fallback_handoff_prompt: None,
                 codex_command: None,
                 skill_delivery: None,
@@ -1862,10 +1851,8 @@ impl SameAppView {
                     native_role: same_mcp::NativeMcpRole::PartyMember,
                     allow_project_memory: proj_mem_enabled,
                     allow_personal_memory_read: global_mem_enabled,
-                    allow_quest_planning_mutations: false,
                     task_id: Some(claimed_task.id.clone()),
                     attempt_id: Some(attempt.id.clone()),
-                    allow_task_reporting_in_read_only: true,
                     quest_extension_enabled: quest_enabled,
                 }),
             });
@@ -2053,20 +2040,9 @@ impl SameAppView {
                     continue;
                 }
             };
-            let base_mode = member
+            let mode = member
                 .approval_mode
                 .unwrap_or(self.config.default_approval_mode);
-            let persisted_member_wd = self.storage.get_session_workdir(&session_id).ok().flatten();
-            let wd_read_only = persisted_member_wd
-                .as_ref()
-                .map(|w| w.mode == WorkdirMode::ReadOnly)
-                .unwrap_or(self.config.default_workdir_mode == WorkdirMode::ReadOnly);
-            let is_read_only = base_mode == ApprovalMode::Plan || wd_read_only;
-            let mode = if is_read_only {
-                ApprovalMode::Plan
-            } else {
-                base_mode
-            };
 
             let scoped_task_labels: Vec<String> = instructions
                 .iter()
@@ -2098,8 +2074,8 @@ impl SameAppView {
                 scope_header,
                 inst_block
             );
-            if is_read_only {
-                prompt.push_str("\nYou are operating in Read Only mode.");
+            if mode == ApprovalMode::Plan {
+                prompt.push_str("\nYou are operating in Plan mode.");
             }
 
             let (exec, exec_key) = self.quest_exec_pref_for_project(&project.workdir);
@@ -2183,7 +2159,6 @@ impl SameAppView {
                 attachments: Vec::new(),
                 exec,
                 mode,
-                read_only: is_read_only,
                 fallback_handoff_prompt: fallback_handoff,
                 codex_command: None,
                 skill_delivery: None,
@@ -2208,10 +2183,8 @@ impl SameAppView {
                     native_role: same_mcp::NativeMcpRole::PartyMember,
                     allow_project_memory: proj_mem_enabled,
                     allow_personal_memory_read: global_mem_enabled,
-                    allow_quest_planning_mutations: false,
                     task_id: None,
                     attempt_id: None,
-                    allow_task_reporting_in_read_only: false,
                     quest_extension_enabled: quest_enabled,
                 }),
             });
@@ -2270,6 +2243,12 @@ impl SameAppView {
         self.quest_ui
             .triaging_permissions
             .retain(|_, req| req.session_id != session_id);
+        self.quest_ui
+            .triaging_permission_keys
+            .retain(|_, (_, sid, _)| sid != session_id);
+        self.quest_ui
+            .escalated_permission_keys
+            .retain(|_, (_, sid, _)| sid != session_id);
         let in_flight_inst = self
             .quest_ui
             .in_flight_member_instructions
@@ -2593,15 +2572,8 @@ impl SameAppView {
             return false;
         };
 
-        // ReadOnly members require direct human confirmation for any surfaced permission
-        // request (such as command execution); never let AI triage auto-approve them.
-        let wd_read_only = self
-            .storage
-            .get_session_workdir(sid)
-            .ok()
-            .flatten()
-            .map(|w| w.mode == WorkdirMode::ReadOnly)
-            .unwrap_or(self.config.default_workdir_mode == WorkdirMode::ReadOnly);
+        // Plan-mode members require direct human confirmation for any surfaced permission
+        // request; never let AI triage auto-approve them.
         let session_is_plan = self
             .storage
             .get_session(sid)
@@ -2609,14 +2581,54 @@ impl SameAppView {
             .flatten()
             .and_then(|s| s.approval_mode)
             == Some(ApprovalMode::Plan);
-        let member_is_read_only = member
+        let member_is_plan = member
             .approval_mode
             .unwrap_or(self.config.default_approval_mode)
             == ApprovalMode::Plan
-            || session_is_plan
-            || wd_read_only;
-        if member_is_read_only {
+            || session_is_plan;
+        if member_is_plan {
             return false;
+        }
+
+        let detail = if request.description.trim().is_empty() {
+            request
+                .tool_call_id
+                .as_ref()
+                .and_then(|tid| {
+                    self.live_drafts
+                        .get(sid)
+                        .and_then(|d| d.tool_calls.iter().find(|tc| &tc.id == tid))
+                        .and_then(|tc| tc.input.clone())
+                })
+                .unwrap_or_default()
+        } else {
+            request.description.clone()
+        };
+
+        let cache_key = super::quest::quest_permission_signature(&request.title, &detail)
+            .map(|sig| (run_id.clone(), sid.clone(), sig));
+
+        if let Some(ref key) = cache_key {
+            if let Some(&cached) = self.quest_ui.cached_member_permissions.get(key) {
+                let allow = cached == super::quest::QuestPermissionCacheDecision::Approve;
+                let opt_id = pick_permission_option_id(&request.options, allow);
+                if allow && opt_id.is_none() {
+                    // Fall through to triage/user if no allow option is available.
+                } else {
+                    let mgr = self.agent_manager.clone();
+                    let rid = request.request_id.clone();
+                    self.rt.spawn(async move {
+                        mgr.respond_permission(&rid, opt_id).await;
+                    });
+                    self.logs.push(format!(
+                        "[quest-triage] Reused cached {} decision for '{}' from {}",
+                        if allow { "approve" } else { "deny" },
+                        request.title,
+                        member.name
+                    ));
+                    return true;
+                }
+            }
         }
 
         // Route any surfaced Party Member permission request (including safety prompts that a
@@ -2640,23 +2652,14 @@ impl SameAppView {
             .or_else(|| self.resolve_consolidation_provider(quest_scope).ok());
 
         let Some((leader_provider, leader_model)) = leader_provider_and_model else {
-            // No available Leader provider -> fall back to asking the user directly.
+            // No available Leader provider -> record key so a user decision still deduplicates
+            // identical repeats within this run, then fall back to asking the user directly.
+            if let Some(key) = cache_key {
+                self.quest_ui
+                    .escalated_permission_keys
+                    .insert(request.request_id.clone(), key);
+            }
             return false;
-        };
-
-        let detail = if request.description.trim().is_empty() {
-            request
-                .tool_call_id
-                .as_ref()
-                .and_then(|tid| {
-                    self.live_drafts
-                        .get(sid)
-                        .and_then(|d| d.tool_calls.iter().find(|tc| &tc.id == tid))
-                        .and_then(|tc| tc.input.clone())
-                })
-                .unwrap_or_default()
-        } else {
-            request.description.clone()
         };
 
         let triage_input = same_agent::LeaderPermissionTriageInput {
@@ -2676,6 +2679,11 @@ impl SameAppView {
         self.quest_ui
             .triaging_permissions
             .insert(rid.clone(), request.clone());
+        if let Some(key) = cache_key {
+            self.quest_ui
+                .triaging_permission_keys
+                .insert(rid.clone(), key);
+        }
 
         let (exec, project_workdir) = self.exec_pref_for_project(&quest.project_id);
         let tx = self.ui_tx.clone();
@@ -2709,8 +2717,10 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) {
         let Some(mut request) = self.quest_ui.triaging_permissions.remove(&request_id) else {
+            self.quest_ui.triaging_permission_keys.remove(&request_id);
             return;
         };
+        let cache_key = self.quest_ui.triaging_permission_keys.remove(&request_id);
         if !self.live_drafts.contains_key(&request.session_id) {
             let mgr = self.agent_manager.clone();
             self.rt
@@ -2721,6 +2731,12 @@ impl SameAppView {
         match result.decision {
             same_agent::LeaderPermissionTriageDecision::Approve => {
                 if let Some(opt_id) = pick_permission_option_id(&request.options, true) {
+                    if let Some(key) = cache_key {
+                        self.quest_ui.cached_member_permissions.insert(
+                            key,
+                            super::quest::QuestPermissionCacheDecision::Approve,
+                        );
+                    }
                     let mgr = self.agent_manager.clone();
                     let rid = request_id.clone();
                     self.rt.spawn(async move {
@@ -2735,6 +2751,11 @@ impl SameAppView {
                 }
             }
             same_agent::LeaderPermissionTriageDecision::Deny => {
+                if let Some(key) = cache_key {
+                    self.quest_ui
+                        .cached_member_permissions
+                        .insert(key, super::quest::QuestPermissionCacheDecision::Deny);
+                }
                 let opt_id = pick_permission_option_id(&request.options, false);
                 let mgr = self.agent_manager.clone();
                 let rid = request_id.clone();
@@ -2749,6 +2770,12 @@ impl SameAppView {
                 return;
             }
             same_agent::LeaderPermissionTriageDecision::Escalate => {}
+        }
+
+        if let Some(key) = cache_key {
+            self.quest_ui
+                .escalated_permission_keys
+                .insert(request_id.clone(), key);
         }
 
         // Escalate to the human user with the Leader's concise rationale.
@@ -3132,16 +3159,17 @@ impl SameAppView {
             .list_quest_questions(&quest.id, &project.id)
             .unwrap_or_default();
         let persisted_leader_wd = self.storage.get_session_workdir(&leader_sid).ok().flatten();
-        let exec_policy = super::quest::leader_runtime_execution_policy();
+        let leader_mode = leader_session
+            .approval_mode
+            .unwrap_or(self.config.default_approval_mode);
         let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
             quest,
             latest_plan.as_ref(),
             &questions,
-            !exec_policy.allow_quest_planning_mutations,
         );
         let instruction_body = format!(
             "{quest_ctx}\n\n[User Additional Instruction]\n{instruction}\n\n\
-             Respond in Read Only (delegation-only) mode: NEVER edit files or implement changes yourself (non-modifying investigation/analysis commands may be requested with explicit user confirmation). Coordinate party tasks with approved Party Members (`party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`) or propose changes requiring explicit approval (`party_propose_member`, `quest_request_input`)."
+             Coordinate tasks with Party Members (`party_get_status`, `task_create`, `task_update`, `task_cancel`, `party_send_message`) and delegate execution where possible (handle directly only if needed). Only ask the user or propose approvals (`quest_request_input`, `party_propose_member`) when genuinely necessary."
         );
 
         let cwd = persisted_leader_wd
@@ -3232,8 +3260,7 @@ impl SameAppView {
             prompt: full_prompt,
             attachments: Vec::new(),
             exec,
-            mode: exec_policy.mode,
-            read_only: exec_policy.read_only,
+            mode: leader_mode,
             fallback_handoff_prompt: fallback_handoff,
             codex_command: None,
             skill_delivery: None,
@@ -3258,10 +3285,8 @@ impl SameAppView {
                 native_role: same_mcp::NativeMcpRole::PartyLeader,
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                allow_quest_planning_mutations: exec_policy.allow_quest_planning_mutations,
                 task_id: None,
                 attempt_id: None,
-                allow_task_reporting_in_read_only: false,
                 quest_extension_enabled: quest_enabled,
             }),
         });
@@ -3380,15 +3405,16 @@ impl SameAppView {
             .list_quest_questions(&quest.id, &project.id)
             .unwrap_or_default();
         // Load Leader's persisted workdir directly from SQLite (never from UI cache) so
-        // project switches cannot point to the wrong checkout. Party Leader always runs in
-        // Read Only (delegation-only) mode while retaining SAME Native MCP coordination tools.
+        // project switches cannot point to the wrong checkout, respecting the Leader's
+        // configured approval mode.
         let persisted_leader_wd = self.storage.get_session_workdir(&leader_sid).ok().flatten();
-        let exec_policy = super::quest::leader_runtime_execution_policy();
+        let leader_mode = leader_session
+            .approval_mode
+            .unwrap_or(self.config.default_approval_mode);
         let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
             &quest,
             latest_plan.as_ref(),
             &questions,
-            !exec_policy.allow_quest_planning_mutations,
         );
         let full_prompt = format!(
             "{}\n\n{quest_ctx}\n\n{event_prompt}",
@@ -3468,8 +3494,7 @@ impl SameAppView {
             prompt: full_prompt,
             attachments: Vec::new(),
             exec,
-            mode: exec_policy.mode,
-            read_only: exec_policy.read_only,
+            mode: leader_mode,
             fallback_handoff_prompt: None,
             codex_command: None,
             skill_delivery: None,
@@ -3494,10 +3519,8 @@ impl SameAppView {
                 native_role: same_mcp::NativeMcpRole::PartyLeader,
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                allow_quest_planning_mutations: exec_policy.allow_quest_planning_mutations,
                 task_id: None,
                 attempt_id: None,
-                allow_task_reporting_in_read_only: false,
                 quest_extension_enabled: quest_enabled,
             }),
         });
@@ -3829,13 +3852,5 @@ mod tests {
 
         let _ = same_core::remove_worktree(&dir, &wt_info.path, true);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn leader_runtime_policy_enforces_read_only_plan_with_quest_mutations() {
-        let pol = super::super::quest::leader_runtime_execution_policy();
-        assert_eq!(pol.mode, ApprovalMode::Plan);
-        assert!(pol.read_only);
-        assert!(pol.allow_quest_planning_mutations);
     }
 }

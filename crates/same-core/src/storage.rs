@@ -5480,7 +5480,7 @@ mod tests {
         let legacy = storage.create_session(&scratch.id, None, "l", "codex", None)?;
         let record = |sid: &str, path: &str| SessionWorkdir {
             session_id: sid.to_string(),
-            mode: WorkdirMode::ReadOnly,
+            mode: WorkdirMode::Isolated,
             path: path.to_string(),
             base_branch: None,
             branch_name: None,

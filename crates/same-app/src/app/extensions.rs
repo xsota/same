@@ -161,6 +161,9 @@ impl SameAppView {
 
             // Clear in-memory Quest queues BEFORE persisting `enabled = false`.
             self.quest_ui.triaging_permissions.clear();
+            self.quest_ui.triaging_permission_keys.clear();
+            self.quest_ui.escalated_permission_keys.clear();
+            self.quest_ui.cached_member_permissions.clear();
             self.quest_ui.deferred_dispatch_runs.clear();
             self.quest_ui.deferred_retry_scheduled = false;
             self.quest_ui.in_flight_leader_events.clear();
@@ -624,8 +627,8 @@ impl SameAppView {
         )
     }
 
-    /// Non-blocking Fail-Closed Read Only notice banner shown in Chat when `same.quest` is
-    /// disabled and the user views a session linked to a Quest (`sessions.quest_id IS NOT NULL`).
+    /// Non-blocking notice banner shown in Chat when `same.quest` is disabled and the
+    /// user views a session linked to a Quest (`sessions.quest_id IS NOT NULL`).
     pub(super) fn render_disabled_quest_session_banner(
         &self,
         session: &same_core::Session,
@@ -654,8 +657,8 @@ impl SameAppView {
                         .truncate()
                         .child(t(
                             lang,
-                            "このセッションは無効化中の same.quest に紐付いているため Read Only で動作します（ファイル変更・Quest ツール無効）",
-                            "This session is linked to disabled extension same.quest and runs in Read Only mode (file edits & Quest tools disabled)",
+                            "このセッションは無効化中の same.quest に紐付いています（Quest ツール・連携は無効ですが通常チャットとして継続できます）",
+                            "This session is linked to disabled extension same.quest (Quest tools and orchestration are disabled; normal chat continues)",
                         )),
                 )
                 .child(
@@ -863,37 +866,5 @@ mod tests {
             count_active_quest_runs_and_tasks_in_storage(&storage),
             (0, 0)
         );
-    }
-
-    #[test]
-    fn disabled_quest_session_stays_fail_closed_read_only() {
-        // When `same.quest` is disabled and a session has `quest_id.is_some()`, `send_prompt`
-        // passes `quest_lookup_failed = true`, `is_party_leader = false`, `is_former_leader = false`.
-        let policy = crate::app::quest::resolve_chat_session_execution_policy(
-            ApprovalMode::FullAccess,
-            false,
-            true,
-            None,
-            false,
-            false,
-            false,
-        );
-        assert_eq!(policy.mode, ApprovalMode::Plan);
-        assert!(policy.read_only);
-        assert!(!policy.allow_quest_planning_mutations);
-
-        // A normal session (`quest_id.is_none()`) is unaffected and keeps its chosen mode.
-        let normal = crate::app::quest::resolve_chat_session_execution_policy(
-            ApprovalMode::AcceptEdits,
-            false,
-            false,
-            None,
-            false,
-            false,
-            false,
-        );
-        assert_eq!(normal.mode, ApprovalMode::AcceptEdits);
-        assert!(!normal.read_only);
-        assert!(!normal.allow_quest_planning_mutations);
     }
 }

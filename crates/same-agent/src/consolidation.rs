@@ -840,8 +840,8 @@ pub fn build_leader_permission_triage_prompt(input: &LeaderPermissionTriageInput
          Permission Request Title: {}\n\
          Permission Request Detail:\n{}\n\n\
          Decision policy:\n\
-         - \"approve\": Routine local development, research, build, lint, test, git status/diff/commit on a worktree, or workspace file edits clearly within the approved Quest goal and constraints.\n\
-         - \"escalate\": Destructive or irreversible actions (deleting user data, resetting main branch), external side-effects (git push, deploying, publishing, writing to external APIs/production), scope/philosophy changes, or ambiguous product decisions that genuinely need the human user's decision.\n\
+         - \"approve\": Any operation within the approved Quest plan, goal, member role, and constraints (local development, research, commands, builds, tests, lints, workspace file edits, git status/diff/commit on a worktree). Prefer approving when it is clearly safe and in scope so the user is not interrupted unnecessarily.\n\
+         - \"escalate\": Only when genuine human judgment is required—destructive or irreversible actions (deleting user data, resetting main branch), external side-effects (git push, deploying, publishing, writing to external APIs/production), or changes to core objectives/constraints.\n\
          - \"deny\": Clearly violates an explicit Quest or Member constraint (e.g. pushing when constraints forbid push).\n\n\
          Return ONLY a single JSON object with no markdown prose outside it:\n\
          {{\"decision\": \"approve\" | \"escalate\" | \"deny\", \"reason\": \"...\"}}\n\

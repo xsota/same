@@ -3745,9 +3745,8 @@ mod tests {
             "party_propose_member",
             "quest_update_objective",
             "quest_submit_evaluation",
-            "AwaitingCompletion",
             "memory_propose",
-            "User Approval Mandatory",
+            "User Approval",
         ] {
             assert!(
                 skill.contains(token),
@@ -3766,26 +3765,13 @@ mod tests {
             .get_latest_quest_plan(&fx.quest_id, &fx.project_id)
             .unwrap();
 
-        let guidance = QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[], false);
-        for token in [
-            "party_get_status",
-            "task_create",
-            "task_update",
-            "task_cancel",
-            "party_send_message",
-            "party_propose_member",
-            "AwaitingCompletion",
-        ] {
+        let guidance = QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[]);
+        for token in ["quest_*", "party_*", "task_*", "memory_*", "Party Members"] {
             assert!(
                 guidance.contains(token),
                 "leader guidance must document '{token}'"
             );
         }
-
-        let ro_guidance =
-            QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[], true);
-        assert!(ro_guidance.contains("party_get_status"));
-        assert!(ro_guidance.contains("Read Only"));
     }
 
     #[test]

@@ -61,12 +61,7 @@ pub(crate) struct CodexProcess {
 /// What a thread runs with that a slash command cannot pass itself.
 fn settings_key(t: &CodexTurnRequest<'_>) -> String {
     let non_empty = |v: Option<&str>| v.filter(|s| !s.trim().is_empty()).map(str::to_string);
-    format!(
-        "{:?}|{:?}|{}",
-        non_empty(t.model),
-        non_empty(t.effort),
-        t.read_only
-    )
+    format!("{:?}|{:?}", non_empty(t.model), non_empty(t.effort))
 }
 
 impl Pooled for CodexProcess {
@@ -175,18 +170,16 @@ fn codex_fingerprint(
     provider: &ProviderConfig,
     cwd: &Path,
     target: &ExecTarget,
-    read_only: bool,
     mcp_args: &[String],
     mcp_hash: &str,
 ) -> String {
     format!(
-        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{}",
+        "{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{}",
         provider.command,
         provider.args,
         provider.env,
         cwd.display(),
         target,
-        read_only,
         mcp_args,
         mcp_hash,
     )
@@ -209,7 +202,6 @@ pub(crate) struct CodexTurnRequest<'a> {
     pub fallback_handoff_prompt: Option<&'a str>,
     /// A slash command to run instead of sending `prompt` as a turn.
     pub command: Option<&'a crate::slash::CodexCommand>,
-    pub read_only: bool,
     pub images: &'a [String],
     pub skill_roots: &'a [String],
     pub skill_hash: &'a str,
@@ -229,7 +221,6 @@ pub(crate) async fn run_codex_turn(
         t.provider,
         t.cwd,
         t.target,
-        t.read_only,
         t.mcp_args,
         t.mcp_hash,
     );
@@ -409,22 +400,13 @@ async fn open_thread(process: &mut CodexProcess, t: &CodexTurnRequest<'_>) -> Re
         return Ok(false);
     }
     let cwd = t.target.to_target_path(t.cwd);
-    let base = if t.read_only {
-        json!({
-            "cwd": cwd,
-            "approvalPolicy": "on-request",
-            "sandbox": "read-only",
-        })
-    } else {
-        json!({
-            "cwd": cwd,
-            "approvalPolicy": "on-request",
-            "sandbox": "workspace-write",
-        })
-    };
+    let mut base = json!({
+        "cwd": cwd,
+        "approvalPolicy": "on-request",
+        "sandbox": "workspace-write",
+    });
     // Start or resume the thread on the session's model and effort, so a
     // slash command run as the first request uses them too.
-    let mut base = base;
     if let Some(m) = t.model.filter(|s| !s.trim().is_empty()) {
         base["model"] = json!(m);
     }
@@ -495,17 +477,9 @@ fn turn_start_params(
             .map(|path| json!({"type": "localImage", "path": path})),
     );
     let settings = codex_mode_settings(mode);
-    let approval_policy = if t.read_only {
-        "on-request"
-    } else {
-        settings.approval_policy
-    };
-    let sandbox_policy = if t.read_only {
-        json!({ "type": "readOnly" })
-    } else {
-        settings.sandbox_policy
-    };
-    let plan_mode = settings.plan || t.read_only;
+    let approval_policy = settings.approval_policy;
+    let sandbox_policy = settings.sandbox_policy;
+    let plan_mode = settings.plan;
     let model = t.model.filter(|s| !s.trim().is_empty());
     let effort = t.effort.filter(|s| !s.trim().is_empty());
     let mut params = json!({
@@ -645,7 +619,6 @@ async fn run_turn_on(
                             &val,
                             &turn,
                             session_id,
-                            t.read_only,
                             t.gate,
                             &stdin,
                             &mut request_tasks,
@@ -1089,19 +1062,12 @@ struct CodexApproval {
 }
 
 /// Builds the prompt for an approval request, or `None` if the method is
-/// not one SAME can answer. In `read_only` mode, file edits are excluded (and
-/// auto-declined by [`spawn_server_request`]), and command execution prompts
-/// only offer single-use approval (`accept`) without persistent session/policy
-/// grants.
+/// not one SAME can answer.
 fn codex_approval(
     method: &str,
     params: &Value,
     items: &HashMap<String, Value>,
-    read_only: bool,
 ) -> Option<CodexApproval> {
-    if read_only && method == "item/fileChange/requestApproval" {
-        return None;
-    }
     let item_id = params.get("itemId").and_then(Value::as_str);
     let item = item_id.and_then(|id| items.get(id));
     let reason = params
@@ -1183,23 +1149,20 @@ fn codex_approval(
             Some("accept") => {
                 push(d.clone(), "Allow".into(), "allow_once");
                 // The app-server outlives the turn, so a session grant is
-                // worth offering in writable modes; withheld in Read Only so
-                // commands always require single-use confirmation.
-                if !read_only {
-                    push(
-                        json!("acceptForSession"),
-                        "Allow for this session".into(),
-                        "allow_always",
-                    );
-                    offered_session = true;
-                }
+                // worth offering.
+                push(
+                    json!("acceptForSession"),
+                    "Allow for this session".into(),
+                    "allow_always",
+                );
+                offered_session = true;
             }
-            Some("acceptForSession") if !offered_session && !read_only => {
+            Some("acceptForSession") if !offered_session => {
                 push(d.clone(), "Allow for this session".into(), "allow_always");
                 offered_session = true;
             }
             Some(_) => {}
-            None if !read_only => {
+            None => {
                 if let Some(rule) = d
                     .pointer("/acceptWithExecpolicyAmendment/execpolicy_amendment")
                     .and_then(Value::as_array)
@@ -1230,7 +1193,6 @@ fn codex_approval(
                     }
                 }
             }
-            None => {}
         }
     }
     // `decline` works even when it is not listed: deny and let the turn go on.
@@ -1250,13 +1212,8 @@ fn codex_approval(
             description,
             options,
             diff,
-            // Codex's approval policy follows the mode each turn; in Read Only
-            // mode never auto-approve anything.
-            auto: if read_only {
-                AutoAllow::Never
-            } else {
-                AutoAllow::InFullAccess
-            },
+            // Codex's approval policy follows the mode each turn.
+            auto: AutoAllow::InFullAccess,
         },
         decisions,
     })
@@ -1273,17 +1230,12 @@ fn approval_response(id: &Value, decisions: &[Value], choice: Option<&str>) -> V
 }
 
 /// Answers a server request: approvals go to the user in a background task;
-/// in `read_only` mode, file edits and permission-profile elevations are
-/// automatically declined without prompting while command execution prompts
-/// for single-use user confirmation. Anything else is refused so the turn does
-/// not wait forever.
-#[allow(clippy::too_many_arguments)]
+/// anything else is refused so the turn does not wait forever.
 fn spawn_server_request(
     method: &str,
     val: &Value,
     turn: &CodexTurn,
     session_id: &str,
-    read_only: bool,
     gate: &PermissionGate,
     stdin: &SharedStdin,
     tasks: &mut JoinSet<Result<()>>,
@@ -1291,17 +1243,7 @@ fn spawn_server_request(
     let id = val.get("id").cloned().unwrap_or(Value::Null);
     let params = val.get("params").cloned().unwrap_or(Value::Null);
     let stdin = stdin.clone();
-    if read_only && method == "item/fileChange/requestApproval" {
-        let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"decision": "decline"}});
-        tasks.spawn(async move { write_json_line(&stdin, &reply).await });
-        return None;
-    }
-    if read_only && method == "item/permissions/requestApproval" {
-        let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"permissions": {}}});
-        tasks.spawn(async move { write_json_line(&stdin, &reply).await });
-        return None;
-    }
-    match codex_approval(method, &params, &turn.items, read_only) {
+    match codex_approval(method, &params, &turn.items) {
         Some(approval) => {
             let key = id.to_string();
             let gate = gate.clone();
@@ -1478,7 +1420,6 @@ mod tests {
             "item/commandExecution/requestApproval",
             &params,
             &HashMap::new(),
-            false,
         )
         .unwrap();
         assert_eq!(a.prompt.title, "Run: touch a.txt");
@@ -1525,7 +1466,6 @@ mod tests {
             "item/fileChange/requestApproval",
             &json!({"itemId": "p1", "reason": null}),
             &items,
-            false,
         )
         .unwrap();
         assert_eq!(a.prompt.title, "Edit /w/a.txt");
@@ -1592,175 +1532,8 @@ mod tests {
             "item/tool/requestUserInput",
             &json!({}),
             &HashMap::new(),
-            false,
         )
         .is_none());
-    }
-
-    #[test]
-    fn read_only_codex_allows_single_use_command_approval_and_blocks_file_changes() {
-        let cmd_params = json!({
-            "itemId": "exec-ro-1",
-            "command": "/usr/bin/zsh -lc 'git log -n 5'",
-            "cwd": "/w",
-            "commandActions": [{"type": "unknown", "command": "git log -n 5"}],
-            "availableDecisions": [
-                "accept",
-                "acceptForSession",
-                {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["git", "log"]}},
-                {"applyNetworkPolicyAmendment": {"network_policy_amendment": {"action": "allow", "host": "example.com"}}},
-                "cancel"
-            ],
-        });
-        let a = codex_approval(
-            "item/commandExecution/requestApproval",
-            &cmd_params,
-            &HashMap::new(),
-            true,
-        )
-        .expect("Read Only Codex should still ask for command approval");
-        let kinds: Vec<&str> = a.prompt.options.iter().map(|o| o.kind.as_str()).collect();
-        assert_eq!(kinds, ["allow_once", "reject_once", "reject_always"]);
-        assert_eq!(a.prompt.auto, AutoAllow::Never);
-        let id = json!(9);
-        assert_eq!(
-            approval_response(&id, &a.decisions, Some("0"))["result"]["decision"],
-            json!("accept")
-        );
-        assert_eq!(
-            approval_response(&id, &a.decisions, Some("1"))["result"]["decision"],
-            json!("decline")
-        );
-
-        // File edits must never produce an approval prompt in Read Only mode
-        assert!(codex_approval(
-            "item/fileChange/requestApproval",
-            &json!({"itemId": "p1"}),
-            &HashMap::new(),
-            true,
-        )
-        .is_none());
-
-        // turn_start_params in Read Only uses on-request + readOnly sandbox + plan collaboration
-        let pool = CodexPool::default();
-        let events = EventBus::default();
-        let gate = PermissionGate::new(
-            events.clone(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
-        let provider = same_core::config::default_providers()
-            .into_iter()
-            .find(|p| p.kind == same_core::ProviderKind::CodexCli)
-            .unwrap();
-        let req = CodexTurnRequest {
-            pool: &pool,
-            provider: &provider,
-            session_id: "s-ro",
-            external_session_id: None,
-            model: Some("gpt-5"),
-            effort: None,
-            cwd: Path::new("/w"),
-            target: &ExecTarget::Host,
-            prompt: "Inspect repo",
-            fallback_handoff_prompt: None,
-            command: None,
-            read_only: true,
-            images: &[],
-            skill_roots: &[],
-            skill_hash: "",
-            mcp_args: &[],
-            mcp_hash: "",
-            gate: &gate,
-            events: &events,
-        };
-        let params = turn_start_params("t-1", &req, Some("gpt-5"), ApprovalMode::FullAccess);
-        assert_eq!(params["approvalPolicy"], "on-request");
-        assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
-        assert_eq!(params["collaborationMode"]["mode"], "plan");
-    }
-
-    #[tokio::test]
-    async fn read_only_codex_server_requests_auto_deny_writes_and_permissions_but_ask_commands() {
-        let events = EventBus::new(16);
-        let mut rx = events.subscribe();
-        let responders = permissions::Responders::default();
-        let modes = permissions::ModeStore::default();
-        modes
-            .lock()
-            .unwrap()
-            .insert("s-ro".into(), ApprovalMode::Plan);
-        let gate = PermissionGate::new(
-            events.clone(),
-            responders.clone(),
-            Default::default(),
-            modes,
-        );
-        let stdin: SharedStdin = std::sync::Arc::new(tokio::sync::Mutex::new(None));
-        let turn = CodexTurn::default();
-        let mut tasks: JoinSet<Result<()>> = JoinSet::new();
-
-        // 1. File change and permission-profile elevation requests do not prompt the user
-        assert!(spawn_server_request(
-            "item/fileChange/requestApproval",
-            &json!({"id": 1, "params": {"itemId": "fc-1"}}),
-            &turn,
-            "s-ro",
-            true,
-            &gate,
-            &stdin,
-            &mut tasks,
-        )
-        .is_none());
-        assert!(spawn_server_request(
-            "item/permissions/requestApproval",
-            &json!({"id": 2, "params": {"permissions": {"write": true}}}),
-            &turn,
-            "s-ro",
-            true,
-            &gate,
-            &stdin,
-            &mut tasks,
-        )
-        .is_none());
-        assert!(rx.try_recv().is_err());
-
-        // 2. Command execution prompts the user with single-use options only
-        assert!(spawn_server_request(
-            "item/commandExecution/requestApproval",
-            &json!({
-                "id": 3,
-                "params": {
-                    "itemId": "cmd-1",
-                    "command": "python3 analyze.py",
-                    "availableDecisions": ["accept", "acceptForSession", "cancel"]
-                }
-            }),
-            &turn,
-            "s-ro",
-            true,
-            &gate,
-            &stdin,
-            &mut tasks,
-        )
-        .is_some());
-        let perm = loop {
-            if let SameEvent::ApprovalRequested { request } = rx.recv().await.unwrap() {
-                break request;
-            }
-        };
-        let opt_kinds: Vec<&str> = perm.options.iter().map(|o| o.kind.as_str()).collect();
-        assert_eq!(opt_kinds, ["allow_once", "reject_once", "reject_always"]);
-        responders
-            .lock()
-            .await
-            .remove(&perm.request_id)
-            .unwrap()
-            .respond(same_acp::PermissionDecision::Selected {
-                option_id: "0".into(),
-            });
-        while tasks.join_next().await.is_some() {}
     }
 
     #[test]

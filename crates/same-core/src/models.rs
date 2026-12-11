@@ -919,30 +919,28 @@ impl HandoffMode {
 pub enum WorkdirMode {
     /// Share the project's working directory.
     #[default]
+    #[serde(alias = "read_only")]
     Shared,
     /// Isolate edits in a dedicated Git worktree.
     Isolated,
-    /// Read-only investigation/review mode (enforced via provider permissions/sandbox).
-    ReadOnly,
 }
 
 impl WorkdirMode {
-    pub const ALL: [WorkdirMode; 3] = [
-        WorkdirMode::Shared,
-        WorkdirMode::Isolated,
-        WorkdirMode::ReadOnly,
-    ];
+    pub const ALL: [WorkdirMode; 2] = [WorkdirMode::Shared, WorkdirMode::Isolated];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Shared => "shared",
             Self::Isolated => "isolated",
-            Self::ReadOnly => "read_only",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.as_str() == s)
+        match s {
+            "shared" | "read_only" => Some(Self::Shared),
+            "isolated" => Some(Self::Isolated),
+            _ => None,
+        }
     }
 }
 
@@ -1079,7 +1077,7 @@ pub struct ContextCheckpoint {
     pub created_at: DateTime<Utc>,
 }
 
-/// Working directory binding for a session (shared, isolated worktree, or read-only).
+/// Working directory binding for a session (shared or isolated worktree).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionWorkdir {
     pub session_id: String,
@@ -1089,4 +1087,18 @@ pub struct SessionWorkdir {
     pub branch_name: Option<String>,
     pub is_worktree: bool,
     pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workdir_mode_legacy_read_only_falls_back_to_shared() {
+        assert_eq!(WorkdirMode::parse("read_only"), Some(WorkdirMode::Shared));
+        assert_eq!(WorkdirMode::parse("shared"), Some(WorkdirMode::Shared));
+        assert_eq!(WorkdirMode::parse("isolated"), Some(WorkdirMode::Isolated));
+        let parsed: WorkdirMode = serde_json::from_str("\"read_only\"").unwrap();
+        assert_eq!(parsed, WorkdirMode::Shared);
+    }
 }

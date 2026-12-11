@@ -1024,7 +1024,7 @@ impl TaskContextBuilder {
         attempt: &TaskAttempt,
         prerequisite_tasks: &[QuestTaskRuntime],
         all_members: &[PartyMemberRuntime],
-        is_read_only: bool,
+        is_plan_mode: bool,
     ) -> String {
         let mut out = String::new();
         out.push_str("<same_task_context>\n");
@@ -1183,9 +1183,9 @@ impl TaskContextBuilder {
         out.push_str("</same_task_context>\n\n");
 
         out.push_str("[SAME Party Member Execution Rules]\n");
-        if is_read_only {
+        if is_plan_mode {
             out.push_str(
-                "- You are operating in Read Only mode for workspace files and external tools. Inspect the project and any prerequisite worktree/artifact paths listed above read-only (file edits are blocked; any command execution requires explicit user confirmation).\n",
+                "- You are operating in Plan mode. Inspect the project and any prerequisite worktree/artifact paths listed above without editing workspace files.\n",
             );
         } else {
             out.push_str(
@@ -1332,11 +1332,6 @@ impl LeaderEventPromptBuilder {
         }
         out.push_str("</same_leader_events>\n\n");
 
-        out.push_str(
-            "[Party Leader Constraint — Read Only / Delegation Only]\n\
-             You operate in Read Only (delegation-only) mode: NEVER directly edit files, write implementation code, or run modifying shell commands yourself (non-modifying investigation/analysis commands require explicit user confirmation). Always delegate implementation, fixes, and verification work to approved Party Members via `task_create` / `party_send_message` (or propose a new member / permission expansion via `party_propose_member`).\n\n",
-        );
-
         let all_done = events
             .iter()
             .any(|e| e.kind == LeaderEventKind::AllTasksCompleted);
@@ -1349,28 +1344,25 @@ impl LeaderEventPromptBuilder {
         if all_done {
             out.push_str(
                 "[Party Leader Action Required — All Tasks Completed]\n\
-                 All planned tasks have completed, which does NOT automatically mean the Quest objective is achieved.\n\
-                 1. Verify the collected results and artifacts against the Quest's objective and success criteria.\n\
-                 2. If additional fixes or verification are needed, delegate them to approved Party Members via `task_create` / `party_send_message` (or `party_propose_member` if a new member or permission expansion is required) — do NOT edit files yourself.\n\
-                 3. Call `quest_submit_evaluation` with your structured evaluation summary (`ready_for_completion: true` if criteria are met, or `false` with unresolved gaps, outcomes, decisions, lessons_learned, and unresolved_items).\n\
-                 4. Do NOT claim the Quest is finally Completed — only the user can explicitly complete the Quest.\n",
+                 1. Verify results and artifacts against the Quest's objective and success criteria.\n\
+                 2. If follow-up fixes or verification are needed, delegate them to Party Members via `task_create` / `party_send_message` (or handle directly if needed).\n\
+                 3. Call `quest_submit_evaluation` with your structured evaluation summary (`ready_for_completion: true` when criteria are met, or `false` with unresolved gaps).\n\
+                 4. Do NOT claim the Quest is finally Completed — only the user confirms Quest Clear.\n",
             );
         } else if has_quota {
             out.push_str(
                 "[Party Leader Action Required — Provider Quota Exceeded]\n\
-                 One or more tasks failed due to provider quota/rate limits.\n\
-                 - You may inspect live state (`party_get_status`) and autonomously reassign the affected task to another already-approved party member (`task_update`) or adjust remaining tasks (`task_create`, `task_update`, `task_cancel`) within the approved plan.\n\
-                 - If a provider/model switch or a new member/permission expansion is needed, use `party_propose_member` or advise the user clearly so they can approve or override the member's model/provider and recover the task.\n",
+                 Inspect live state (`party_get_status`) and autonomously reassign or adjust tasks among approved Party Members (`task_create`, `task_update`, `task_cancel`), or propose a new member/model change (`party_propose_member`) if needed.\n",
             );
         } else if has_instruction {
             out.push_str(
                 "[Party Leader Status Update — Additional User Instruction]\n\
-                 The user queued an additional instruction for a party member during execution. Review its impact via `party_get_status` and coordinate any needed task adjustments (`task_create`, `task_update`, `task_cancel`, `party_send_message`) within the approved plan. If the instruction implies changing core objectives/constraints or adding/expanding party members, request explicit user approval (`quest_request_input` / `party_propose_member`).\n",
+                 Review the instruction's impact (`party_get_status`) and coordinate task adjustments (`task_create`, `task_update`, `task_cancel`, `party_send_message`) within the approved plan. Request user approval (`quest_request_input` / `party_propose_member`) only if objectives, constraints, or party permissions must change.\n",
             );
         } else {
             out.push_str(
                 "[Party Leader Status Update]\n\
-                 Review the runtime events above (use `party_get_status` for full details). Within the approved plan and party roster, you may autonomously adjust, reassign, retry, or cancel tasks (`task_create`, `task_update`, `task_cancel`) and guide existing members (`party_send_message`). For new members, permission expansions, or objective/constraint changes, record a pending user-approval proposal (`party_propose_member` / `quest_request_input`) and summarize next steps clearly for the user.\n",
+                 Review the runtime events above (`party_get_status`). Autonomously manage tasks (`task_create`, `task_update`, `task_cancel`) and guide Party Members (`party_send_message`) within the approved plan, handling work directly only when needed. Reserve user prompts (`quest_request_input` / `party_propose_member`) for critical decisions, objective/constraint changes, or new member/permission proposals.\n",
             );
         }
         out

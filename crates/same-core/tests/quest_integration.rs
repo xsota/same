@@ -508,7 +508,6 @@ fn quest_leader_handover_blocks_old_session_and_builds_full_context() {
         &loaded_quest,
         loaded_plan.as_ref(),
         &loaded_questions,
-        false,
     );
     assert!(ctx.contains("Deliver reliable handover"));
     assert!(ctx.contains("Zero context loss"));

@@ -47,7 +47,6 @@ pub(super) struct McpUiState {
     pub(super) form_exec_mode: McpExecMode,
     pub(super) form_scope: McpScope,
     pub(super) form_permission: McpPermissionMode,
-    pub(super) form_read_only_allowed: bool,
     pub(super) form_clear_secrets: bool,
     pub(super) form_error: Option<String>,
 
@@ -135,7 +134,6 @@ impl McpUiState {
             form_exec_mode: McpExecMode::Auto,
             form_scope: McpScope::Global,
             form_permission: McpPermissionMode::Allow,
-            form_read_only_allowed: false,
             form_clear_secrets: false,
             form_error: None,
             json_import_input,
@@ -293,7 +291,6 @@ impl SameAppView {
         self.mcp_ui.form_exec_mode = McpExecMode::Auto;
         self.mcp_ui.form_scope = McpScope::Global;
         self.mcp_ui.form_permission = McpPermissionMode::Allow;
-        self.mcp_ui.form_read_only_allowed = false;
         self.mcp_ui.form_clear_secrets = false;
         self.mcp_ui.form_error = None;
         self.mcp_ui
@@ -352,7 +349,6 @@ impl SameAppView {
         self.mcp_ui.form_exec_mode = server.exec_mode.clone();
         self.mcp_ui.form_scope = server.scope;
         self.mcp_ui.form_permission = server.default_permission;
-        self.mcp_ui.form_read_only_allowed = server.read_only_allowed;
         self.mcp_ui.form_clear_secrets = false;
         self.mcp_ui.form_error = None;
         let name = server.name.clone();
@@ -544,7 +540,7 @@ impl SameAppView {
             timeout_secs,
             enabled: existing.as_ref().map(|e| e.enabled).unwrap_or(true),
             default_permission: self.mcp_ui.form_permission,
-            read_only_allowed: self.mcp_ui.form_read_only_allowed,
+            read_only_allowed: false,
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
             updated_at: now,
         };
@@ -1323,11 +1319,7 @@ impl SameAppView {
             )
             .child(
                 self.form_row(
-                    t(
-                        lang,
-                        "デフォルト権限 / Read Only",
-                        "Default Permission / Read Only",
-                    ),
+                    t(lang, "デフォルト権限", "Default Permission"),
                     div()
                         .h_flex()
                         .gap_2()
@@ -1362,22 +1354,6 @@ impl SameAppView {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.mcp_ui.form_permission = McpPermissionMode::Deny;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("mcp-ro-toggle")
-                                .xsmall()
-                                .label(if self.mcp_ui.form_read_only_allowed {
-                                    t(lang, "Read Only許可: ON", "Read Only Safe: ON")
-                                } else {
-                                    t(lang, "Read Only許可: OFF", "Read Only Safe: OFF")
-                                })
-                                .when(self.mcp_ui.form_read_only_allowed, |b| b.primary())
-                                .when(!self.mcp_ui.form_read_only_allowed, |b| b.ghost())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mcp_ui.form_read_only_allowed =
-                                        !this.mcp_ui.form_read_only_allowed;
                                     cx.notify();
                                 })),
                         )
@@ -1705,18 +1681,13 @@ impl SameAppView {
                         el.child(format!("URL: {}", server.url))
                     })
                     .child(format!(
-                        "{}: {} · {}: {}s · {}: {} · Read Only: {}",
+                        "{}: {} · {}: {}s · {}: {}",
                         t(lang, "スコープ", "Scope"),
                         server.scope.as_str(),
                         t(lang, "タイムアウト", "Timeout"),
                         server.timeout_secs,
                         t(lang, "権限", "Permission"),
                         server.default_permission.as_str(),
-                        if server.read_only_allowed {
-                            "Allowed"
-                        } else {
-                            "Blocked"
-                        }
                     ))
                     .when_some(project_id.clone(), |el, pid| {
                         if server.scope != McpScope::Global {
@@ -1826,13 +1797,8 @@ impl SameAppView {
                                 let perm = rule
                                     .map(|r| r.permission)
                                     .unwrap_or(server.default_permission);
-                                let ro_safe = rule
-                                    .map(|r| r.read_only_safe)
-                                    .unwrap_or(server.read_only_allowed);
                                 let sid_perm = server.id.clone();
                                 let tname_perm = tool.original_name.clone();
-                                let sid_ro = server.id.clone();
-                                let tname_ro = tool.original_name.clone();
                                 div()
                                     .v_flex()
                                     .p_2()
@@ -1894,36 +1860,7 @@ impl SameAppView {
                                                                         tool_name: tname_perm
                                                                             .clone(),
                                                                         permission: next,
-                                                                        read_only_safe: ro_safe,
-                                                                    });
-                                                                this.refresh_mcp_state();
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "mcp-tool-ro-{}",
-                                                            tool.exposed_name
-                                                        )))
-                                                        .xsmall()
-                                                        .label(if ro_safe {
-                                                            "RO: Safe"
-                                                        } else {
-                                                            "RO: Block"
-                                                        })
-                                                        .when(ro_safe, |b| b.primary())
-                                                        .when(!ro_safe, |b| b.ghost())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                let _ = this
-                                                                    .mcp_ui
-                                                                    .registry
-                                                                    .set_tool_rule(&McpToolRule {
-                                                                        server_id: sid_ro.clone(),
-                                                                        tool_name: tname_ro.clone(),
-                                                                        permission: perm,
-                                                                        read_only_safe: !ro_safe,
+                                                                        read_only_safe: false,
                                                                     });
                                                                 this.refresh_mcp_state();
                                                                 cx.notify();

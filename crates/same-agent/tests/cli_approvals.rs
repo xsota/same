@@ -86,7 +86,6 @@ impl Session {
             attachments: vec![],
             exec: ExecPreference::Auto,
             mode: self.mode,
-            read_only: false,
             fallback_handoff_prompt: None,
             codex_command: None,
             skill_delivery: None,

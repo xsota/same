@@ -298,9 +298,6 @@ const MAX_DIFF_LINES: usize = 400;
 
 impl SameAppView {
     pub(super) fn session_mode(&self, session: &Session) -> ApprovalMode {
-        if self.is_party_leader_session_cached(&session.id) {
-            return ApprovalMode::Plan;
-        }
         session
             .approval_mode
             .unwrap_or(self.config.default_approval_mode)
@@ -328,21 +325,6 @@ impl SameAppView {
                     "このプロバイダはファイル編集を制限する計画モードに対応していません",
                     "This provider cannot restrict file edits in Plan mode",
                 ),
-            );
-            return;
-        }
-        if self.is_party_leader_session_authoritative(sid) && mode != ApprovalMode::Plan {
-            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                s.approval_mode = Some(ApprovalMode::Plan);
-            }
-            let _ = self
-                .storage
-                .set_session_approval_mode(sid, Some(ApprovalMode::Plan));
-            self.agent_manager.set_session_mode(sid, ApprovalMode::Plan);
-            let lang = self.config.language;
-            self.note(
-                NoteKind::Info,
-                super::quest::party_leader_read_only_tooltip(lang),
             );
             return;
         }
@@ -379,60 +361,6 @@ impl SameAppView {
     /// The mode picker in the composer bar.
     pub(super) fn render_mode_menu(&self, session: &Session, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.config.language;
-        if self.is_party_leader_session_cached(&session.id) {
-            let theme = cx.theme().clone();
-            let tip = super::quest::party_leader_read_only_tooltip(lang).to_string();
-            return div()
-                .id("composer-mode-locked-leader")
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.info.opacity(0.45))
-                .bg(theme.info.opacity(0.14))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.info)
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
-                .child(super::quest::icon_label(
-                    gpui_kit_assets::IconName::Lock,
-                    super::quest::party_leader_read_only_badge_label(lang),
-                ))
-                .into_any_element();
-        }
-        if let Some(tip) = self.quest_mode_lock_tooltip(session) {
-            // Former Leaders and sessions of a Quest still being planned run Read Only
-            // (`resolve_chat_session_execution_policy`), so show a locked chip, not a picker.
-            let theme = cx.theme().clone();
-            let tip = tip.to_string();
-            return div()
-                .id("composer-mode-locked-quest")
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .border_1()
-                .border_color(crate::theme::status_border(theme.muted_foreground))
-                .bg(crate::theme::status_surface(theme.muted_foreground))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
-                .child(super::quest::icon_label(
-                    gpui_kit_assets::IconName::Lock,
-                    t(lang, "読取専用", "Read Only"),
-                ))
-                .into_any_element();
-        }
         let supports_plan = self
             .config
             .provider_for_scope(&session.provider_id, self.session_provider_scope(session))
@@ -512,8 +440,28 @@ impl SameAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_permissions
-            .retain(|p| p.request_id != request_id);
+        let answered = self
+            .pending_permissions
+            .iter()
+            .position(|p| p.request_id == request_id)
+            .map(|pos| self.pending_permissions.remove(pos));
+        if let Some(cache_key) = self.quest_ui.escalated_permission_keys.remove(request_id) {
+            if let (Some(req), Some(chosen_id)) = (answered.as_ref(), option_id.as_deref()) {
+                if let Some(opt) = req.options.iter().find(|o| o.id == chosen_id) {
+                    if opt.kind.starts_with("allow") {
+                        self.quest_ui.cached_member_permissions.insert(
+                            cache_key,
+                            super::quest::QuestPermissionCacheDecision::Approve,
+                        );
+                    } else if opt.kind == "reject_always" {
+                        self.quest_ui.cached_member_permissions.insert(
+                            cache_key,
+                            super::quest::QuestPermissionCacheDecision::Deny,
+                        );
+                    }
+                }
+            }
+        }
         self.mark_feed_tail_dirty();
         let mgr = self.agent_manager.clone();
         let rid = request_id.to_string();
@@ -1048,14 +996,6 @@ impl SameAppView {
             return;
         };
         if self.is_session_running(&sid) {
-            return;
-        }
-        if self.is_party_leader_session_authoritative(&sid) {
-            let lang = self.config.language;
-            self.note(
-                NoteKind::Info,
-                super::quest::party_leader_read_only_tooltip(lang),
-            );
             return;
         }
         let current_mode = self

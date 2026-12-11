@@ -254,7 +254,6 @@ async fn provider_update_reservation_blocks_concurrent_prompts_and_updates() {
         attachments: vec![],
         exec: ExecPreference::Host,
         mode: same_core::ApprovalMode::Ask,
-        read_only: false,
         fallback_handoff_prompt: None,
         codex_command: None,
         skill_delivery: None,

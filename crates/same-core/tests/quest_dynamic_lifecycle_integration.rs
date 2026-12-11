@@ -1197,7 +1197,7 @@ fn structured_completion_report_quest_extracted_consolidation_and_selective_inhe
     // Lineage query & Leader context prompt include parent quest reference
     let children = storage.list_child_quests(&qid, &pid).unwrap();
     assert_eq!(children.len(), 2);
-    let leader_ctx = QuestContextBuilder::build_leader_context(&child1, None, &[], false);
+    let leader_ctx = QuestContextBuilder::build_leader_context(&child1, None, &[]);
     assert!(leader_ctx.contains(&format!("Inherited From Quest ID: {qid}")));
 
     // Cross-project inheritance must fail
@@ -1448,7 +1448,7 @@ fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_paus
 }
 
 #[test]
-fn party_leader_prompts_mandate_read_only_and_member_delegation() {
+fn party_leader_prompts_guide_delegation_autonomy_without_forced_read_only() {
     let storage = Storage::open_in_memory().unwrap();
     let (pid, _other_pid, _leader_sid, qid, plan_id, rev) = setup_approved_quest(&storage, None);
     let (run, members, tasks) = storage
@@ -1457,41 +1457,45 @@ fn party_leader_prompts_mandate_read_only_and_member_delegation() {
     let quest = storage.get_quest_scoped(&qid, &pid).unwrap().unwrap();
     let plan = storage.get_latest_quest_plan(&qid, &pid).unwrap();
 
-    // 1. System skill explicitly enforces Read Only & delegation-only while noting user-confirmed commands
+    // 1. System skill guides delegation, autonomy, and minimal user questions without forced Read Only
     let skill = same_core::same_party_leader_system_skill_md();
     for token in [
-        "Read Only",
-        "Delegation-Only",
-        "NEVER directly edit files",
-        "explicit user confirmation",
+        "Delegate",
+        "Party Members",
+        "autonomously",
         "task_create",
         "party_send_message",
         "party_propose_member",
+        "quest_submit_evaluation",
     ] {
         assert!(
             skill.contains(token),
             "same_party_leader_system_skill_md() must contain '{token}'"
         );
     }
+    for forbidden in ["Delegation-Only", "NEVER directly edit files"] {
+        assert!(
+            !skill.contains(forbidden),
+            "same_party_leader_system_skill_md() must not contain '{forbidden}'"
+        );
+    }
 
-    // 2. Leader context explicitly enforces Read Only & delegation-only while noting user-confirmed commands
-    let ctx = QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[], false);
-    for token in [
-        "Read Only",
-        "Delegation-Only",
-        "NEVER directly edit files",
-        "explicit user confirmation",
-        "task_create",
-        "party_send_message",
-        "party_propose_member",
-    ] {
+    // 2. Leader context stays concise without forced Read Only constraints
+    let ctx = QuestContextBuilder::build_leader_context(&quest, plan.as_ref(), &[]);
+    for token in ["Party Members", "autonomously", "quest_*", "task_*"] {
         assert!(
             ctx.contains(token),
             "QuestContextBuilder::build_leader_context() must contain '{token}'"
         );
     }
+    for forbidden in ["Delegation-Only", "NEVER directly edit files", "Read Only"] {
+        assert!(
+            !ctx.contains(forbidden),
+            "QuestContextBuilder::build_leader_context() must not contain '{forbidden}'"
+        );
+    }
 
-    // 3. Leader event prompt enforces Read Only & delegation-only across all event types
+    // 3. Leader event prompts omit forced Read Only constraints across all event types
     for kind in [
         same_core::LeaderEventKind::AllTasksCompleted,
         same_core::LeaderEventKind::QuotaExceeded,
@@ -1516,18 +1520,15 @@ fn party_leader_prompts_mandate_read_only_and_member_delegation() {
             &tasks,
             &members,
         );
-        for token in [
-            "Read Only",
-            "NEVER directly edit files",
-            "explicit user confirmation",
-            "task_create",
-            "party_send_message",
-            "party_propose_member",
-        ] {
+        for forbidden in ["Delegation Only", "NEVER directly edit files", "Read Only"] {
             assert!(
-                prompt.contains(token),
-                "LeaderEventPromptBuilder::build_leader_event_prompt({kind:?}) must contain '{token}'"
+                !prompt.contains(forbidden),
+                "LeaderEventPromptBuilder::build_leader_event_prompt({kind:?}) must not contain '{forbidden}'"
             );
         }
+        assert!(
+            prompt.contains("task_create"),
+            "LeaderEventPromptBuilder::build_leader_event_prompt({kind:?}) must mention task_create"
+        );
     }
 }

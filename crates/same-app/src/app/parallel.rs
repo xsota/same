@@ -86,7 +86,6 @@ pub(super) fn workdir_mode_label(lang: Language, mode: WorkdirMode) -> &'static 
     match mode {
         WorkdirMode::Shared => t(lang, "共有 (Shared)", "Shared"),
         WorkdirMode::Isolated => t(lang, "分離 (Worktree)", "Isolated (Worktree)"),
-        WorkdirMode::ReadOnly => t(lang, "読取専用 (Read Only)", "Read Only"),
     }
 }
 
@@ -494,9 +493,6 @@ impl SameAppView {
     }
 
     pub(super) fn session_workdir_mode(&self, sid: &str) -> WorkdirMode {
-        if self.is_party_leader_session_cached(sid) {
-            return WorkdirMode::ReadOnly;
-        }
         self.session_workdirs
             .get(sid)
             .map(|sw| sw.mode)
@@ -713,22 +709,6 @@ impl SameAppView {
         match mode {
             WorkdirMode::Shared => {}
             WorkdirMode::Isolated if project.scratch => {}
-            WorkdirMode::ReadOnly => {
-                let branch = self
-                    .cached_branch_for_path(Path::new(project_workdir))
-                    .or_else(|| current_branch(Path::new(project_workdir)));
-                let sw = SessionWorkdir {
-                    session_id: sid.to_string(),
-                    mode: WorkdirMode::ReadOnly,
-                    path: project_workdir.to_string(),
-                    base_branch: branch.clone(),
-                    branch_name: branch,
-                    is_worktree: false,
-                    created_at: Utc::now(),
-                };
-                let _ = self.storage.upsert_session_workdir(&sw);
-                self.session_workdirs.insert(sid.to_string(), sw);
-            }
             WorkdirMode::Isolated => {
                 let repo = PathBuf::from(project_workdir);
                 if !is_git_repo(&repo) {
@@ -755,11 +735,9 @@ impl SameAppView {
                         self.session_workdirs.insert(sid.to_string(), sw);
                     }
                     Err(err) => {
-                        // Do not silently write into the shared checkout when
-                        // Isolated was requested: fall back to ReadOnly and warn.
                         let sw = SessionWorkdir {
                             session_id: sid.to_string(),
-                            mode: WorkdirMode::ReadOnly,
+                            mode: WorkdirMode::Shared,
                             path: project_workdir.to_string(),
                             base_branch: base.clone(),
                             branch_name: base,
@@ -773,10 +751,10 @@ impl SameAppView {
                             NoteKind::Warning,
                             match lang {
                                 Language::Ja => format!(
-                                    "Worktree の自動作成に失敗したため読取専用で開始しました（{err:#}）。共有へ切り替える場合はヘッダーから選択してください。"
+                                    "Worktree の自動作成に失敗したため共有モードで開始しました（{err:#}）。"
                                 ),
                                 Language::En => format!(
-                                    "Failed to create isolated worktree ({err:#}); started in Read Only to protect the shared checkout."
+                                    "Failed to create isolated worktree ({err:#}); started in Shared mode."
                                 ),
                             },
                         );
@@ -801,13 +779,6 @@ impl SameAppView {
                     "実行中は作業環境を変更できません",
                     "Cannot change working directory mode while running",
                 ),
-            );
-            return;
-        }
-        if self.is_party_leader_session_authoritative(sid) && mode != WorkdirMode::ReadOnly {
-            self.note(
-                NoteKind::Info,
-                super::quest::party_leader_read_only_tooltip(lang),
             );
             return;
         }
@@ -838,28 +809,7 @@ impl SameAppView {
         };
         let base_str = simplify_path(&base.to_string_lossy());
         match mode {
-            WorkdirMode::Shared | WorkdirMode::ReadOnly => {
-                if mode == WorkdirMode::ReadOnly {
-                    if let Some(sess) = self.sessions.iter().find(|s| s.id == sid).cloned() {
-                        let scope = self.session_provider_scope(&sess);
-                        let caps = self
-                            .config
-                            .provider_for_scope(&sess.provider_id, scope)
-                            .as_ref()
-                            .map(AgentManager::provider_capabilities);
-                        if caps.is_some_and(|c| !c.supports_read_only) {
-                            self.note(
-                                NoteKind::Warning,
-                                t(
-                                    lang,
-                                    "このプロバイダは完全な Read Only 制御を保証できません",
-                                    "This provider cannot guarantee strict Read Only enforcement",
-                                ),
-                            );
-                            return;
-                        }
-                    }
-                }
+            WorkdirMode::Shared => {
                 let branch = self
                     .cached_branch_for_path(&base)
                     .or_else(|| current_branch(&base));
@@ -946,21 +896,14 @@ impl SameAppView {
             );
             return;
         }
-        if self.is_party_leader_session_authoritative(sid) {
-            self.note(
-                NoteKind::Info,
-                super::quest::party_leader_read_only_tooltip(lang),
-            );
-            return;
-        }
         // "No project" sessions stay in their own folder, as when creating one.
         if self.scratch_root_of_session(sid).is_some() {
             self.note(
                 NoteKind::Warning,
                 t(
                     lang,
-                    "「プロジェクトなし」のセッションでは Worktree を使えません（Shared / Read Only は利用可能です）",
-                    "\"No project\" sessions cannot use a worktree (Shared / Read Only are available)",
+                    "「プロジェクトなし」のセッションでは Worktree を使えません",
+                    "\"No project\" sessions cannot use a worktree",
                 ),
             );
             return;
@@ -1615,11 +1558,6 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.config.language;
-        if self.is_party_leader_session_cached(&session.id) {
-            // The Leader's Read Only (delegation only) lock is shown once, as the
-            // mode chip inside the composer; the header stays free of it.
-            return div().into_any_element();
-        }
         let sid = session.id.clone();
         let sw = self.session_workdir_record(&sid);
         let mode = sw.as_ref().map(|w| w.mode).unwrap_or(WorkdirMode::Shared);
@@ -1630,7 +1568,6 @@ impl SameAppView {
         let label = match (mode, branch_badge.as_deref()) {
             (WorkdirMode::Isolated, Some(br)) => format!("⎇ {br} ▾"),
             (WorkdirMode::Isolated, None) => format!("⎇ {} ▾", t(lang, "Worktree", "Worktree")),
-            (WorkdirMode::ReadOnly, _) => format!("🔒 {} ▾", t(lang, "読取専用", "Read Only")),
             (WorkdirMode::Shared, _) => format!("📁 {} ▾", t(lang, "共有", "Shared")),
         };
 
@@ -1644,8 +1581,8 @@ impl SameAppView {
             .disabled(running)
             .tooltip(t(
                 lang,
-                "セッションの作業環境（共有 / Git Worktree 分離 / 読取専用）",
-                "Session working environment (Shared / Isolated Git Worktree / Read Only)",
+                "セッションの作業環境（共有 / Git Worktree 分離）",
+                "Session working environment (Shared / Isolated Git Worktree)",
             ))
             .label(label)
             .dropdown_menu(move |menu, _, _| {

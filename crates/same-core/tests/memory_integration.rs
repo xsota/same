@@ -135,7 +135,6 @@ fn project_isolation_across_search_get_propose_approve_and_injection() -> Result
             budget_tokens: 1500,
             include_personal: false,
             native_mcp_enabled: true,
-            read_only: false,
         },
     );
     let rendered = payload.rendered_prompt.expect("rendered prompt");
@@ -368,7 +367,6 @@ fn memory_injection_enforces_token_budget_and_redacts_secrets() {
             budget_tokens: 400,
             include_personal: false,
             native_mcp_enabled: true,
-            read_only: true,
         },
     );
     let rendered = payload.rendered_prompt.expect("rendered");
@@ -384,7 +382,6 @@ fn memory_injection_enforces_token_budget_and_redacts_secrets() {
     assert!(rendered.contains("omitted due to token budget"));
     assert!(!rendered.contains("sk-1234567890abcdef1234567890abcdef"));
     assert!(!rendered.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
-    assert!(rendered.contains("Read Only"));
 }
 
 #[test]
@@ -540,7 +537,6 @@ fn provider_search_does_not_leak_redacted_secrets_and_pin_bumps_revision() -> Re
             budget_tokens: 1500,
             include_personal: true,
             native_mcp_enabled: true,
-            read_only: false,
         },
     );
     let rendered = personal_only.rendered_prompt.expect("guidance");

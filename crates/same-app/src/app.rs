@@ -4808,6 +4808,8 @@ impl SameAppView {
                 remaining,
             } => {
                 self.quest_ui.triaging_permissions.remove(&request_id);
+                self.quest_ui.triaging_permission_keys.remove(&request_id);
+                self.quest_ui.escalated_permission_keys.remove(&request_id);
                 self.pending_permissions
                     .retain(|p| p.request_id != request_id);
                 if self.is_selected_session(&session_id) {
@@ -5544,48 +5546,31 @@ impl SameAppView {
         }
 
         let workdir_mode = self.session_workdir_mode(&session.id);
-        let read_only = workdir_mode == WorkdirMode::ReadOnly;
         let quest_enabled = self.quest_extension_enabled_from_storage();
-        // Load the Quest attached to this session (if any) directly from SQLite so handover,
-        // ReadOnly enforcement, and MCP updates are always authoritative. Fail closed if a
-        // quest_id is attached but cannot be loaded or when `same.quest` is disabled.
-        let (session_quest, quest_lookup_failed) = match session.quest_id.as_deref() {
-            Some(_) if !quest_enabled => (None, true),
-            Some(qid) => match self.storage.get_quest_scoped(qid, &project.id) {
-                Ok(Some(q)) => (Some(q), false),
-                Ok(None) | Err(_) => (None, true),
-            },
-            None => (None, false),
+        // Load the Quest attached to this session (if any) directly from SQLite so handover
+        // and MCP updates are always authoritative. When `same.quest` is disabled, omit
+        // Quest context and Quest MCP tools while letting the session continue normally.
+        let session_quest = match session.quest_id.as_deref() {
+            Some(qid) if quest_enabled => self
+                .storage
+                .get_quest_scoped(qid, &project.id)
+                .ok()
+                .flatten(),
+            _ => None,
         };
         let active_leader_quest = session_quest
             .as_ref()
             .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
         let is_party_leader = quest_enabled && active_leader_quest.is_some();
-        let is_former_leader = quest_enabled
-            && session_quest
-                .as_ref()
-                .is_some_and(|q| q.leader_session_id.is_some() && !is_party_leader);
-        let exec_policy = quest::resolve_chat_session_execution_policy(
-            self.session_mode(&session),
-            read_only,
-            quest_lookup_failed,
-            session_quest.as_ref().map(|q| q.status),
-            session_quest
-                .as_ref()
-                .is_some_and(|q| q.leader_session_id.is_some()),
-            is_party_leader,
-            is_former_leader,
-        );
+        let mode = self.session_mode(&session);
 
-        if AgentManager::validate_prompt_mode(&provider, exec_policy.mode, exec_policy.read_only)
-            .is_err()
-        {
+        if AgentManager::validate_prompt_mode(&provider, mode).is_err() {
             self.note(
                 NoteKind::Warning,
                 t(
                     lang,
-                    "このプロバイダは計画モードまたは Read Only に対応していません。プロバイダかモードを切り替えてください。",
-                    "This provider cannot enforce Plan or Read Only. Change the provider or mode to send this prompt.",
+                    "このプロバイダは計画モードに対応していません。プロバイダかモードを切り替えてください。",
+                    "This provider does not support Plan mode. Change the provider or mode to send this prompt.",
                 ),
             );
             return;
@@ -5808,7 +5793,6 @@ impl SameAppView {
                     budget_tokens: self.config.memory.inject_budget_tokens,
                     include_personal: global_mem_enabled,
                     native_mcp_enabled: proj_mem_enabled || global_mem_enabled,
-                    read_only: exec_policy.read_only,
                 },
             );
             payload.rendered_prompt
@@ -5830,7 +5814,6 @@ impl SameAppView {
                 q,
                 latest_plan.as_ref(),
                 &questions,
-                !exec_policy.allow_quest_planning_mutations,
             )
         });
         let quest_leader_prefix: Option<String> = quest_state_snapshot.as_ref().map(|state| {
@@ -6020,7 +6003,6 @@ impl SameAppView {
         }
         let codex_command = agent_command.as_ref().and_then(|c| c.codex.clone());
 
-        let mode = exec_policy.mode;
         let exec = self.exec_pref();
         // A command is sent as typed: `$skill` mentions in it must not add a
         // skill header in front of the `/name`.
@@ -6113,7 +6095,6 @@ impl SameAppView {
             attachments,
             exec,
             mode,
-            read_only: exec_policy.read_only,
             fallback_handoff_prompt,
             codex_command,
             skill_delivery: None,
@@ -6143,11 +6124,8 @@ impl SameAppView {
                 },
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                allow_quest_planning_mutations: quest_enabled
-                    && exec_policy.allow_quest_planning_mutations,
                 task_id: None,
                 attempt_id: None,
-                allow_task_reporting_in_read_only: false,
                 quest_extension_enabled: quest_enabled,
             }),
         });
@@ -7440,7 +7418,6 @@ impl SameAppView {
                         };
                         let wd_badge = match self.session_workdir_mode(&s.id) {
                             WorkdirMode::Isolated => " ⎇",
-                            WorkdirMode::ReadOnly => " 🔒",
                             WorkdirMode::Shared => "",
                         };
                         let model_tag = s
@@ -11637,12 +11614,11 @@ impl SameAppView {
         let (body, plan) = split_plan(raw_body);
         let plan = plan.map(str::to_string);
         let error = error.map(str::to_string);
-        // Only the session's latest reply offers to implement its plan (never on ReadOnly Party Leaders).
+        // Only the session's latest reply offers to implement its plan.
         let plan_actionable = !is_live
             && !compact
             && self.messages.last().is_some_and(|m| m.id == msg.id)
-            && !self.is_session_running(&msg.session_id)
-            && !self.is_party_leader_session_cached(&msg.session_id);
+            && !self.is_session_running(&msg.session_id);
 
         div()
             .v_flex()

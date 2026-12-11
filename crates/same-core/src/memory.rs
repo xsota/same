@@ -413,7 +413,6 @@ pub struct MemoryInjectionOptions {
     pub budget_tokens: usize,
     pub include_personal: bool,
     pub native_mcp_enabled: bool,
-    pub read_only: bool,
 }
 
 impl Default for MemoryInjectionOptions {
@@ -422,7 +421,6 @@ impl Default for MemoryInjectionOptions {
             budget_tokens: DEFAULT_MEMORY_INJECT_BUDGET_TOKENS,
             include_personal: false,
             native_mcp_enabled: true,
-            read_only: false,
         }
     }
 }
@@ -471,11 +469,7 @@ SAME manages durable project knowledge independently of any single AI provider o
 
 /// Concise core guidance injected directly at session start when Native MCP is enabled,
 /// ensuring essential memory behavior does not depend on automatic skill discovery.
-fn render_core_memory_guidance(
-    has_project_memory: bool,
-    include_personal: bool,
-    read_only: bool,
-) -> String {
+fn render_core_memory_guidance(has_project_memory: bool, include_personal: bool) -> String {
     let mut lines = vec!["[SAME Memory Guidance]".to_string()];
     match (has_project_memory, include_personal) {
         (true, true) => {
@@ -500,10 +494,6 @@ fn render_core_memory_guidance(
         lines.push(
             "- Memory write/proposal tools are unavailable when Project Memory is disabled."
                 .to_string(),
-        );
-    } else if read_only {
-        lines.push(
-            "- This session is Read Only: memory write/proposal tools are disabled.".to_string(),
         );
     } else {
         lines.push(
@@ -577,7 +567,6 @@ impl MemoryContextBuilder {
                 Some(render_core_memory_guidance(
                     project_id.is_some(),
                     opts.include_personal,
-                    opts.read_only,
                 ))
             } else {
                 None
