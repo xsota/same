@@ -63,8 +63,19 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked
 
+      # Kernel boundary check (docs/extensions/DESIGN.md §8.4). Fails when a Quest
+      # symbol remains in same-core / same-acp / same-mcp / same-agent outside the
+      # allowlist, when an allowlist entry is unused, or when a Kernel crate depends
+      # on same-ext-quest. Invoked through cargo directly (no sh wrapper) so it runs
+      # identically on all three OSes.
+      - name: Kernel boundary check
+        run: cargo test -p same-ext-quest --test kernel_boundary --locked -- --nocapture
+
       - name: Test workspace
         run: cargo test --workspace --locked
 
+      # Clippy runs without `-D warnings` on purpose: the workspace carries
+      # pre-existing warnings. Linux Phase 2: 65 diagnostics (78 warning lines),
+      # down from 71 diagnostics (82 lines) at 20dd9bd. See DESIGN.md §9.3.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
