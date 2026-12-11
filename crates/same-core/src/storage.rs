@@ -787,13 +787,18 @@ impl Storage {
             if current_ver < 9 {
                 // Legacy `WorkdirMode::ReadOnly` sessions previously overrode their stored
                 // approval mode to Plan. When migrating them to `shared`, downgrade any
-                // writable or unset approval mode to `ask` so upgrading never silently
-                // enables unprompted writes in the shared checkout.
+                // writable or unset approval mode on both `sessions` and `party_members`
+                // to `ask` so upgrading never silently enables unprompted writes.
                 tx.execute_batch(
                     "
                     UPDATE sessions
                     SET approval_mode = 'ask'
                     WHERE id IN (SELECT session_id FROM session_workdirs WHERE mode = 'read_only')
+                      AND (approval_mode IS NULL OR approval_mode IN ('accept_edits', 'full_access'));
+
+                    UPDATE party_members
+                    SET approval_mode = 'ask'
+                    WHERE session_id IN (SELECT session_id FROM session_workdirs WHERE mode = 'read_only')
                       AND (approval_mode IS NULL OR approval_mode IN ('accept_edits', 'full_access'));
 
                     UPDATE session_workdirs
@@ -6195,6 +6200,28 @@ mod tests {
                  VALUES (?1, 'shared', '/tmp/p', 0, ?2)",
                 params![&s_shared.id, now],
             )?;
+            // Also seed a legacy Quest party member bound to `s_full` with `full_access`
+            // to ensure v9 downgrades `party_members.approval_mode` as well.
+            conn.execute(
+                "INSERT INTO quests (id, project_id, title, goal, status, created_at, updated_at)
+                 VALUES ('q-v9', ?1, 'Legacy Q', 'Goal', 'running', ?2, ?2)",
+                params![&proj.id, now],
+            )?;
+            conn.execute(
+                "INSERT INTO quest_plans (id, quest_id, revision, status, summary, party_members_json, tasks_json, created_at, updated_at)
+                 VALUES ('p-v9', 'q-v9', 1, 'approved', 's', '[]', '[]', ?1, ?1)",
+                params![now],
+            )?;
+            conn.execute(
+                "INSERT INTO quest_runs (id, quest_id, plan_id, plan_revision, status, max_concurrency, max_retries, started_at, updated_at)
+                 VALUES ('r-v9', 'q-v9', 'p-v9', 1, 'paused', 1, 1, ?1, ?1)",
+                params![now],
+            )?;
+            conn.execute(
+                "INSERT INTO party_members (id, run_id, quest_id, planned_member_id, name, role, approval_mode, session_id, status, updated_at)
+                 VALUES ('m-v9', 'r-v9', 'q-v9', 'pm-1', 'Dev', 'Developer', 'full_access', ?1, 'paused', ?2)",
+                params![&s_full.id, now],
+            )?;
             conn.execute_batch("PRAGMA user_version = 8;")?;
         }
 
@@ -6217,6 +6244,9 @@ mod tests {
             by_title("Shared").approval_mode,
             Some(ApprovalMode::FullAccess)
         );
+        let members = reopened.list_party_members("r-v9")?;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].approval_mode, Some(ApprovalMode::Ask));
         for title in ["Full", "Default", "Plan", "Shared"] {
             let sw = reopened
                 .get_session_workdir(&by_title(title).id)?

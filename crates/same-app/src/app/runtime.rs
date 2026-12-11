@@ -2245,10 +2245,10 @@ impl SameAppView {
             .retain(|_, req| req.session_id != session_id);
         self.quest_ui
             .triaging_permission_keys
-            .retain(|_, (_, sid, _)| sid != session_id);
+            .retain(|_, (_, sid, _, _)| sid != session_id);
         self.quest_ui
             .escalated_permission_keys
-            .retain(|_, (_, sid, _)| sid != session_id);
+            .retain(|_, (_, sid, _, _)| sid != session_id);
         let in_flight_inst = self
             .quest_ui
             .in_flight_member_instructions
@@ -2546,16 +2546,16 @@ impl SameAppView {
         }
         let sid = &request.session_id;
         // Identify whether this session belongs to a Party Member in a Quest run.
-        let (run_id, quest_id, active_task_title) =
+        let (run_id, quest_id, active_task_id, active_task_title) =
             if let Ok(Some((task, _attempt))) = self.storage.get_active_attempt_for_session(sid) {
-                (task.run_id, task.quest_id, Some(task.title))
+                (task.run_id, task.quest_id, Some(task.id), Some(task.title))
             } else if let Some((inst_run_id, _, true)) =
                 self.quest_ui.in_flight_member_instructions.get(sid)
             {
                 let Ok(Some(run)) = self.storage.get_quest_run(inst_run_id) else {
                     return false;
                 };
-                (run.id, run.quest_id, None)
+                (run.id, run.quest_id, None, None)
             } else {
                 return false;
             };
@@ -2610,7 +2610,7 @@ impl SameAppView {
             &detail,
             request.diff.as_deref(),
         )
-        .map(|sig| (run_id.clone(), sid.clone(), sig));
+        .map(|sig| (run_id.clone(), sid.clone(), active_task_id.clone(), sig));
 
         if let Some(ref key) = cache_key {
             if let Some(&cached) = self.quest_ui.cached_member_permissions.get(key) {

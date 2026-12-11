@@ -964,9 +964,6 @@ pub struct SameAppView {
     pending_provider_switch: Option<parallel::PendingProviderSwitch>,
     pending_worktree_confirm: Option<parallel::PendingWorktreeConfirm>,
     session_workdirs: HashMap<String, SessionWorkdir>,
-    /// Sessions where automatic isolated worktree creation failed; prompt submission
-    /// stays blocked until the user retries worktree creation or explicitly picks Shared.
-    blocked_isolated_sessions: HashSet<String>,
     cached_worktrees: Vec<same_core::WorktreeInfo>,
     /// Cached metadata for running/waiting sessions (avoids SQLite lookups during render).
     active_session_meta: HashMap<String, Session>,
@@ -1472,7 +1469,6 @@ impl SameAppView {
             pending_provider_switch: None,
             pending_worktree_confirm: None,
             session_workdirs: HashMap::new(),
-            blocked_isolated_sessions: HashSet::new(),
             cached_worktrees: Vec::new(),
             active_session_meta: HashMap::new(),
             workspace_files_generation: 0,
@@ -5549,7 +5545,7 @@ impl SameAppView {
             return;
         }
 
-        if self.blocked_isolated_sessions.contains(&session.id) {
+        if self.session_has_unresolved_isolation(&session.id) {
             self.note(
                 NoteKind::Warning,
                 t(

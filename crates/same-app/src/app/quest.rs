@@ -23,8 +23,13 @@ use same_core::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// Per-run, per-session, per-task cache key for Party Member permission decisions:
+/// `(run_id, session_id, task_id_or_none, lossless_operation_signature)`.
+pub(super) type QuestPermissionCacheKey = (String, String, Option<String>, String);
+
 /// Cached permission decision within an active Quest run so identical Party Member
-/// permission requests are not repeatedly triaged or escalated to the user.
+/// permission requests within the same task context are not repeatedly triaged or
+/// escalated to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum QuestPermissionCacheDecision {
     Approve,
@@ -77,13 +82,13 @@ pub(super) struct QuestUiState {
     /// Party Member `PermissionRequest`s currently being triaged by the Party Leader before
     /// deciding whether user approval is genuinely required (`request_id -> PermissionRequest`).
     pub triaging_permissions: HashMap<String, same_core::PermissionRequest>,
-    /// Cache keys `(run_id, session_id, signature)` for requests currently in Leader triage.
-    pub triaging_permission_keys: HashMap<String, (String, String, String)>,
-    /// Cache keys `(run_id, session_id, signature)` for requests escalated to the user so their
-    /// decision can prevent repeated prompts for the exact same operation within the run.
-    pub escalated_permission_keys: HashMap<String, (String, String, String)>,
-    /// Per-run, per-session cached permission decisions (`(run_id, session_id, signature)`).
-    pub cached_member_permissions: HashMap<(String, String, String), QuestPermissionCacheDecision>,
+    /// Cache keys `(run_id, session_id, task_id, signature)` for requests currently in Leader triage.
+    pub triaging_permission_keys: HashMap<String, QuestPermissionCacheKey>,
+    /// Cache keys `(run_id, session_id, task_id, signature)` for requests escalated to the user so
+    /// persistent grants prevent repeated prompts for the exact same operation within the task.
+    pub escalated_permission_keys: HashMap<String, QuestPermissionCacheKey>,
+    /// Per-run, per-session, per-task cached permission decisions.
+    pub cached_member_permissions: HashMap<QuestPermissionCacheKey, QuestPermissionCacheDecision>,
     /// Additional user instructions queued while a Party Leader turn is busy (`leader_session_id -> Vec<String>`).
     pub pending_leader_instructions: HashMap<String, Vec<String>>,
     /// Quest run IDs that have tasks deferred due to temporary global concurrency limits,

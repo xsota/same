@@ -1283,7 +1283,7 @@ fn spawn_server_request(
                 title: "Grant additional permissions".to_string(),
                 description: desc,
                 options: vec![
-                    permissions::option("allow", "Allow for this turn", "allow_always"),
+                    permissions::option("allow", "Allow for this turn", "allow_once"),
                     permissions::option("deny", "Deny", "reject_once"),
                 ],
                 diff: None,

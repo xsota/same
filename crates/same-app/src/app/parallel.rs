@@ -469,14 +469,18 @@ impl SameAppView {
     /// session's or Quest's own scratch folder). Never touches the disk.
     pub(super) fn effective_workdir_for_session(&self, sid: &str) -> Option<PathBuf> {
         if let Some(sw) = self.session_workdirs.get(sid) {
-            return Some(PathBuf::from(&sw.path));
+            if !sw.path.is_empty() {
+                return Some(PathBuf::from(&sw.path));
+            }
         }
         // `self.session_workdirs` is preloaded for all sessions in the current
         // project, so only hit SQLite for sessions belonging to other projects.
         let in_current_project = self.sessions.iter().any(|s| s.id == sid);
         if !in_current_project {
             if let Ok(Some(sw)) = self.storage.get_session_workdir(sid) {
-                return Some(PathBuf::from(&sw.path));
+                if !sw.path.is_empty() {
+                    return Some(PathBuf::from(&sw.path));
+                }
             }
         }
         let (project_id, quest_id) = self.session_project_and_quest(sid)?;
@@ -486,6 +490,23 @@ impl SameAppView {
             sid,
             quest_id.as_deref(),
         ))
+    }
+
+    /// Returns true when the session requested `WorkdirMode::Isolated` but worktree
+    /// creation failed and has not yet been resolved (persisted across restarts as
+    /// `mode = Isolated`, `is_worktree = false`, `path = ""`).
+    pub(super) fn session_has_unresolved_isolation(&self, sid: &str) -> bool {
+        let is_unresolved = |sw: &SessionWorkdir| {
+            sw.mode == WorkdirMode::Isolated && !sw.is_worktree && sw.path.is_empty()
+        };
+        if let Some(sw) = self.session_workdirs.get(sid) {
+            return is_unresolved(sw);
+        }
+        self.storage
+            .get_session_workdir(sid)
+            .ok()
+            .flatten()
+            .is_some_and(|sw| is_unresolved(&sw))
     }
 
     pub(super) fn session_workdir_record(&self, sid: &str) -> Option<SessionWorkdir> {
@@ -735,7 +756,20 @@ impl SameAppView {
                         self.session_workdirs.insert(sid.to_string(), sw);
                     }
                     Err(err) => {
-                        self.blocked_isolated_sessions.insert(sid.to_string());
+                        // Persist an unresolved Isolated marker (`path = ""`, `is_worktree = false`)
+                        // so prompt submission stays blocked even across app restarts until the
+                        // user retries worktree creation or explicitly chooses Shared.
+                        let sw = SessionWorkdir {
+                            session_id: sid.to_string(),
+                            mode: WorkdirMode::Isolated,
+                            path: String::new(),
+                            base_branch: base,
+                            branch_name: None,
+                            is_worktree: false,
+                            created_at: Utc::now(),
+                        };
+                        let _ = self.storage.upsert_session_workdir(&sw);
+                        self.session_workdirs.insert(sid.to_string(), sw);
                         let lang = self.config.language;
                         self.note(
                             NoteKind::Warning,
@@ -814,7 +848,6 @@ impl SameAppView {
                 };
                 let _ = self.storage.upsert_session_workdir(&sw);
                 self.session_workdirs.insert(sid.to_string(), sw);
-                self.blocked_isolated_sessions.remove(sid);
                 self.agent_manager.release_session(sid);
                 self.reload_workspace_files(cx);
             }
@@ -849,7 +882,6 @@ impl SameAppView {
                         };
                         let _ = self.storage.upsert_session_workdir(&sw);
                         self.session_workdirs.insert(sid.to_string(), sw);
-                        self.blocked_isolated_sessions.remove(sid);
                         self.agent_manager.release_session(sid);
                         self.reload_workspace_files(cx);
                         self.refresh_clear_worktree_snapshot();
@@ -914,7 +946,6 @@ impl SameAppView {
         };
         let _ = self.storage.upsert_session_workdir(&sw);
         self.session_workdirs.insert(sid.to_string(), sw);
-        self.blocked_isolated_sessions.remove(sid);
         self.agent_manager.release_session(sid);
         self.reload_workspace_files(cx);
         self.note(

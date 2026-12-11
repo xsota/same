@@ -448,9 +448,10 @@ impl SameAppView {
         if let Some(cache_key) = self.quest_ui.escalated_permission_keys.remove(request_id) {
             if let (Some(req), Some(chosen_id)) = (answered.as_ref(), option_id.as_deref()) {
                 if let Some(opt) = req.options.iter().find(|o| o.id == chosen_id) {
-                    // Only cache explicit persistent grants (`allow_always`); never cache
-                    // single-use approvals (`allow_once`) or cancellations/denials.
-                    if opt.kind == "allow_always" {
+                    // Only cache explicit persistent grants (`allow_always` that are not
+                    // turn-scoped); never cache single-use/turn approvals or denials.
+                    if opt.kind == "allow_always" && !opt.name.to_ascii_lowercase().contains("turn")
+                    {
                         self.quest_ui.cached_member_permissions.insert(
                             cache_key,
                             super::quest::QuestPermissionCacheDecision::Approve,
