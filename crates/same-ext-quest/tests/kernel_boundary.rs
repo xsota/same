@@ -108,6 +108,9 @@ fn is_name_char(c: char) -> bool {
 }
 
 fn forbidden(name: &str) -> bool {
+    if QUEST_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+        return true;
+    }
     let mut words = Vec::new();
     let chars: Vec<_> = name.chars().collect();
     let mut start = 0;
@@ -206,9 +209,6 @@ fn scan(source: &str, mut hit: impl FnMut(usize, &str, &str, bool)) {
             offset += consumed;
         } else if let Some((token, prefix_len, consumed)) = string_token(rest) {
             let start = offset + prefix_len;
-            if QUEST_NAMES.contains(&token) && !forbidden(token) {
-                hit(start, token, token, true);
-            }
             let mut index = 0;
             while index < token.len() {
                 let sub = &token[index..];
@@ -396,7 +396,9 @@ fn recognizes_symbols_and_literals_but_skips_rust_comments() {
             let _ = r#"// quest_runs"#;
             let _ = br##"party_send_message"##;
             let _ = r"task_attempts";
+            let _ = "SELECT * FROM task_attempts";
         }
+        SELECT * FROM task_attempts;
     "####;
     let mut hits = Vec::new();
     scan(source, |offset, symbol, _, literal| {
@@ -415,6 +417,8 @@ fn recognizes_symbols_and_literals_but_skips_rust_comments() {
             ("quest_runs", true),
             ("party_send_message", true),
             ("task_attempts", true),
+            ("task_attempts", true),
+            ("task_attempts", false),
         ]
     );
 }
