@@ -34,6 +34,7 @@ A lightweight, local-first, multi-provider AI agent desktop workspace written in
 - **Centralized MCP Gateway**: Register stdio and Streamable HTTP MCP servers once in Settings (with standard `mcpServers` JSON import/export, OS credential store for tokens and multi-secret header/env bundles, and Global and Project overrides) and expose them uniformly to Claude Code, Codex, and ACP agents through the built-in `same mcp serve` stdio gateway.
 - **Project & Global Memory**: Store and search reusable knowledge locally (SQLite + FTS5). Review agent, session-extracted, and Quest-extracted proposals before they become active memory, and configure which approved entries are injected into session context.
 - **Quest Orchestration & Quest Board**: Turn complex, multi-step work into structured Quests (`Workspace -> Project -> Quest -> Session`, while keeping standalone quick sessions frictionless). Collaborate with a **Party Leader** to clarify intent, design a revisioned execution plan (party roster + acyclic task DAG), run approved Party Members in parallel (with isolated Git worktrees), monitor and intervene live on the **Quest Board**, confirm **Quest Clear** with structured final reports and opt-in Project Memory consolidation, and selectively inherit context into follow-up Quests.
+- **Built-in Extensions**: Enable or disable built-in extensions (starting with Quest / `same.quest`) in **Settings → Extensions**. Disabling an extension safely pauses active runs and hides its UI and MCP tools without deleting existing data, history, or Git worktrees.
 - **Streaming & Tool Visibility**: Real-time streaming responses, collapsible thinking/reasoning blocks, compact tool call summaries in chat with full details in the splittable right-pane **Tools** view, approval cards with diffs and keyboard answers for every provider, question and plan cards, OS notifications while in the background, and file/image attachments.
 - **Usage Dashboard**: Plan limits of Claude Code and Codex (5-hour and weekly windows, share used and left, time until reset) in one place, read from the CLIs without spending tokens.
 - **Local-First Storage**: All configuration (TOML) and conversation history (SQLite) are stored locally. Zero telemetry, no mandatory account.
@@ -153,11 +154,12 @@ Settings open from the ⚙ next to the version at the bottom of the sidebar or v
 
 ```
 crates/
-├── same-core/    # Domain models, SQLite storage, TOML config, EventBus
-├── same-acp/     # ACP v1 stdio JSON-RPC 2.0 client & protocol types
-├── same-mcp/     # Centralized MCP Gateway (rmcp), OS credential store, policy resolver
-├── same-agent/   # Provider-agnostic AgentRuntime, Capabilities, Provider adapters
-└── same-app/     # Native GPU-accelerated desktop GUI (GPUI + gpui-component)
+├── same-core/       # Domain models, SQLite storage, TOML config, EventBus
+├── same-ext-quest/  # Official Quest native extension (domain, SQLite store, MCP tools)
+├── same-acp/        # ACP v1 stdio JSON-RPC 2.0 client & protocol types
+├── same-mcp/        # Centralized MCP Gateway (rmcp), OS credential store, policy resolver
+├── same-agent/      # Provider-agnostic AgentRuntime, Capabilities, Provider adapters
+└── same-app/        # Native GPU-accelerated desktop GUI (GPUI + gpui-component)
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
