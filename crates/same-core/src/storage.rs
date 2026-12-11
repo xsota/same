@@ -781,6 +781,31 @@ impl Storage {
             }
             tx.commit()?;
         }
+        if user_version < 9 {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if current_ver < 9 {
+                // Legacy `WorkdirMode::ReadOnly` sessions previously overrode their stored
+                // approval mode to Plan. When migrating them to `shared`, downgrade any
+                // writable or unset approval mode to `ask` so upgrading never silently
+                // enables unprompted writes in the shared checkout.
+                tx.execute_batch(
+                    "
+                    UPDATE sessions
+                    SET approval_mode = 'ask'
+                    WHERE id IN (SELECT session_id FROM session_workdirs WHERE mode = 'read_only')
+                      AND (approval_mode IS NULL OR approval_mode IN ('accept_edits', 'full_access'));
+
+                    UPDATE session_workdirs
+                    SET mode = 'shared'
+                    WHERE mode = 'read_only';
+
+                    PRAGMA user_version = 9;
+                    ",
+                )?;
+            }
+            tx.commit()?;
+        }
         // Retention: when a session or Quest was archived (sessions already
         // had an `archived` flag; Quests get one).
         for (table, col, def) in [
@@ -6133,6 +6158,73 @@ mod tests {
         assert_eq!(plan2_approved.party_members.len(), 2);
         let prior_run = storage.get_quest_run(&run1.id)?.unwrap();
         assert_eq!(prior_run.status, crate::QuestRunStatus::Cancelled);
+        Ok(())
+    }
+
+    #[test]
+    fn v9_migration_downgrades_legacy_read_only_sessions_to_ask() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("same-v9-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("same.db");
+
+        // Create a v8 database with legacy `read_only` session_workdirs rows.
+        {
+            let storage = Storage::open(&db_path)?;
+            let ws = storage.ensure_default_workspace()?;
+            let proj = storage.create_project(&ws.id, "P", "/tmp/p", "")?;
+            let s_full = storage.create_session(&proj.id, None, "Full", "claude", None)?;
+            let s_none = storage.create_session(&proj.id, None, "Default", "claude", None)?;
+            let s_plan = storage.create_session(&proj.id, None, "Plan", "claude", None)?;
+            let s_shared = storage.create_session(&proj.id, None, "Shared", "claude", None)?;
+
+            storage.set_session_approval_mode(&s_full.id, Some(ApprovalMode::FullAccess))?;
+            storage.set_session_approval_mode(&s_plan.id, Some(ApprovalMode::Plan))?;
+            storage.set_session_approval_mode(&s_shared.id, Some(ApprovalMode::FullAccess))?;
+
+            let now = Utc::now().to_rfc3339();
+            let conn = storage.conn.lock().unwrap();
+            for sid in [&s_full.id, &s_none.id, &s_plan.id] {
+                conn.execute(
+                    "INSERT INTO session_workdirs (session_id, mode, path, is_worktree, created_at)
+                     VALUES (?1, 'read_only', '/tmp/p', 0, ?2)",
+                    params![sid, now],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO session_workdirs (session_id, mode, path, is_worktree, created_at)
+                 VALUES (?1, 'shared', '/tmp/p', 0, ?2)",
+                params![&s_shared.id, now],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 8;")?;
+        }
+
+        // Reopen to trigger v8 -> v9 migration.
+        let reopened = Storage::open(&db_path)?;
+        let projects = reopened.list_projects(&reopened.ensure_default_workspace()?.id)?;
+        let sessions = reopened.list_sessions(&projects[0].id)?;
+        let by_title = |title: &str| {
+            sessions
+                .iter()
+                .find(|s| s.title == title)
+                .cloned()
+                .unwrap()
+        };
+
+        assert_eq!(by_title("Full").approval_mode, Some(ApprovalMode::Ask));
+        assert_eq!(by_title("Default").approval_mode, Some(ApprovalMode::Ask));
+        assert_eq!(by_title("Plan").approval_mode, Some(ApprovalMode::Plan));
+        assert_eq!(
+            by_title("Shared").approval_mode,
+            Some(ApprovalMode::FullAccess)
+        );
+        for title in ["Full", "Default", "Plan", "Shared"] {
+            let sw = reopened
+                .get_session_workdir(&by_title(title).id)?
+                .unwrap();
+            assert_eq!(sw.mode, WorkdirMode::Shared);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

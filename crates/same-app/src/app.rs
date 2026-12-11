@@ -964,6 +964,9 @@ pub struct SameAppView {
     pending_provider_switch: Option<parallel::PendingProviderSwitch>,
     pending_worktree_confirm: Option<parallel::PendingWorktreeConfirm>,
     session_workdirs: HashMap<String, SessionWorkdir>,
+    /// Sessions where automatic isolated worktree creation failed; prompt submission
+    /// stays blocked until the user retries worktree creation or explicitly picks Shared.
+    blocked_isolated_sessions: HashSet<String>,
     cached_worktrees: Vec<same_core::WorktreeInfo>,
     /// Cached metadata for running/waiting sessions (avoids SQLite lookups during render).
     active_session_meta: HashMap<String, Session>,
@@ -1469,6 +1472,7 @@ impl SameAppView {
             pending_provider_switch: None,
             pending_worktree_confirm: None,
             session_workdirs: HashMap::new(),
+            blocked_isolated_sessions: HashSet::new(),
             cached_worktrees: Vec::new(),
             active_session_meta: HashMap::new(),
             workspace_files_generation: 0,
@@ -5542,6 +5546,18 @@ impl SameAppView {
             .can_start_prompt(&session.id, &provider.id)
         {
             self.note(NoteKind::Warning, format!("{err:#}"));
+            return;
+        }
+
+        if self.blocked_isolated_sessions.contains(&session.id) {
+            self.note(
+                NoteKind::Warning,
+                t(
+                    lang,
+                    "Worktree の自動作成に失敗したため送信を保留しています。ヘッダーの作業環境メニューから Worktree を再作成するか、明示的に「共有 (Shared)」を選択してください。",
+                    "Sending is blocked because isolated worktree creation failed. Retry worktree creation or explicitly choose Shared from the working environment menu in the header.",
+                ),
+            );
             return;
         }
 

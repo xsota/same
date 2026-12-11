@@ -2605,8 +2605,12 @@ impl SameAppView {
             request.description.clone()
         };
 
-        let cache_key = super::quest::quest_permission_signature(&request.title, &detail)
-            .map(|sig| (run_id.clone(), sid.clone(), sig));
+        let cache_key = super::quest::quest_permission_signature(
+            &request.title,
+            &detail,
+            request.diff.as_deref(),
+        )
+        .map(|sig| (run_id.clone(), sid.clone(), sig));
 
         if let Some(ref key) = cache_key {
             if let Some(&cached) = self.quest_ui.cached_member_permissions.get(key) {

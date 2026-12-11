@@ -448,15 +448,12 @@ impl SameAppView {
         if let Some(cache_key) = self.quest_ui.escalated_permission_keys.remove(request_id) {
             if let (Some(req), Some(chosen_id)) = (answered.as_ref(), option_id.as_deref()) {
                 if let Some(opt) = req.options.iter().find(|o| o.id == chosen_id) {
-                    if opt.kind.starts_with("allow") {
+                    // Only cache explicit persistent grants (`allow_always`); never cache
+                    // single-use approvals (`allow_once`) or cancellations/denials.
+                    if opt.kind == "allow_always" {
                         self.quest_ui.cached_member_permissions.insert(
                             cache_key,
                             super::quest::QuestPermissionCacheDecision::Approve,
-                        );
-                    } else if opt.kind == "reject_always" {
-                        self.quest_ui.cached_member_permissions.insert(
-                            cache_key,
-                            super::quest::QuestPermissionCacheDecision::Deny,
                         );
                     }
                 }

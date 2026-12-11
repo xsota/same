@@ -127,7 +127,7 @@ fn upgrading_existing_v7_db_keeps_quest_enabled_and_data_unchanged() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 8);
+        assert!(ver >= 8, "expected user_version >= 8, got {ver}");
         let mig_ver: i64 = conn
             .query_row(
                 "SELECT version FROM extension_migrations WHERE extension_id = ?1",

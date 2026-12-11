@@ -735,26 +735,16 @@ impl SameAppView {
                         self.session_workdirs.insert(sid.to_string(), sw);
                     }
                     Err(err) => {
-                        let sw = SessionWorkdir {
-                            session_id: sid.to_string(),
-                            mode: WorkdirMode::Shared,
-                            path: project_workdir.to_string(),
-                            base_branch: base.clone(),
-                            branch_name: base,
-                            is_worktree: false,
-                            created_at: Utc::now(),
-                        };
-                        let _ = self.storage.upsert_session_workdir(&sw);
-                        self.session_workdirs.insert(sid.to_string(), sw);
+                        self.blocked_isolated_sessions.insert(sid.to_string());
                         let lang = self.config.language;
                         self.note(
                             NoteKind::Warning,
                             match lang {
                                 Language::Ja => format!(
-                                    "Worktree の自動作成に失敗したため共有モードで開始しました（{err:#}）。"
+                                    "Worktree の自動作成に失敗したため送信を保留しました（{err:#}）。ヘッダーの作業環境メニューから再作成するか、明示的に「共有 (Shared)」を選択してください。"
                                 ),
                                 Language::En => format!(
-                                    "Failed to create isolated worktree ({err:#}); started in Shared mode."
+                                    "Failed to create isolated worktree ({err:#}); sending is blocked until you retry or explicitly choose Shared from the header menu."
                                 ),
                             },
                         );
@@ -824,6 +814,7 @@ impl SameAppView {
                 };
                 let _ = self.storage.upsert_session_workdir(&sw);
                 self.session_workdirs.insert(sid.to_string(), sw);
+                self.blocked_isolated_sessions.remove(sid);
                 self.agent_manager.release_session(sid);
                 self.reload_workspace_files(cx);
             }
@@ -858,6 +849,7 @@ impl SameAppView {
                         };
                         let _ = self.storage.upsert_session_workdir(&sw);
                         self.session_workdirs.insert(sid.to_string(), sw);
+                        self.blocked_isolated_sessions.remove(sid);
                         self.agent_manager.release_session(sid);
                         self.reload_workspace_files(cx);
                         self.refresh_clear_worktree_snapshot();
@@ -922,6 +914,7 @@ impl SameAppView {
         };
         let _ = self.storage.upsert_session_workdir(&sw);
         self.session_workdirs.insert(sid.to_string(), sw);
+        self.blocked_isolated_sessions.remove(sid);
         self.agent_manager.release_session(sid);
         self.reload_workspace_files(cx);
         self.note(

@@ -31,17 +31,22 @@ pub(super) enum QuestPermissionCacheDecision {
     Deny,
 }
 
-/// Normalizes a Party Member permission request into a stable signature for
-/// per-run, per-session deduplication. Returns `None` if both fields are empty.
-pub(super) fn quest_permission_signature(title: &str, detail: &str) -> Option<String> {
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let t = norm(title);
-    let d = norm(detail);
-    if t.is_empty() && d.is_empty() {
-        None
-    } else {
-        Some(format!("{t}\0{d}"))
+/// Builds a lossless signature for a Party Member permission request so per-run,
+/// per-session deduplication only matches identical operations (including exact
+/// whitespace and any file diff). Returns `None` when no concrete operation detail
+/// or diff is available.
+pub(super) fn quest_permission_signature(
+    title: &str,
+    detail: &str,
+    diff: Option<&str>,
+) -> Option<String> {
+    let t = title.trim();
+    let d = detail.trim();
+    let df = diff.map(str::trim).filter(|s| !s.is_empty());
+    if d.is_empty() && df.is_none() {
+        return None;
     }
+    Some(format!("{t}\0{d}\0{}", df.unwrap_or("")))
 }
 
 pub(super) struct QuestUiState {
@@ -2358,12 +2363,21 @@ mod tests {
     }
 
     #[test]
-    fn quest_permission_signature_normalizes_whitespace_and_rejects_empty() {
-        assert_eq!(quest_permission_signature("", "   "), None);
-        let a = quest_permission_signature("Run command", "  cargo   test\n--workspace ");
-        let b = quest_permission_signature("Run  command", "cargo test --workspace");
-        assert_eq!(a, b);
+    fn quest_permission_signature_is_lossless_and_includes_diff() {
+        // Requires concrete detail or diff so generic titles alone are never cached.
+        assert_eq!(quest_permission_signature("Run command", "   ", None), None);
+
+        // Preserves significant internal whitespace in arguments.
+        let a = quest_permission_signature("Run command", "echo 'a  b'", None);
+        let b = quest_permission_signature("Run command", "echo 'a b'", None);
+        assert_ne!(a, b);
         assert!(a.is_some());
+
+        // Distinguishes different patches on the same file.
+        let edit_a = quest_permission_signature("Edit a.rs", "", Some("+foo"));
+        let edit_b = quest_permission_signature("Edit a.rs", "", Some("+bar"));
+        assert_ne!(edit_a, edit_b);
+        assert!(edit_a.is_some());
     }
 
     fn sample_run(status: QuestRunStatus) -> QuestRun {
