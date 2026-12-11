@@ -9,14 +9,18 @@
 //! Layout: two-row header, needs-action strip ([`inbox`]), view tabs, and a right pane with
 //! `[詳細 (Inspector)] [Leader]` tabs (collapsible, resizable).
 
+use same_ext_quest::{QuestCrud, QuestRuntimeStore};
+
 mod dag;
 mod inbox;
 
-use super::quest::{approval_mode_short, icon_label, primary_action_for, quest_status_badge_label};
+use super::chat_strip::{
+    approval_mode_short, icon_label, primary_action_for, quest_status_badge_label,
+};
 use super::runtime::inspect_member_worktree_summary;
-use super::token_stats::{fmt_tokens, period_label, PERIODS as STATS_PERIODS};
-use super::usage::{fmt_duration, fmt_pct, local_time, QUOTA_REFRESH_SOON};
-use super::{MainView, NoteKind, SameAppView};
+use crate::app::token_stats::{fmt_tokens, period_label, PERIODS as STATS_PERIODS};
+use crate::app::usage::{fmt_duration, fmt_pct, local_time, QUOTA_REFRESH_SOON};
+use crate::app::{MainView, NoteKind, SameAppView};
 use crate::i18n::t;
 use crate::theme::{
     accent, accent_indicator, accent_text, status_amber, status_border, status_green, status_red,
@@ -36,20 +40,22 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
 };
 use gpui_kit_assets::IconName as LucideIcon;
-use same_core::{
-    InstructionSender, Language, LeaderEvent, MemberInstruction, PartyMemberRuntime,
-    PartyMemberStatus, PlannedPartyMember, Quest, QuestCompletionReport,
-    QuestCompletionReportInput, QuestInheritableSnapshot, QuestInheritanceRequest,
-    QuestInheritanceSelection, QuestPlan, QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
-    QuestRun, QuestRunStatus, QuestStatus, QuestTaskRuntime, QuestTaskStatus, QuotaReport,
-    StatsReport, TaskArtifact, TaskArtifactKind, TaskAttempt, TaskAttemptStatus, TaskFailureKind,
+use same_core::{Language, QuotaReport, StatsReport};
+use same_ext_quest::QuestStore;
+use same_ext_quest::{
+    InstructionSender, LeaderEvent, MemberInstruction, PartyMemberRuntime, PartyMemberStatus,
+    PlannedPartyMember, Quest, QuestCompletionReport, QuestCompletionReportInput,
+    QuestInheritableSnapshot, QuestInheritanceRequest, QuestInheritanceSelection, QuestPlan,
+    QuestPlanStatus, QuestQuestion, QuestQuestionStatus, QuestRun, QuestRunStatus, QuestStatus,
+    QuestTaskRuntime, QuestTaskStatus, TaskArtifact, TaskArtifactKind, TaskAttempt,
+    TaskAttemptStatus, TaskFailureKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QuestBoardTab {
+pub(in crate::app) enum QuestBoardTab {
     Kanban,
     Dag,
     Timeline,
@@ -58,7 +64,7 @@ pub(super) enum QuestBoardTab {
 }
 
 impl QuestBoardTab {
-    pub(super) const ALL: [QuestBoardTab; 5] = [
+    pub(in crate::app) const ALL: [QuestBoardTab; 5] = [
         QuestBoardTab::Kanban,
         QuestBoardTab::Dag,
         QuestBoardTab::Timeline,
@@ -66,7 +72,7 @@ impl QuestBoardTab {
         QuestBoardTab::PartyQuota,
     ];
 
-    pub(super) fn label(self, lang: Language) -> &'static str {
+    pub(in crate::app) fn label(self, lang: Language) -> &'static str {
         match self {
             QuestBoardTab::Kanban => t(lang, "カンバン", "Kanban"),
             QuestBoardTab::Dag => t(lang, "依存グラフ (DAG)", "Dependency Graph"),
@@ -88,7 +94,7 @@ impl QuestBoardTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QuestBoardOverlay {
+pub(in crate::app) enum QuestBoardOverlay {
     None,
     ClearConfirmation,
     InheritQuest,
@@ -97,7 +103,7 @@ pub(super) enum QuestBoardOverlay {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct QuestClearDraft {
+pub(in crate::app) struct QuestClearDraft {
     pub quest_id: String,
     pub criteria_checked: Vec<bool>,
     pub extract_memory: bool,
@@ -117,7 +123,7 @@ pub(super) struct QuestClearDraft {
 /// Stores sorted blocker identities (not just counts) so replacing one blocker with another
 /// invalidates any prior acknowledgement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ClearPrecheck {
+pub(in crate::app) struct ClearPrecheck {
     /// Member IDs whose isolated worktree has commits not merged into the merge target.
     pub unmerged_worktrees: Vec<String>,
     /// Member IDs whose isolated worktree has uncommitted changes.
@@ -130,7 +136,7 @@ pub(super) struct ClearPrecheck {
 
 /// Quest Clear may be submitted when there are no blockers, or when the user acknowledged
 /// exactly the current blocker set (a changed set needs a fresh acknowledgement).
-pub(super) fn clear_confirm_allowed(
+pub(in crate::app) fn clear_confirm_allowed(
     pre: &ClearPrecheck,
     acknowledged: Option<&ClearPrecheck>,
 ) -> bool {
@@ -138,7 +144,7 @@ pub(super) fn clear_confirm_allowed(
 }
 
 impl ClearPrecheck {
-    pub(super) fn has_blockers(&self) -> bool {
+    pub(in crate::app) fn has_blockers(&self) -> bool {
         !self.unmerged_worktrees.is_empty()
             || !self.dirty_worktrees.is_empty()
             || !self.unmet_criteria.is_empty()
@@ -250,7 +256,7 @@ fn resolve_merge_target_ref(
 
 /// Right-hand pane tab of the Quest Board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BoardRightTab {
+pub(in crate::app) enum BoardRightTab {
     /// Selected task inspector (details, actions, member instruction).
     Inspector,
     /// Party Leader side chat (+ open questions).
@@ -259,7 +265,7 @@ pub(super) enum BoardRightTab {
 
 /// Kanban card density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CardDensity {
+pub(in crate::app) enum CardDensity {
     /// 3-row card: ID + status dot + warning / title (max 2 lines) / @assignee · artifacts · attempts.
     Standard,
     /// Single-row card.
@@ -267,7 +273,7 @@ pub(super) enum CardDensity {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct QuestInheritDraft {
+pub(in crate::app) struct QuestInheritDraft {
     pub parent_quest_id: String,
     pub snapshot: QuestInheritableSnapshot,
     pub selection: QuestInheritanceSelection,
@@ -326,14 +332,14 @@ impl QuestInheritDraft {
 /// Snapshot of the Leader side-chat feed window used to keep `gpui::ListState`
 /// item measurements synchronized even when the 60-message cap rolls over.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct LeaderFeedSync {
+pub(in crate::app) struct LeaderFeedSync {
     pub session_id: Option<String>,
     pub item_count: usize,
     pub first_msg_id: Option<String>,
     pub last_msg_id: Option<String>,
 }
 
-pub(super) struct QuestBoardUiState {
+pub(in crate::app) struct QuestBoardUiState {
     pub viewing_project_id: Option<String>,
     pub selected_quest_id: Option<String>,
     pub active_tab: QuestBoardTab,
@@ -407,7 +413,7 @@ pub(super) struct QuestBoardUiState {
 }
 
 impl QuestBoardUiState {
-    pub(super) fn new(
+    pub(in crate::app) fn new(
         submit_key: same_core::SubmitKey,
         window: &mut Window,
         cx: &mut Context<SameAppView>,
@@ -517,7 +523,7 @@ impl QuestBoardUiState {
         self.editing_member_model_id = None;
     }
 
-    pub(super) fn dismiss_active_overlay(&mut self) -> bool {
+    pub(in crate::app) fn dismiss_active_overlay(&mut self) -> bool {
         if self.overlay != QuestBoardOverlay::None {
             self.overlay = QuestBoardOverlay::None;
             self.clear_draft = None;
@@ -700,7 +706,7 @@ fn compute_dag_layers(tasks: &[BoardTaskItem]) -> Vec<Vec<DagNode>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TimelineCategory {
+pub(in crate::app) enum TimelineCategory {
     Milestone,
     Attempt,
     LeaderEvent,
@@ -1461,7 +1467,7 @@ fn quest_board_bar_projects<'a>(
 }
 
 impl SameAppView {
-    pub(super) fn quest_board_viewing_project_id(&self) -> Option<String> {
+    pub(in crate::app) fn quest_board_viewing_project_id(&self) -> Option<String> {
         if let Some(ref pid) = self.quest_board_ui.viewing_project_id {
             if self.projects.iter().any(|p| &p.id == pid) {
                 return Some(pid.clone());
@@ -1472,7 +1478,7 @@ impl SameAppView {
             .or_else(|| self.default_project_id())
     }
 
-    pub(super) fn open_quest_board(
+    pub(in crate::app) fn open_quest_board(
         &mut self,
         quest_id: Option<String>,
         tab: Option<QuestBoardTab>,
@@ -1480,7 +1486,7 @@ impl SameAppView {
         if !self.is_quest_enabled() {
             return;
         }
-        self.active_view = MainView::QuestBoard;
+        self.active_view = MainView::Extension(super::BOARD_VIEW);
         self.show_skill_picker = false;
         self.font_menu_open = None;
         self.focus_board_root = true;
@@ -1495,7 +1501,7 @@ impl SameAppView {
             if self.quest_board_ui.selected_quest_id.is_none() {
                 self.quest_board_ui.selected_quest_id = self
                     .current_session()
-                    .and_then(|s| s.quest_id.clone())
+                    .and_then(|s| s.group_id.clone())
                     .or_else(|| self.selected_quest_filter.clone());
             }
         }
@@ -1510,13 +1516,13 @@ impl SameAppView {
     }
 
     /// Opens the Quest Board directly into the Quest Clear Confirmation View for `quest_id`.
-    pub(super) fn open_quest_clear_confirmation(
+    pub(in crate::app) fn open_quest_clear_confirmation(
         &mut self,
         quest_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_view != MainView::QuestBoard {
+        if self.active_view != MainView::Extension(super::BOARD_VIEW) {
             self.open_quest_board(Some(quest_id.to_string()), None);
         } else {
             self.quest_board_ui.selected_quest_id = Some(quest_id.to_string());
@@ -1571,7 +1577,7 @@ impl SameAppView {
 
     /// Refreshes the cached Quest Clear worktree snapshot when an in-app merge or removal
     /// changes worktree state while the confirmation overlay is open.
-    pub(super) fn refresh_clear_worktree_snapshot(&mut self) {
+    pub(in crate::app) fn refresh_clear_worktree_snapshot(&mut self) {
         if !matches!(
             self.quest_board_ui.overlay,
             QuestBoardOverlay::ClearConfirmation
@@ -1608,7 +1614,7 @@ impl SameAppView {
 
     /// Confirms Quest Clear using the user-reviewed final report, checked success criteria,
     /// and Project Memory extraction toggle.
-    pub(super) fn submit_quest_clear_confirmation(
+    pub(in crate::app) fn submit_quest_clear_confirmation(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -1680,14 +1686,14 @@ impl SameAppView {
     }
 
     /// Opens the Selective Checkbox Quest Inheritance creation UI for `parent_quest_id`.
-    pub(super) fn open_quest_inherit_modal(
+    pub(in crate::app) fn open_quest_inherit_modal(
         &mut self,
         parent_quest_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lang = self.config.language;
-        if self.active_view != MainView::QuestBoard {
+        if self.active_view != MainView::Extension(super::BOARD_VIEW) {
             self.open_quest_board(Some(parent_quest_id.to_string()), None);
         }
         let Some(pid) = self.quest_board_viewing_project_id() else {
@@ -1725,7 +1731,11 @@ impl SameAppView {
 
     /// Creates a new `Clarifying` child Quest from the selective inheritance draft, binds a
     /// fresh Party Leader session, prefills a kickoff prompt, and switches to it.
-    pub(super) fn submit_inherited_quest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn submit_inherited_quest(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.config.language;
         let Some(pid) = self.quest_board_viewing_project_id() else {
             return;
@@ -1834,7 +1844,11 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn close_quest_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn close_quest_board(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_view = MainView::Chat;
         self.focus_board_root = false;
         self.quest_board_ui.overlay = QuestBoardOverlay::None;
@@ -1845,7 +1859,7 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn refresh_quest_board_state(&mut self) {
+    pub(in crate::app) fn refresh_quest_board_state(&mut self) {
         self.refresh_quest_board_state_inner();
         self.refresh_board_quest_digest();
         self.refresh_clear_worktree_snapshot();
@@ -1972,12 +1986,12 @@ impl SameAppView {
         self.quest_board_ui.leader_messages = leader_messages;
     }
 
-    pub(super) fn quest_board_selected_quest(&self) -> Option<&Quest> {
+    pub(in crate::app) fn quest_board_selected_quest(&self) -> Option<&Quest> {
         let qid = self.quest_board_ui.selected_quest_id.as_deref()?;
         self.quest_board_ui.quests.iter().find(|q| q.id == qid)
     }
 
-    pub(super) fn open_quest_session_from_board(
+    pub(in crate::app) fn open_quest_session_from_board(
         &mut self,
         project_id: &str,
         quest_id: &str,
@@ -1998,7 +2012,7 @@ impl SameAppView {
             .or_else(|| {
                 self.sessions
                     .iter()
-                    .find(|s| s.quest_id.as_deref() == Some(quest_id))
+                    .find(|s| s.group_id.as_deref() == Some(quest_id))
                     .map(|s| s.id.clone())
             });
         if let Some(sid) = target_sid {
@@ -2039,7 +2053,7 @@ impl SameAppView {
                         && t.active_attempt_id.is_none()
                         && (t.attempt_count <= t.max_retries
                             || t.failure_kind == Some(TaskFailureKind::QuotaExhausted))
-                        && !same_core::is_dependency_blocked(t, tasks);
+                        && !same_ext_quest::is_dependency_blocked(t, tasks);
                     let can_dispatch_ready = run_is_running
                         && t.status == QuestTaskStatus::Ready
                         && t.active_attempt_id.is_none();
@@ -2119,7 +2133,10 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn render_quest_board_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::app) fn render_quest_board_view(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let viewing_project_id = self.quest_board_viewing_project_id();
@@ -2204,11 +2221,11 @@ impl SameAppView {
     }
 
     /// `(width, as_overlay)` of the right pane for the current window (see
-    /// [`super::responsive::right_pane_layout`]).
-    pub(super) fn board_right_pane_layout(&self) -> (f32, bool) {
-        super::responsive::right_pane_layout(
+    /// [`crate::app::responsive::right_pane_layout`]).
+    pub(in crate::app) fn board_right_pane_layout(&self) -> (f32, bool) {
+        crate::app::responsive::right_pane_layout(
             self.right_sidebar_width,
-            super::responsive::RIGHT_SIDEBAR_MIN_WIDTH,
+            crate::app::responsive::RIGHT_SIDEBAR_MIN_WIDTH,
             self.viewport_width,
             self.board_rail_width(),
         )
@@ -2216,7 +2233,7 @@ impl SameAppView {
 
     /// Selects a task card / DAG node (toggles off when already selected). Selecting opens
     /// the right pane on its "詳細 / Details" tab.
-    pub(super) fn select_board_task(&mut self, planned_id: &str) {
+    pub(in crate::app) fn select_board_task(&mut self, planned_id: &str) {
         let ui = &mut self.quest_board_ui;
         if ui.selected_task_id.as_deref() == Some(planned_id) {
             ui.selected_task_id = None;
@@ -2228,7 +2245,7 @@ impl SameAppView {
     }
 
     /// Opens the Leader tab and focuses its composer (Leader instructions).
-    pub(super) fn focus_board_leader_composer(
+    pub(in crate::app) fn focus_board_leader_composer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2241,7 +2258,7 @@ impl SameAppView {
     }
 
     /// Opens the member instruction composer in the Inspector tab (task optional).
-    pub(super) fn open_board_member_instruction(
+    pub(in crate::app) fn open_board_member_instruction(
         &mut self,
         member_id: String,
         task_runtime_id: Option<String>,
@@ -2326,7 +2343,7 @@ impl SameAppView {
             .justify_between()
             .gap_1()
             .px_2()
-            .h(px(super::quest::QUEST_STRIP_HEIGHT))
+            .h(px(super::chat_strip::QUEST_STRIP_HEIGHT))
             .border_b_1()
             .border_color(theme.border)
             .child(
@@ -2395,7 +2412,7 @@ impl SameAppView {
         let (width, overlay) = self.board_right_pane_layout();
         let resize_handle = self.render_sidebar_resize_handle(
             "qb-right-pane-resize",
-            super::responsive::SidebarSide::Right,
+            crate::app::responsive::SidebarSide::Right,
             cx,
         );
 
@@ -2649,14 +2666,16 @@ impl SameAppView {
                 )
             });
 
-        let target = super::chat_ui::ComposerTarget::BoardLeader {
-            quest_id: quest.id.clone(),
-        };
+        let target = crate::app::chat_ui::ComposerTarget::Extension(crate::app::ext::ExtComposer {
+            extension_id: same_ext_quest::QUEST_EXTENSION_ID,
+            id_prefix: "qb-leader-",
+            target_id: quest.id.clone(),
+        });
         let bar = self.render_composer_bar(&session, leader_running, target, cx);
         let composer = div().flex_shrink_0().px_2p5().pt_1().pb_2p5().child(
             self.render_composer_card(
                 "qb-leader-composer-card",
-                super::chat_ui::ChatDensity::Compact,
+                crate::app::chat_ui::ChatDensity::Compact,
                 None,
                 Textarea::new(&self.quest_board_ui.leader_chat_input)
                     .appearance(false)
@@ -2686,7 +2705,7 @@ impl SameAppView {
                 .child(el)
                 .into_any_element()
         };
-        let compact = super::chat_ui::ChatDensity::Compact;
+        let compact = crate::app::chat_ui::ChatDensity::Compact;
         if let Some(msg) = self.quest_board_ui.leader_messages.get(ix).cloned() {
             let el = self.render_message(ix, &msg, None, None, compact, cx);
             return wrap(ix, el);
@@ -2713,7 +2732,7 @@ impl SameAppView {
         wrap(ix, tail)
     }
 
-    pub(super) fn remeasure_leader_feed_item(&self, ix: usize) {
+    pub(in crate::app) fn remeasure_leader_feed_item(&self, ix: usize) {
         let feed = &self.quest_board_ui.leader_feed;
         if ix < feed.item_count() {
             feed.remeasure_items(ix..ix + 1);
@@ -2722,7 +2741,7 @@ impl SameAppView {
 
     /// Enter / Ctrl+Enter in the side chat follows the same submit-key setting as the
     /// full chat prompt.
-    pub(super) fn on_board_leader_input_event(
+    pub(in crate::app) fn on_board_leader_input_event(
         &mut self,
         state: &Entity<TextareaState>,
         ev: &InputEvent,
@@ -2755,7 +2774,7 @@ impl SameAppView {
 
     /// Sends the side chat text to the Quest's Party Leader as an additional instruction
     /// (sanitised and queued while the Leader is busy); falls back to the full chat.
-    pub(super) fn send_board_leader_chat(
+    pub(in crate::app) fn send_board_leader_chat(
         &mut self,
         quest_id: &str,
         window: &mut Window,
@@ -2823,7 +2842,7 @@ impl SameAppView {
         let recent_session = self
             .sessions
             .iter()
-            .find(|s| s.quest_id.is_none())
+            .find(|s| s.group_id.is_none())
             .map(|s| (s.id.clone(), self.session_title(s)));
 
         let rail = div()
@@ -2838,7 +2857,7 @@ impl SameAppView {
             .when(expanded, |el| {
                 el.child(self.render_sidebar_resize_handle(
                     "qb-left-rail-resize",
-                    super::responsive::SidebarSide::Left,
+                    crate::app::responsive::SidebarSide::Left,
                     cx,
                 ))
             });
@@ -3295,7 +3314,7 @@ impl SameAppView {
         let bp = self.breakpoint();
         // Auxiliary row-1 actions in priority order; the ones that do not fit fold into ⋯.
         let aux_count = 1 + usize::from(parent_quest_info.is_some());
-        let (aux_inline, aux_folded) = super::responsive::split_aux_actions(aux_count, bp);
+        let (aux_inline, aux_folded) = crate::app::responsive::split_aux_actions(aux_count, bp);
         let show_refresh_inline = aux_inline >= 1;
         let show_parent_inline = aux_inline >= 2;
         let active_stage = quest_stage_index(quest.status);
@@ -3317,7 +3336,7 @@ impl SameAppView {
             let is_current = idx == active_stage;
             let is_done = idx < active_stage;
             // Medium windows keep only the current stage label (the rest stay as ticks).
-            let label = if bp == super::responsive::Breakpoint::Wide || is_current {
+            let label = if bp == crate::app::responsive::Breakpoint::Wide || is_current {
                 label
             } else {
                 ""
@@ -3410,7 +3429,7 @@ impl SameAppView {
                         .xsmall()
                         .ghost()
                         .icon(IconName::Ellipsis)
-                        .tooltip(super::quest::label_more_actions(lang))
+                        .tooltip(super::chat_strip::label_more_actions(lang))
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu;
                             if let Some((parent_id, parent_title)) = parent.clone() {
@@ -3586,8 +3605,8 @@ impl SameAppView {
     }
 
     /// Opens the plan review overlay for `quest_id` (from the Board or the chat inbox).
-    pub(super) fn open_plan_review(&mut self, quest_id: &str) {
-        if self.active_view != MainView::QuestBoard
+    pub(in crate::app) fn open_plan_review(&mut self, quest_id: &str) {
+        if self.active_view != MainView::Extension(super::BOARD_VIEW)
             || self.quest_board_ui.selected_quest_id.as_deref() != Some(quest_id)
         {
             self.open_quest_board(Some(quest_id.to_string()), None);
@@ -3618,7 +3637,7 @@ impl SameAppView {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .h(px(super::quest::QUEST_STRIP_HEIGHT + 8.0))
+                    .h(px(super::chat_strip::QUEST_STRIP_HEIGHT + 8.0))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
@@ -3626,7 +3645,7 @@ impl SameAppView {
                             .xsmall()
                             .ghost()
                             .icon(IconName::ArrowLeft)
-                            .label(super::quest::label_close(lang))
+                            .label(super::chat_strip::label_close(lang))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.quest_board_ui.overlay = QuestBoardOverlay::None;
                                 cx.notify();
@@ -3720,7 +3739,7 @@ impl SameAppView {
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Close)
-                                .tooltip(super::quest::label_close(lang))
+                                .tooltip(super::chat_strip::label_close(lang))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.quest_board_ui.instruction_target = None;
                                     this.quest_board_ui.instruction_task_id = None;
@@ -3744,7 +3763,7 @@ impl SameAppView {
                             Button::new("qb-send-instruction-btn")
                                 .xsmall()
                                 .primary()
-                                .label(super::quest::label_send(lang))
+                                .label(super::chat_strip::label_send(lang))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let text = this
                                         .quest_board_ui
@@ -4617,7 +4636,7 @@ impl SameAppView {
                             Button::new("qb-inspector-instruct-btn")
                                 .xsmall()
                                 .outline()
-                                .label(super::quest::label_instruct(lang))
+                                .label(super::chat_strip::label_instruct(lang))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_board_member_instruction(
                                         mid.clone(),
@@ -5212,7 +5231,7 @@ impl SameAppView {
             .find(|p| p.id == quest.project_id)
             .map(|p| {
                 if p.scratch {
-                    same_core::scratch::scratch_quest_dir(
+                    same_ext_quest::scratch::scratch_quest_dir(
                         std::path::Path::new(&p.workdir),
                         &quest.id,
                     )
@@ -5512,13 +5531,13 @@ impl SameAppView {
                 .xsmall()
                 .ghost()
                 .icon(IconName::Ellipsis)
-                .tooltip(super::quest::label_more_actions(lang))
+                .tooltip(super::chat_strip::label_more_actions(lang))
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     if has_leader {
                         let v = view.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(super::quest::label_instruct(lang)).on_click(
+                            PopupMenuItem::new(super::chat_strip::label_instruct(lang)).on_click(
                                 move |_, window, cx| {
                                     let _ = v.update(cx, |this, cx| {
                                         this.focus_board_leader_composer(window, cx);
@@ -5795,14 +5814,14 @@ impl SameAppView {
                         .xsmall()
                         .ghost()
                         .icon(IconName::Ellipsis)
-                        .tooltip(super::quest::label_more_actions(lang))
+                        .tooltip(super::chat_strip::label_more_actions(lang))
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu;
                             if can_intervene {
                                 let v = view.clone();
                                 let mid = mid_inst.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(super::quest::label_instruct(lang))
+                                    PopupMenuItem::new(super::chat_strip::label_instruct(lang))
                                         .on_click(move |_, window, cx| {
                                             let _ = v.update(cx, |this, cx| {
                                                 this.open_board_member_instruction(
@@ -6101,7 +6120,7 @@ impl SameAppView {
                                 Button::new(("qb-member-close-model", idx))
                                     .xsmall()
                                     .ghost()
-                                    .label(super::quest::label_close(lang))
+                                    .label(super::chat_strip::label_close(lang))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quest_board_ui.editing_member_model_id = None;
                                         cx.notify();
@@ -7960,7 +7979,8 @@ fn board_empty_card(title: &str, subtitle: &str, theme: &Theme) -> Div {
 mod tests {
     use super::*;
     use chrono::Duration as ChronoDuration;
-    use same_core::{ApprovalMode, TaskArtifact, TaskArtifactKind};
+    use same_core::ApprovalMode;
+    use same_ext_quest::{TaskArtifact, TaskArtifactKind};
 
     fn project(id: &str, scratch: bool) -> same_core::Project {
         let now = Utc::now();
@@ -8010,7 +8030,7 @@ mod tests {
         assert!(quest_board_bar_projects(&only_scratch, Some("none"), true).is_empty());
     }
 
-    pub(super) fn make_task(
+    pub(in crate::app) fn make_task(
         id: &str,
         deps: &[&str],
         status: Option<QuestTaskStatus>,
@@ -8727,7 +8747,7 @@ mod tests {
             is_worktree: true,
             current_task_id: None,
             current_attempt_id: None,
-            status: same_core::PartyMemberStatus::Idle,
+            status: same_ext_quest::PartyMemberStatus::Idle,
             updated_at: Utc::now(),
         };
 

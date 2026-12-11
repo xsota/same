@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/same-core",
+    "crates/same-ext-quest",
     "crates/same-acp",
     "crates/same-mcp",
     "crates/same-agent",
@@ -31,6 +32,7 @@ gpui-component = "0.11.0"
 gpui-kit-assets = "0.11.0"
 notify-rust = "4.19"
 same-core = { path = "crates/same-core" }
+same-ext-quest = { path = "crates/same-ext-quest" }
 same-acp = { path = "crates/same-acp" }
 same-mcp = { path = "crates/same-mcp" }
 same-agent = { path = "crates/same-agent" }

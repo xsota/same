@@ -4,9 +4,9 @@
 //! (Reject / Request Revision / Pause & Approve | Approve) used by the Quest
 //! Board's plan review overlay. The chat inbox opens the same overlay.
 
-use super::model_picker::{ModelPicker, ModelPickerChange};
-use super::quest::{approval_mode_short, icon_label, QUEST_STRIP_HEIGHT};
-use super::SameAppView;
+use super::chat_strip::{approval_mode_short, icon_label, QUEST_STRIP_HEIGHT};
+use crate::app::model_picker::{ModelPicker, ModelPickerChange};
+use crate::app::SameAppView;
 use crate::i18n::t;
 use crate::theme::{
     status_amber, status_border, status_green, status_red, status_surface, TextScale as _,
@@ -19,14 +19,15 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _};
 use gpui_kit_assets::IconName as LucideIcon;
-use same_core::{
-    ApprovalMode, PartyMemberRuntime, PlannedPartyMember, PlannedTask, Quest, QuestPlan,
-    QuestPlanStatus, QuestRun, QuestRunStatus, QuestStatus,
+use same_core::ApprovalMode;
+use same_ext_quest::{
+    PartyMemberRuntime, PlannedPartyMember, PlannedTask, Quest, QuestPlan, QuestPlanStatus,
+    QuestRun, QuestRunStatus, QuestStatus,
 };
 
 /// How a plan item compares with the previous revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ItemChange {
+pub(in crate::app) enum ItemChange {
     Added,
     Modified,
     Unchanged,
@@ -34,7 +35,7 @@ pub(super) enum ItemChange {
 
 /// Item-level diff of a proposed plan against the previous revision.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct PlanDiffSummary {
+pub(in crate::app) struct PlanDiffSummary {
     /// Whether there was a previous revision to compare with.
     pub has_baseline: bool,
     pub added_tasks: Vec<String>,
@@ -46,11 +47,11 @@ pub(super) struct PlanDiffSummary {
 }
 
 impl PlanDiffSummary {
-    pub(super) fn member_change_count(&self) -> usize {
+    pub(in crate::app) fn member_change_count(&self) -> usize {
         self.added_members.len() + self.modified_members.len() + self.removed_members.len()
     }
 
-    pub(super) fn task_change(&self, id: &str) -> ItemChange {
+    pub(in crate::app) fn task_change(&self, id: &str) -> ItemChange {
         change_of(
             id,
             self.has_baseline,
@@ -59,7 +60,7 @@ impl PlanDiffSummary {
         )
     }
 
-    pub(super) fn member_change(&self, id: &str) -> ItemChange {
+    pub(in crate::app) fn member_change(&self, id: &str) -> ItemChange {
         change_of(
             id,
             self.has_baseline,
@@ -84,7 +85,7 @@ fn change_of(id: &str, has_baseline: bool, added: &[String], modified: &[String]
 /// Diffs `members` / `tasks` (the plan as the user will approve it, i.e. with draft
 /// edits applied) against `previous` (the previous revision). Items match by id;
 /// "modified" is any field difference.
-pub(super) fn compute_plan_diff(
+pub(in crate::app) fn compute_plan_diff(
     previous: Option<&QuestPlan>,
     members: &[PlannedPartyMember],
     tasks: &[PlannedTask],
@@ -126,7 +127,7 @@ pub(super) fn compute_plan_diff(
 }
 
 /// Breadth of an approval mode: Read Only < Ask < Accept Edits < Full Access.
-pub(super) fn approval_mode_rank(mode: ApprovalMode) -> u8 {
+pub(in crate::app) fn approval_mode_rank(mode: ApprovalMode) -> u8 {
     match mode {
         ApprovalMode::Plan => 0,
         ApprovalMode::Ask => 1,
@@ -137,7 +138,7 @@ pub(super) fn approval_mode_rank(mode: ApprovalMode) -> u8 {
 
 /// A member whose effective approval mode would become wider than approved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PermissionEscalation {
+pub(in crate::app) struct PermissionEscalation {
     pub member_id: String,
     pub member_name: String,
     pub from: ApprovalMode,
@@ -146,7 +147,7 @@ pub(super) struct PermissionEscalation {
 
 /// The approval modes the user has already approved, per planned member id.
 /// The baseline is the latest approved plan; failing that, the live run's members.
-pub(super) fn approved_mode_baseline(
+pub(in crate::app) fn approved_mode_baseline(
     approved_plan: Option<&QuestPlan>,
     run_members: &[PartyMemberRuntime],
 ) -> Vec<(String, Option<ApprovalMode>)> {
@@ -166,7 +167,7 @@ pub(super) fn approved_mode_baseline(
 /// Members whose effective mode (`None` resolves to `default_mode`, as the runtime
 /// does) would be wider than what was approved. Members without an approved
 /// counterpart are compared with `default_mode`.
-pub(super) fn compute_permission_escalations(
+pub(in crate::app) fn compute_permission_escalations(
     baseline: &[(String, Option<ApprovalMode>)],
     members: &[PlannedPartyMember],
     default_mode: ApprovalMode,
@@ -192,7 +193,7 @@ pub(super) fn compute_permission_escalations(
 
 /// Picks the previous revision (highest revision below `current`) and the latest
 /// approved revision below `current` out of a quest's plan history.
-pub(super) fn pick_plan_baselines(
+pub(in crate::app) fn pick_plan_baselines(
     plans: &[QuestPlan],
     current_revision: i64,
 ) -> (Option<QuestPlan>, Option<QuestPlan>) {
@@ -207,7 +208,7 @@ pub(super) fn pick_plan_baselines(
 
 impl SameAppView {
     /// The members of `plan` as they will be approved (the user's draft edits applied).
-    pub(super) fn plan_members_for_review<'a>(
+    pub(in crate::app) fn plan_members_for_review<'a>(
         &'a self,
         plan: &'a QuestPlan,
     ) -> &'a [PlannedPartyMember] {
@@ -220,7 +221,7 @@ impl SameAppView {
     }
 
     /// Diff + escalations for the Board's selected pending plan.
-    pub(super) fn board_plan_review_data(
+    pub(in crate::app) fn board_plan_review_data(
         &self,
         plan: &QuestPlan,
     ) -> (PlanDiffSummary, Vec<PermissionEscalation>) {
@@ -240,7 +241,7 @@ impl SameAppView {
     }
 
     /// One-line "+N tasks / ~N changed / members" summary chips.
-    pub(super) fn render_plan_diff_chips(
+    pub(in crate::app) fn render_plan_diff_chips(
         &self,
         diff: &PlanDiffSummary,
         previous_revision: Option<i64>,
@@ -338,7 +339,7 @@ impl SameAppView {
     }
 
     /// The permission-widening warning row (rendered only when there are escalations).
-    pub(super) fn render_escalation_warning(
+    pub(in crate::app) fn render_escalation_warning(
         &self,
         escalations: &[PermissionEscalation],
         cx: &mut Context<Self>,
@@ -394,7 +395,7 @@ impl SameAppView {
     /// The full plan review surface: header (title, diff summary, escalation warning),
     /// one scrolling body (members and tasks; unchanged items collapsible) and a fixed
     /// footer with the decision buttons. Used by the Quest Board plan review overlay.
-    pub(super) fn render_plan_review(
+    pub(in crate::app) fn render_plan_review(
         &self,
         quest: &Quest,
         plan: &QuestPlan,
@@ -595,20 +596,22 @@ impl SameAppView {
         }
 
         // Footer (fixed): Reject · Request Revision · Pause & Approve | Approve
-        let footer =
-            div()
-                .h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_4()
-                .h(px(QUEST_STRIP_HEIGHT + 16.0))
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(theme.sidebar)
-                .child(div().text_caption(theme.muted_foreground).truncate().child(
-                    if is_proposed {
+        let footer = div()
+            .h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_4()
+            .h(px(QUEST_STRIP_HEIGHT + 16.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                div()
+                    .text_caption(theme.muted_foreground)
+                    .truncate()
+                    .child(if is_proposed {
                         t(
                             lang,
                             "承認すると、この計画（とメンバー権限）で実行されます。",
@@ -620,96 +623,93 @@ impl SameAppView {
                             "この計画は承認待ちではありません。",
                             "This plan is not awaiting approval.",
                         )
-                    },
-                ))
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new("qb-plan-review-reject")
-                                .small()
-                                .ghost()
-                                .disabled(!is_proposed)
-                                .label(t(lang, "却下", "Reject"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.reject_quest_plan_proposal(&qid_reject, &pid_reject, cx);
-                                    this.quest_board_ui.overlay =
-                                        super::quest_board::QuestBoardOverlay::None;
-                                    this.refresh_quest_board_state();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("qb-plan-review-revise")
-                                .small()
-                                .outline()
-                                .disabled(!is_proposed)
-                                .label(t(lang, "修正を依頼", "Request Revision"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_quest_session_from_board(
-                                        &proj_revise,
-                                        &qid_revise,
-                                        leader_revise.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    this.request_plan_revision(&qid_revise, window, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(if is_running_quest {
-                            let rid_p = rid_pause.unwrap_or_default();
-                            Button::new("qb-plan-review-pause-approve")
-                                .small()
-                                .primary()
-                                .disabled(!is_proposed)
-                                .label(format!(
-                                    "{} (v{rev_approve})",
-                                    t(lang, "一時停止して承認", "Pause & Approve")
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pause_and_approve_quest_plan(
-                                        &qid_approve,
-                                        &rid_p,
-                                        &pid_approve,
-                                        rev_approve,
-                                        cx,
-                                    );
-                                    this.quest_board_ui.overlay =
-                                        super::quest_board::QuestBoardOverlay::None;
-                                    this.refresh_quest_board_state();
-                                    cx.notify();
-                                }))
-                        } else {
-                            Button::new("qb-plan-review-approve")
-                                .small()
-                                .primary()
-                                .disabled(
-                                    !is_proposed
-                                        || (any_quest_session_running
-                                            && quest.status == QuestStatus::Running),
-                                )
-                                .label(format!(
-                                    "{} (v{rev_approve})",
-                                    t(lang, "計画を承認", "Approve")
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.approve_active_quest_plan(
-                                        &qid_approve,
-                                        &pid_approve,
-                                        rev_approve,
-                                        cx,
-                                    );
-                                    this.quest_board_ui.overlay =
-                                        super::quest_board::QuestBoardOverlay::None;
-                                    this.refresh_quest_board_state();
-                                    cx.notify();
-                                }))
-                        }),
-                );
+                    }),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("qb-plan-review-reject")
+                            .small()
+                            .ghost()
+                            .disabled(!is_proposed)
+                            .label(t(lang, "却下", "Reject"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reject_quest_plan_proposal(&qid_reject, &pid_reject, cx);
+                                this.quest_board_ui.overlay = super::board::QuestBoardOverlay::None;
+                                this.refresh_quest_board_state();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("qb-plan-review-revise")
+                            .small()
+                            .outline()
+                            .disabled(!is_proposed)
+                            .label(t(lang, "修正を依頼", "Request Revision"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_quest_session_from_board(
+                                    &proj_revise,
+                                    &qid_revise,
+                                    leader_revise.clone(),
+                                    window,
+                                    cx,
+                                );
+                                this.request_plan_revision(&qid_revise, window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(if is_running_quest {
+                        let rid_p = rid_pause.unwrap_or_default();
+                        Button::new("qb-plan-review-pause-approve")
+                            .small()
+                            .primary()
+                            .disabled(!is_proposed)
+                            .label(format!(
+                                "{} (v{rev_approve})",
+                                t(lang, "一時停止して承認", "Pause & Approve")
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pause_and_approve_quest_plan(
+                                    &qid_approve,
+                                    &rid_p,
+                                    &pid_approve,
+                                    rev_approve,
+                                    cx,
+                                );
+                                this.quest_board_ui.overlay = super::board::QuestBoardOverlay::None;
+                                this.refresh_quest_board_state();
+                                cx.notify();
+                            }))
+                    } else {
+                        Button::new("qb-plan-review-approve")
+                            .small()
+                            .primary()
+                            .disabled(
+                                !is_proposed
+                                    || (any_quest_session_running
+                                        && quest.status == QuestStatus::Running),
+                            )
+                            .label(format!(
+                                "{} (v{rev_approve})",
+                                t(lang, "計画を承認", "Approve")
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.approve_active_quest_plan(
+                                    &qid_approve,
+                                    &pid_approve,
+                                    rev_approve,
+                                    cx,
+                                );
+                                this.quest_board_ui.overlay = super::board::QuestBoardOverlay::None;
+                                this.refresh_quest_board_state();
+                                cx.notify();
+                            }))
+                    }),
+            );
 
         div()
             .v_flex()

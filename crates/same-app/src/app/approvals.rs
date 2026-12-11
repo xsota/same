@@ -454,7 +454,7 @@ impl SameAppView {
                     {
                         self.quest_ui.cached_member_permissions.insert(
                             cache_key,
-                            super::quest::QuestPermissionCacheDecision::Approve,
+                            super::ext::quest::chat_strip::QuestPermissionCacheDecision::Approve,
                         );
                     }
                 }

@@ -1,0 +1,21 @@
+[package]
+name = "same-ext-quest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+rmcp.workspace = true
+rusqlite.workspace = true
+same-agent.workspace = true
+same-core.workspace = true
+same-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+same-acp.workspace = true

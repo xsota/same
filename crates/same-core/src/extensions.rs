@@ -8,29 +8,8 @@ use std::fmt;
 use crate::events::{EventBus, SameEvent};
 use crate::storage::Storage;
 
-/// Official bundled Native Extension ID for Quest orchestration.
-pub const QUEST_EXTENSION_ID: &str = "same.quest";
-
 /// Reserved namespace prefix for official built-in SAME extensions.
 pub const OFFICIAL_EXTENSION_NAMESPACE: &str = "same";
-
-const BUNDLED_QUEST_MANIFEST_TOML: &str = concat!(
-    "id = \"same.quest\"\n",
-    "version = \"",
-    env!("CARGO_PKG_VERSION"),
-    "\"\n",
-    "kind = \"native\"\n",
-    "official = true\n",
-    "default_enabled = true\n",
-    "\n",
-    "[name]\n",
-    "ja = \"クエスト\"\n",
-    "en = \"Quest\"\n",
-    "\n",
-    "[description]\n",
-    "ja = \"Party Leader と Party Member による自律タスク実行・計画承認・ワークツリー管理\"\n",
-    "en = \"Autonomous multi-agent task orchestration with plan approval and worktree management\"\n",
-);
 
 /// Validated extension identifier following `DESIGN.md` §5.1:
 /// `^[a-z][a-z0-9-]{1,31}(\.[a-z][a-z0-9-]{1,31}){1,3}$` with total length 5..=64.
@@ -48,7 +27,7 @@ impl ExtensionId {
         &self.0
     }
 
-    /// Returns the leading namespace segment (e.g. `"same"` for `"same.quest"`).
+    /// Returns the leading namespace segment (e.g. `"same"` for `"same.sample"`).
     pub fn namespace(&self) -> &str {
         self.0.split('.').next().unwrap_or("")
     }
@@ -227,13 +206,6 @@ pub struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    /// Constructs the built-in registry containing official bundled extensions (`same.quest`).
-    pub fn builtin() -> Self {
-        let quest = ExtensionDescriptor::from_toml_str(BUNDLED_QUEST_MANIFEST_TOML)
-            .expect("bundled same.quest manifest TOML must be valid");
-        Self::from_descriptors(vec![quest]).expect("bundled extension descriptors must be unique")
-    }
-
     /// Constructs a registry from validated descriptors, rejecting duplicate IDs.
     pub fn from_descriptors(descriptors: Vec<ExtensionDescriptor>) -> Result<Self> {
         let mut seen = HashSet::with_capacity(descriptors.len());
@@ -367,10 +339,10 @@ mod tests {
 
     #[test]
     fn extension_id_validates_syntax_and_namespaces() {
-        let quest = ExtensionId::parse("same.quest").unwrap();
-        assert_eq!(quest.as_str(), "same.quest");
-        assert_eq!(quest.namespace(), "same");
-        assert!(quest.is_official_namespace());
+        let sample = ExtensionId::parse("same.sample").unwrap();
+        assert_eq!(sample.as_str(), "same.sample");
+        assert_eq!(sample.namespace(), "same");
+        assert!(sample.is_official_namespace());
 
         let third_party = ExtensionId::parse("dev.example.mini-game2").unwrap();
         assert_eq!(third_party.namespace(), "dev");
@@ -384,13 +356,13 @@ mod tests {
             "same",
             "a.b",                               // too short (< 5) & 1-char segments
             "same.q",                            // segment < 2 chars
-            "Same.quest",                        // uppercase
-            "same.quest_1",                      // underscore not allowed
-            "same.quest/evil",                   // path separator
-            "same..quest",                       // empty segment
-            ".same.quest",                       // leading dot
-            "same.quest.",                       // trailing dot
-            "1same.quest",                       // starts with digit
+            "Same.sample",                        // uppercase
+            "same.sample_1",                      // underscore not allowed
+            "same.sample/evil",                   // path separator
+            "same..sample",                       // empty segment
+            ".same.sample",                       // leading dot
+            "same.sample.",                       // trailing dot
+            "1same.sample",                       // starts with digit
             "same.1quest",                       // segment starts with digit
             "aa.bb.cc.dd.ee",                    // > 4 segments
             &format!("same.{}", "a".repeat(33)), // segment > 32 chars
@@ -437,25 +409,4 @@ en = "Description"
         assert!(ExtensionDescriptor::from_toml_str(&empty_name).is_err());
     }
 
-    #[test]
-    fn builtin_registry_registers_same_quest_with_package_version() {
-        let registry = ExtensionRegistry::builtin();
-        let quest = registry
-            .get(QUEST_EXTENSION_ID)
-            .expect("same.quest missing");
-        assert_eq!(quest.id.as_str(), QUEST_EXTENSION_ID);
-        assert_eq!(quest.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(quest.kind, ExtensionKind::Native);
-        assert!(quest.official);
-        assert!(quest.default_enabled);
-        assert!(!quest.name.ja.is_empty());
-        assert!(!quest.name.en.is_empty());
-    }
-
-    #[test]
-    fn from_descriptors_rejects_duplicate_ids() {
-        let registry = ExtensionRegistry::builtin();
-        let quest = registry.get(QUEST_EXTENSION_ID).unwrap().clone();
-        assert!(ExtensionRegistry::from_descriptors(vec![quest.clone(), quest]).is_err());
-    }
 }

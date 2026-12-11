@@ -1,8 +1,9 @@
-use crate::context::ContextManager;
-use crate::models::{ApprovalMode, Quest, QuestStatus};
 use crate::runtime::TaskArtifact;
+use crate::{Quest, QuestStatus};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
+use same_core::context::ContextManager;
+use same_core::ApprovalMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;

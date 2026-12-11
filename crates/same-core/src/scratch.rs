@@ -1,50 +1,48 @@
 //! Working directories of the built-in "No project" (scratch) project.
 //!
 //! The scratch project's `workdir` is only a root: each standalone session
-//! works in `<root>/sessions/<session_id>` and each Quest (Party Leader and
-//! Party Members alike) in `<root>/quests/<quest_id>`, so unrelated chats
-//! never see each other's files, and deleting one removes its folder.
+//! has its own working directory. Sessions in the same group share a
+//! working directory.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 /// Subfolder of the scratch root holding one folder per standalone session.
 pub const SCRATCH_SESSIONS_DIR: &str = "sessions";
-/// Subfolder of the scratch root holding one folder per Quest.
-pub const SCRATCH_QUESTS_DIR: &str = "quests";
+/// Persisted subfolder holding one scratch directory per session group.
+pub const SCRATCH_GROUPS_DIR: &str = "quests";
 
 /// `<root>/sessions/<session_id>`.
 pub fn scratch_session_dir(root: &Path, session_id: &str) -> PathBuf {
     root.join(SCRATCH_SESSIONS_DIR).join(session_id)
 }
 
-/// `<root>/quests/<quest_id>`.
-pub fn scratch_quest_dir(root: &Path, quest_id: &str) -> PathBuf {
-    root.join(SCRATCH_QUESTS_DIR).join(quest_id)
+/// Returns the shared scratch directory for a session group.
+pub fn scratch_group_dir(root: &Path, group_id: &str) -> PathBuf {
+    root.join(SCRATCH_GROUPS_DIR).join(group_id)
 }
 
-/// The folder a scratch session works in: its Quest's folder when it belongs
-/// to one, else its own.
-pub fn scratch_workdir(root: &Path, session_id: &str, quest_id: Option<&str>) -> PathBuf {
-    match quest_id {
-        Some(qid) => scratch_quest_dir(root, qid),
+/// Returns the session group directory when the session belongs to a group.
+pub fn scratch_workdir(root: &Path, session_id: &str, group_id: Option<&str>) -> PathBuf {
+    match group_id {
+        Some(group_id) => scratch_group_dir(root, group_id),
         None => scratch_session_dir(root, session_id),
     }
 }
 
 /// The folder a scratch session keeps when its working environment changes:
-/// the folder already recorded for it (inside the scratch root, not the root
-/// itself), else its own or its Quest's. A Quest member whose Quest was
-/// deleted (so `quest_id` is gone) thus stays in the Quest's folder.
+/// a recorded directory below the scratch root, or a directory derived from
+/// its current group or session ID.
+/// This preserves the recorded directory after the session leaves its group.
 pub fn scratch_session_base(
     root: &Path,
     recorded: Option<&str>,
     session_id: &str,
-    quest_id: Option<&str>,
+    group_id: Option<&str>,
 ) -> PathBuf {
     match recorded.map(Path::new) {
         Some(p) if p.starts_with(root) && p != root => p.to_path_buf(),
-        _ => scratch_workdir(root, session_id, quest_id),
+        _ => scratch_workdir(root, session_id, group_id),
     }
 }
 
@@ -58,11 +56,11 @@ fn is_single_component(id: &str) -> bool {
 }
 
 /// Removes `<root>/<kind>/<id>` (`kind` is [`SCRATCH_SESSIONS_DIR`] or
-/// [`SCRATCH_QUESTS_DIR`]). Refuses anything that is not a real folder
+/// [`SCRATCH_GROUPS_DIR`]). Refuses anything that is not a real folder
 /// directly under `<root>/<kind>`: odd ids (`..`, `a/b`, empty) and symlinks
 /// are never followed. Returns whether a folder was removed.
 pub fn remove_scratch_dir(root: &Path, kind: &str, id: &str) -> io::Result<bool> {
-    if (kind != SCRATCH_SESSIONS_DIR && kind != SCRATCH_QUESTS_DIR) || !is_single_component(id) {
+    if (kind != SCRATCH_SESSIONS_DIR && kind != SCRATCH_GROUPS_DIR) || !is_single_component(id) {
         return Ok(false);
     }
     let parent = root.join(kind);
@@ -125,44 +123,6 @@ pub fn rebase_scratch_path(path: &str, old_root: &str, new_root: &str) -> Option
     Some(crate::paths::simplify_path(&rebased.to_string_lossy()))
 }
 
-/// Subfolder of the scratch root holding the staging copies of sessions
-/// being promoted to a Quest.
-pub const SCRATCH_PROMOTING_DIR: &str = ".promoting";
-
-/// How long a staging copy may exist before it counts as abandoned.
-const PROMOTION_MAX_AGE_SECS: u64 = 24 * 60 * 60;
-
-/// A fresh staging folder for one promotion attempt started at `now_secs`
-/// (UNIX time): `<root>/.promoting/<now_secs>-<uuid>`. Every attempt gets
-/// its own, so cleaning up one never touches another.
-pub fn promotion_staging_dir(root: &Path, now_secs: u64) -> PathBuf {
-    root.join(SCRATCH_PROMOTING_DIR)
-        .join(format!("{now_secs}-{}", uuid::Uuid::new_v4()))
-}
-
-/// Staging folders older than a day at `now_secs`, left by a promotion
-/// that SAME quit during. Live copies (from this or another SAME process)
-/// are far younger and are left alone.
-pub fn abandoned_promotion_dirs(root: &Path, now_secs: u64) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root.join(SCRATCH_PROMOTING_DIR)) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|e| {
-            let started = e
-                .file_name()
-                .to_str()
-                .and_then(|n| n.split_once('-'))
-                .filter(|(_, id)| uuid::Uuid::parse_str(id).is_ok())
-                .and_then(|(ts, _)| ts.parse::<u64>().ok());
-            // Unparsable names are no staging copy of ours: leave them.
-            started.is_some_and(|ts| now_secs.saturating_sub(ts) > PROMOTION_MAX_AGE_SECS)
-        })
-        .map(|e| e.path())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,20 +135,20 @@ mod tests {
     }
 
     #[test]
-    fn sessions_and_quests_get_their_own_folders() {
+    fn sessions_and_groups_get_their_own_folders() {
         let root = Path::new("/data/scratch");
         assert_eq!(
             scratch_workdir(root, "s1", None),
             PathBuf::from("/data/scratch/sessions/s1")
         );
-        // Leader and members of one Quest share its folder.
+        // Sessions in one group share its folder.
         assert_eq!(
             scratch_workdir(root, "leader", Some("q1")),
             scratch_workdir(root, "member", Some("q1"))
         );
         assert_eq!(
             scratch_workdir(root, "leader", Some("q1")),
-            PathBuf::from("/data/scratch/quests/q1")
+            root.join(SCRATCH_GROUPS_DIR).join("q1")
         );
         assert_ne!(
             scratch_workdir(root, "s1", None),
@@ -199,10 +159,11 @@ mod tests {
     #[test]
     fn recorded_scratch_folder_wins_over_derivation() {
         let root = Path::new("/data/scratch");
-        // Detached from its deleted Quest: keeps the Quest's folder.
+        let recorded_group = root.join(SCRATCH_GROUPS_DIR).join("q1");
+        // A detached session keeps the recorded group directory.
         assert_eq!(
-            scratch_session_base(root, Some("/data/scratch/quests/q1"), "m1", None),
-            PathBuf::from("/data/scratch/quests/q1")
+            scratch_session_base(root, recorded_group.to_str(), "m1", None),
+            recorded_group
         );
         // Nothing usable recorded: derived.
         for recorded in [None, Some("/data/scratch"), Some("/elsewhere/x")] {
@@ -213,7 +174,7 @@ mod tests {
         }
         assert_eq!(
             scratch_session_base(root, None, "m1", Some("q2")),
-            PathBuf::from("/data/scratch/quests/q2")
+            root.join(SCRATCH_GROUPS_DIR).join("q2")
         );
     }
 
@@ -247,28 +208,12 @@ mod tests {
         let root = temp_root();
         let outside = temp_root();
         std::fs::write(outside.join("precious"), "x").unwrap();
-        std::fs::create_dir_all(root.join(SCRATCH_QUESTS_DIR)).unwrap();
-        std::os::unix::fs::symlink(&outside, scratch_quest_dir(&root, "q1")).unwrap();
-        assert!(!remove_scratch_dir(&root, SCRATCH_QUESTS_DIR, "q1").unwrap());
+        std::fs::create_dir_all(root.join(SCRATCH_GROUPS_DIR)).unwrap();
+        std::os::unix::fs::symlink(&outside, scratch_group_dir(&root, "q1")).unwrap();
+        assert!(!remove_scratch_dir(&root, SCRATCH_GROUPS_DIR, "q1").unwrap());
         assert!(outside.join("precious").exists());
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
-    }
-
-    #[test]
-    fn only_day_old_staging_copies_are_abandoned() {
-        let root = temp_root();
-        let now = 1_000_000;
-        let old = promotion_staging_dir(&root, now - PROMOTION_MAX_AGE_SECS - 1);
-        let live = promotion_staging_dir(&root, now - 60);
-        let other = root.join(SCRATCH_PROMOTING_DIR).join("notes");
-        let lookalike = root.join(SCRATCH_PROMOTING_DIR).join("1-not-a-uuid");
-        for d in [&old, &live, &other, &lookalike] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        assert_ne!(live, promotion_staging_dir(&root, now - 60));
-        assert_eq!(abandoned_promotion_dirs(&root, now), vec![old]);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -293,9 +238,9 @@ mod tests {
     #[test]
     fn rebase_keeps_the_place_under_the_root() {
         assert_eq!(
-            rebase_scratch_path("/old/scratch/quests/q1", "/old/scratch", "/new/scratch")
+            rebase_scratch_path("/old/scratch/group-data/q1", "/old/scratch", "/new/scratch")
                 .map(PathBuf::from),
-            Some(Path::new("/new/scratch").join("quests").join("q1"))
+            Some(Path::new("/new/scratch").join("group-data").join("q1"))
         );
         assert_eq!(
             rebase_scratch_path("/old/scratch", "/old/scratch", "/new/scratch").as_deref(),
@@ -306,12 +251,12 @@ mod tests {
             None
         );
         assert!(path_is_within(
-            Path::new("/r/quests/q1/sub"),
-            Path::new("/r/quests/q1")
+            Path::new("/r/group-data/q1/sub"),
+            Path::new("/r/group-data/q1")
         ));
         assert!(!path_is_within(
-            Path::new("/r/quests/q10"),
-            Path::new("/r/quests/q1")
+            Path::new("/r/group-data/q10"),
+            Path::new("/r/group-data/q1")
         ));
     }
 }

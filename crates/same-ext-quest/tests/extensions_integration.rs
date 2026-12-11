@@ -1,9 +1,10 @@
 use rusqlite::Connection;
-use same_core::{
-    ApprovalMode, EventBus, ExtensionKind, ExtensionRegistry, LeaderEventKind, PartyMemberStatus,
-    PlannedPartyMember, PlannedTask, QuestRunStatus, QuestStatus, QuestTaskStatus, SameEvent,
-    Storage, TaskAttemptStatus, QUEST_EXTENSION_ID,
+use same_core::{ApprovalMode, EventBus, ExtensionKind, SameEvent, Storage};
+use same_ext_quest::{
+    LeaderEventKind, PartyMemberStatus, PlannedPartyMember, PlannedTask, QuestRunStatus,
+    QuestStatus, QuestTaskStatus, TaskAttemptStatus, QUEST_EXTENSION_ID,
 };
+use same_ext_quest::{QuestCrud, QuestRuntimeStore};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -99,7 +100,7 @@ fn make_approved_quest_with_run(
 fn upgrading_existing_v7_db_keeps_quest_enabled_and_data_unchanged() {
     let db_path = temp_db_path("v7-upgrade");
     let (_proj_id, quest_id, leader_id, run_id, member_session_id, _attempt_id) = {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         make_approved_quest_with_run(&storage, "Existing v7 Quest")
     };
 
@@ -115,8 +116,8 @@ fn upgrading_existing_v7_db_keeps_quest_enabled_and_data_unchanged() {
     }
 
     // Reopen through Storage::open, which executes the v7 -> v8 migration.
-    let storage = Storage::open(&db_path).unwrap();
-    let registry = ExtensionRegistry::builtin();
+    let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
+    let registry = same_ext_quest::extension_registry();
 
     assert!(storage.is_extension_enabled(QUEST_EXTENSION_ID).unwrap());
     assert!(registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
@@ -150,7 +151,7 @@ fn upgrading_existing_v7_db_keeps_quest_enabled_and_data_unchanged() {
         .get_session(&member_session_id)
         .unwrap()
         .expect("member session intact");
-    assert_eq!(member_session.quest_id.as_deref(), Some(quest_id.as_str()));
+    assert_eq!(member_session.group_id.as_deref(), Some(quest_id.as_str()));
 
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }
@@ -158,12 +159,12 @@ fn upgrading_existing_v7_db_keeps_quest_enabled_and_data_unchanged() {
 #[test]
 fn disabled_state_persists_across_restart_and_emits_lifecycle_events() {
     let db_path = temp_db_path("persist-disabled");
-    let registry = ExtensionRegistry::builtin();
+    let registry = same_ext_quest::extension_registry();
     let events = EventBus::new(16);
     let mut rx = events.subscribe();
 
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         assert!(registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
 
         let entries = registry.list(&storage).unwrap();
@@ -195,7 +196,7 @@ fn disabled_state_persists_across_restart_and_emits_lifecycle_events() {
 
     // Reopen DB (simulating application restart + Storage::migrate re-run).
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         assert!(!storage.is_extension_enabled(QUEST_EXTENSION_ID).unwrap());
         assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
         let entries = registry.list(&storage).unwrap();
@@ -216,7 +217,7 @@ fn disabled_state_persists_across_restart_and_emits_lifecycle_events() {
     }
 
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         assert!(storage.is_extension_enabled(QUEST_EXTENSION_ID).unwrap());
         assert!(registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
     }
@@ -226,7 +227,7 @@ fn disabled_state_persists_across_restart_and_emits_lifecycle_events() {
 
 #[test]
 fn pause_all_active_quest_runs_for_disable_pauses_running_and_pausing_without_data_loss() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
 
     // Quest 1: actively Running with an active member attempt.
     let (_p1, q1_id, leader1_id, run1_id, member1_sess_id, attempt1_id) =
@@ -306,11 +307,11 @@ fn pause_all_active_quest_runs_for_disable_pauses_running_and_pausing_without_da
 #[test]
 fn disable_and_reenable_keeps_quests_plans_runs_tasks_and_session_links_intact() {
     let db_path = temp_db_path("disable-reenable-data-intact");
-    let registry = ExtensionRegistry::builtin();
+    let registry = same_ext_quest::extension_registry();
     let events = EventBus::new(16);
 
     let (proj_id, quest_id, leader_id, plan_id, plan_rev, run_id, member_sess_id, task_ids) = {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         let ws = storage.create_workspace("WS-Intact").unwrap();
         let proj = storage
             .create_project(&ws.id, "Proj-Intact", "/tmp/proj-intact", "")
@@ -403,20 +404,20 @@ fn disable_and_reenable_keeps_quests_plans_runs_tasks_and_session_links_intact()
 
     // Reopen DB while disabled: data and session.quest_id links must remain intact.
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
 
         let leader_sess = storage
             .get_session(&leader_id)
             .unwrap()
             .expect("leader session preserved");
-        assert_eq!(leader_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+        assert_eq!(leader_sess.group_id.as_deref(), Some(quest_id.as_str()));
 
         let member_sess = storage
             .get_session(&member_sess_id)
             .unwrap()
             .expect("member session preserved");
-        assert_eq!(member_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+        assert_eq!(member_sess.group_id.as_deref(), Some(quest_id.as_str()));
 
         // Re-enable same.quest.
         registry
@@ -426,7 +427,7 @@ fn disable_and_reenable_keeps_quests_plans_runs_tasks_and_session_links_intact()
 
     // Reopen DB after re-enable and verify every Quest entity and association is intact.
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         assert!(registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
 
         let quest = storage
@@ -459,9 +460,9 @@ fn disable_and_reenable_keeps_quests_plans_runs_tasks_and_session_links_intact()
         assert_eq!(stored_task_ids, task_ids);
 
         let leader_sess = storage.get_session(&leader_id).unwrap().unwrap();
-        assert_eq!(leader_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+        assert_eq!(leader_sess.group_id.as_deref(), Some(quest_id.as_str()));
         let member_sess = storage.get_session(&member_sess_id).unwrap().unwrap();
-        assert_eq!(member_sess.quest_id.as_deref(), Some(quest_id.as_str()));
+        assert_eq!(member_sess.group_id.as_deref(), Some(quest_id.as_str()));
     }
 
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
@@ -470,11 +471,11 @@ fn disable_and_reenable_keeps_quests_plans_runs_tasks_and_session_links_intact()
 #[test]
 fn disabling_during_active_run_pauses_cleanly_and_is_resumable_after_reenable() {
     let db_path = temp_db_path("disable-during-run-resume");
-    let registry = ExtensionRegistry::builtin();
+    let registry = same_ext_quest::extension_registry();
     let events = EventBus::new(16);
 
     let (proj1, q1_id, run1_id, member1_sess, proj2, q2_id, run2_id) = {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         let (p1, q1, _l1, r1, m1_sess, _a1) =
             make_approved_quest_with_run(&storage, "Active Running Quest");
         let (p2, q2, _l2, r2, _m2_sess, _a2) =
@@ -500,7 +501,7 @@ fn disabling_during_active_run_pauses_cleanly_and_is_resumable_after_reenable() 
 
     // Reopen DB: verify no stranded Pausing/Running runs, tasks, or attempts, then re-enable and resume.
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
 
         for (rid, qid) in [(&run1_id, &q1_id), (&run2_id, &q2_id)] {
@@ -571,10 +572,10 @@ fn disabling_during_active_run_pauses_cleanly_and_is_resumable_after_reenable() 
 #[test]
 fn startup_recovery_while_disabled_pauses_in_flight_runs_without_data_loss() {
     let db_path = temp_db_path("startup-recovery-while-disabled");
-    let registry = ExtensionRegistry::builtin();
+    let registry = same_ext_quest::extension_registry();
 
     let (proj1, q1_id, leader1_id, run1_id, member1_sess, proj2, q2_id, run2_id) = {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         let (p1, q1, l1, r1, m1_sess, _a1) =
             make_approved_quest_with_run(&storage, "Crash Running Quest");
         let (p2, q2, _l2, r2, _m2_sess, _a2) =
@@ -592,7 +593,7 @@ fn startup_recovery_while_disabled_pauses_in_flight_runs_without_data_loss() {
 
     // Simulate application startup while `same.quest` is disabled.
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         assert!(!registry.is_enabled(&storage, QUEST_EXTENSION_ID).unwrap());
 
         let report = storage.recover_interrupted_runs_detailed().unwrap();
@@ -629,9 +630,9 @@ fn startup_recovery_while_disabled_pauses_in_flight_runs_without_data_loss() {
 
         // All quest/session links remain intact.
         let leader = storage.get_session(&leader1_id).unwrap().unwrap();
-        assert_eq!(leader.quest_id.as_deref(), Some(q1_id.as_str()));
+        assert_eq!(leader.group_id.as_deref(), Some(q1_id.as_str()));
         let member = storage.get_session(&member1_sess).unwrap().unwrap();
-        assert_eq!(member.quest_id.as_deref(), Some(q1_id.as_str()));
+        assert_eq!(member.group_id.as_deref(), Some(q1_id.as_str()));
 
         // Re-enable later and verify both recovered runs can be resumed cleanly.
         registry
@@ -648,4 +649,21 @@ fn startup_recovery_while_disabled_pauses_in_flight_runs_without_data_loss() {
     }
 
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}
+
+#[test]
+fn kernel_only_storage_can_create_and_delete_standalone_sessions() -> anyhow::Result<()> {
+    let storage = Storage::open_in_memory()?;
+    storage.with_conn(|conn| {
+        assert!(!conn
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'quests'")?
+            .exists([])?);
+        Ok(())
+    })?;
+    let workspace = storage.create_workspace("Workspace")?;
+    let project = storage.create_project(&workspace.id, "Project", "/tmp/project", "")?;
+    let session = storage.create_session(&project.id, None, "Session", "codex", None)?;
+    storage.delete_session(&session.id)?;
+    assert!(storage.get_session(&session.id)?.is_none());
+    Ok(())
 }

@@ -8,13 +8,11 @@ pub mod memory;
 pub mod models;
 pub mod paths;
 pub mod provider_version;
-pub mod quest;
 pub mod retention;
-pub mod runtime;
 pub mod scratch;
 pub mod skills;
 pub mod storage;
-mod storage_runtime;
+mod storage_extensions;
 pub mod worktree;
 
 pub use config::{
@@ -23,11 +21,12 @@ pub use config::{
     MAX_RETENTION_DAYS, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
 };
 pub use consolidation::{
-    apply_consolidation_plan, apply_quest_consolidation_plan, build_project_consolidation_prompt,
-    build_quest_consolidation_prompt, build_session_consolidation_prompt,
+    apply_consolidation_plan, apply_consolidation_plan_as,
+    build_project_consolidation_prompt,
+    build_session_consolidation_prompt,
     parse_consolidation_output, same_memory_consolidation_system_skill_md,
     ConsolidationApplyReport, ConsolidationKind, ConsolidationPlan, ConsolidationProposalDraft,
-    ConsolidationRunRecord, QuestConsolidationInput,
+    ConsolidationRunRecord,
 };
 pub use context::{
     ContextManager, HandoffPayload, HandoffRequest, DEFAULT_FULL_BUDGET_TOKENS,
@@ -36,7 +35,7 @@ pub use context::{
 pub use events::{EventBus, SameEvent};
 pub use extensions::{
     ExtensionDescriptor, ExtensionEntry, ExtensionId, ExtensionKind, ExtensionRegistry,
-    ExtensionState, LocalizedText, OFFICIAL_EXTENSION_NAMESPACE, QUEST_EXTENSION_ID,
+    ExtensionState, LocalizedText, OFFICIAL_EXTENSION_NAMESPACE,
 };
 pub use mcp::{
     export_mcp_servers_json, looks_like_secret_key, parse_mcp_servers_json, McpAuthType,
@@ -60,25 +59,7 @@ pub use provider_version::{
     DEFAULT_PROVIDER_CHECK_INTERVAL_MINUTES, MAX_PROVIDER_CHECK_INTERVAL_MINUTES,
     MIN_PROVIDER_CHECK_INTERVAL_MINUTES,
 };
-pub use quest::{
-    build_inherited_quest_fields, same_party_leader_system_skill_md, validate_quest_plan,
-    validate_quest_status_transition, InheritedQuestFields, PartyMemberProposalKind,
-    PartyMemberProposalResult, PlannedPartyMember, PlannedTask, QuestContextBuilder,
-    QuestDefinitionUpdate, QuestInheritableSnapshot, QuestInheritanceField,
-    QuestInheritanceRequest, QuestInheritanceSelection, QuestPlan, QuestPlanStatus, QuestQuestion,
-    QuestQuestionStatus,
-};
 pub use retention::{ArchivedItem, ArchivedKind, RetentionReport};
-pub use runtime::{
-    evaluate_dag_schedule, instantiate_run_entities, is_dependency_blocked,
-    select_dispatchable_tasks, validate_runtime_task_dag, DagEvaluation, DisableQuestRunsReport,
-    DynamicTaskAdd, DynamicTaskUpdate, InstructionSender, LeaderEvent, LeaderEventKind,
-    LeaderEventPromptBuilder, MemberInstruction, PartyMemberModelOverride, PartyMemberRuntime,
-    PartyMemberStatus, QuestCompletionReport, QuestCompletionReportInput, QuestRun, QuestRunStatus,
-    QuestTaskRuntime, QuestTaskStatus, RecoveredRunSummary, StartupRecoveryReport, TaskArtifact,
-    TaskArtifactKind, TaskAttempt, TaskAttemptStatus, TaskContextBuilder, TaskFailureKind,
-    TurnFinishOutcome,
-};
 pub use skills::{
     EffectiveSkillState, ExternalSkill, ImportCandidate, ImportConflictPolicy, ImportPreview,
     ParsedSkillMd, RelatedFileInfo, ResolvedSkillEntry, Skill, SkillAssignment, SkillConflict,
@@ -87,6 +68,9 @@ pub use skills::{
     SkillValidationReport, ValidationSeverity,
 };
 pub use storage::Storage;
+pub use storage_extensions::{
+    ExtensionMigration, ExtensionSchema, SessionGroupHooks, StorageExtensions,
+};
 pub use worktree::{
     create_worktree, current_branch, current_head_commit, default_worktree_path,
     has_uncommitted_changes, is_git_repo, list_branches, list_worktrees, merge_worktree_branch,

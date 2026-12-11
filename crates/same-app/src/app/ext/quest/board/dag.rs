@@ -3,8 +3,8 @@
 //! Selecting a node highlights its prerequisites / downstream nodes and their edges and
 //! dims everything unrelated.
 
-use super::super::SameAppView;
 use super::{task_status_color, BoardTaskItem, DagNode};
+use crate::app::SameAppView;
 use crate::i18n::t;
 use crate::theme::{accent, accent_text, status_amber, status_green, status_surface};
 use gpui::{
@@ -13,7 +13,8 @@ use gpui::{
     Styled,
 };
 use gpui_component::{IconName, Sizable as _, StyledExt as _, Theme};
-use same_core::{Language, Quest};
+use same_core::Language;
+use same_ext_quest::Quest;
 use std::collections::{HashMap, HashSet};
 
 pub(super) const DAG_NODE_W: f32 = 210.0;
@@ -439,7 +440,7 @@ impl SameAppView {
 mod tests {
     use super::super::{compute_dag_layers, tests::make_task};
     use super::*;
-    use same_core::QuestTaskStatus;
+    use same_ext_quest::QuestTaskStatus;
 
     #[test]
     fn dag_layout_places_stages_in_rows_and_connects_edges_bottom_to_top() {

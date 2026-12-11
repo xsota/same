@@ -1,13 +1,17 @@
 use same_core::{
-    apply_quest_consolidation_plan, build_quest_consolidation_prompt, parse_consolidation_output,
-    select_dispatchable_tasks, ApprovalMode, DynamicTaskAdd, DynamicTaskUpdate, InstructionSender,
-    Language, LeaderEventKind, MemoryApprovalStatus, MemoryCategory, MemoryItem, MemoryScope,
-    MemorySourceKind, MemoryStatus, PartyMemberModelOverride, PartyMemberStatus,
-    PlannedPartyMember, PlannedTask, QuestCompletionReportInput, QuestContextBuilder,
-    QuestDefinitionUpdate, QuestInheritanceRequest, QuestInheritanceSelection, QuestRunStatus,
-    QuestStatus, QuestTaskStatus, Storage, TaskArtifact, TaskArtifactKind, TaskContextBuilder,
-    TaskFailureKind, TurnFinishOutcome,
+    parse_consolidation_output, ApprovalMode, Language, MemoryApprovalStatus, MemoryCategory,
+    MemoryItem, MemoryScope, MemorySourceKind, MemoryStatus, Storage,
 };
+use same_ext_quest::{
+    apply_quest_consolidation_plan, build_quest_consolidation_prompt, DynamicTaskAdd,
+    DynamicTaskUpdate, InstructionSender, LeaderEventKind, PartyMemberModelOverride,
+    PartyMemberStatus, PlannedPartyMember, PlannedTask, QuestCompletionReportInput,
+    QuestContextBuilder, QuestDefinitionUpdate, QuestInheritanceRequest, QuestInheritanceSelection,
+    QuestRunStatus, QuestStatus, QuestTaskStatus, TaskArtifact, TaskArtifactKind, TaskFailureKind,
+    TurnFinishOutcome,
+};
+use same_ext_quest::{select_dispatchable_tasks, TaskContextBuilder};
+use same_ext_quest::{QuestCrud, QuestRuntimeStore};
 
 fn setup_approved_quest(
     storage: &Storage,
@@ -145,7 +149,7 @@ fn setup_approved_quest(
 
 #[test]
 fn dynamic_task_add_update_reassign_cancel_and_acyclic_dag_enforcement() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, other_pid, leader_id, qid, plan_id, rev) = setup_approved_quest(&storage, None);
     let rogue_session = storage
         .create_session(&pid, None, "Rogue", "claude", None)
@@ -515,7 +519,7 @@ fn dynamic_task_add_update_reassign_cancel_and_acyclic_dag_enforcement() {
 
 #[test]
 fn member_model_override_instruction_queue_and_run_cancellation() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, other_pid, leader_id, qid, plan_id, rev) = setup_approved_quest(&storage, None);
     let rogue = storage
         .create_session(&pid, None, "Rogue", "claude", None)
@@ -695,7 +699,7 @@ fn startup_detailed_recovery_and_quota_exceeded_recovery_transitions() {
 
     let (pid, qid, run_id, t1_id, t2_id, t3_id);
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         let (p, _other, _leader, q, plan_id, rev) = setup_approved_quest(&storage, None);
         pid = p;
         qid = q;
@@ -751,7 +755,7 @@ fn startup_detailed_recovery_and_quota_exceeded_recovery_transitions() {
     }
 
     // Reopen DB -> detailed startup recovery
-    let storage = Storage::open(&db_path).unwrap();
+    let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
     let report = storage.recover_interrupted_runs_detailed().unwrap();
     assert_eq!(report.recovered_runs.len(), 1);
     assert_eq!(report.recovered_runs[0].run_id, run_id);
@@ -887,7 +891,7 @@ fn startup_detailed_recovery_and_quota_exceeded_recovery_transitions() {
 
 #[test]
 fn structured_completion_report_quest_extracted_consolidation_and_selective_inheritance() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, other_pid, leader_id, qid, plan_id, rev) = setup_approved_quest(&storage, None);
 
     // Add an answered clarifying question
@@ -1222,7 +1226,7 @@ fn structured_completion_report_quest_extracted_consolidation_and_selective_inhe
 
 #[test]
 fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_pause() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, _other_pid, leader_sid, qid, plan_id, rev) = setup_approved_quest(&storage, None);
     let (run, _members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 2)
@@ -1449,7 +1453,7 @@ fn review_round1_regressions_interrupted_deps_pausing_cancel_and_standalone_paus
 
 #[test]
 fn party_leader_prompts_guide_delegation_autonomy_without_forced_read_only() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, _other_pid, _leader_sid, qid, plan_id, rev) = setup_approved_quest(&storage, None);
     let (run, members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 2)
@@ -1458,7 +1462,7 @@ fn party_leader_prompts_guide_delegation_autonomy_without_forced_read_only() {
     let plan = storage.get_latest_quest_plan(&qid, &pid).unwrap();
 
     // 1. System skill guides delegation, autonomy, and minimal user questions without forced Read Only
-    let skill = same_core::same_party_leader_system_skill_md();
+    let skill = same_ext_quest::same_party_leader_system_skill_md();
     for token in [
         "Delegate",
         "Party Members",
@@ -1497,12 +1501,12 @@ fn party_leader_prompts_guide_delegation_autonomy_without_forced_read_only() {
 
     // 3. Leader event prompts omit forced Read Only constraints across all event types
     for kind in [
-        same_core::LeaderEventKind::AllTasksCompleted,
-        same_core::LeaderEventKind::QuotaExceeded,
-        same_core::LeaderEventKind::AdditionalInstruction,
-        same_core::LeaderEventKind::TaskCompleted,
+        same_ext_quest::LeaderEventKind::AllTasksCompleted,
+        same_ext_quest::LeaderEventKind::QuotaExceeded,
+        same_ext_quest::LeaderEventKind::AdditionalInstruction,
+        same_ext_quest::LeaderEventKind::TaskCompleted,
     ] {
-        let ev = same_core::LeaderEvent {
+        let ev = same_ext_quest::LeaderEvent {
             id: format!("ev-{kind:?}"),
             run_id: run.id.clone(),
             quest_id: quest.id.clone(),
@@ -1513,7 +1517,7 @@ fn party_leader_prompts_guide_delegation_autonomy_without_forced_read_only() {
             created_at: chrono::Utc::now(),
             delivered_at: None,
         };
-        let prompt = same_core::LeaderEventPromptBuilder::build_leader_event_prompt(
+        let prompt = same_ext_quest::LeaderEventPromptBuilder::build_leader_event_prompt(
             &quest,
             &run,
             &[ev],

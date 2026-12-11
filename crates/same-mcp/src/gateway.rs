@@ -6,8 +6,7 @@
 
 use crate::lifecycle::UpstreamPool;
 use crate::native::{
-    call_native_tool, is_native_tool_name, is_quest_native_tool_name, list_native_tools,
-    NativeMcpPolicy, NATIVE_SERVER_ID, NATIVE_SERVER_NAME,
+    call_native_tool, NativeMcpPolicy, NativeToolRegistry, NATIVE_SERVER_ID, NATIVE_SERVER_NAME,
 };
 use crate::permissions::{evaluate_tool_permission, ToolDecision};
 use crate::resolver::{decode_exec_target, ResolvedMcpPolicy};
@@ -24,7 +23,7 @@ use rmcp::ServerHandler;
 use same_acp::exec::ExecTarget;
 use same_core::{ContextManager, McpCallLog, Storage};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +47,7 @@ struct GatewayInner {
     session_id: Option<String>,
     read_only: bool,
     native: NativeMcpPolicy,
+    tools: NativeToolRegistry,
     pool: UpstreamPool,
     router: RwLock<ToolRouter>,
     /// Per-server discovered raw tools so background completions merge cleanly
@@ -74,6 +74,29 @@ impl McpGatewayServer {
         storage: Option<Arc<Storage>>,
         list_changed_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Self {
+        Self::with_native_tools(
+            profile_id,
+            session_id,
+            policy,
+            cwd,
+            agent_target,
+            storage,
+            list_changed_tx,
+            NativeToolRegistry::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_native_tools(
+        profile_id: String,
+        session_id: Option<String>,
+        policy: ResolvedMcpPolicy,
+        cwd: PathBuf,
+        agent_target: ExecTarget,
+        storage: Option<Arc<Storage>>,
+        list_changed_tx: Option<mpsc::UnboundedSender<String>>,
+        tools: NativeToolRegistry,
+    ) -> Self {
         let read_only = policy.read_only;
         let native = policy.native;
         let pool = UpstreamPool::new(policy.servers, cwd, agent_target, list_changed_tx);
@@ -83,6 +106,7 @@ impl McpGatewayServer {
                 session_id,
                 read_only,
                 native,
+                tools,
                 pool,
                 router: RwLock::new(ToolRouter::new()),
                 tools_by_server: RwLock::new(HashMap::new()),
@@ -107,7 +131,7 @@ impl McpGatewayServer {
         // Preserve existing `ToolRouter` bindings across refreshes so a missing
         // server can never cause another tool to hijack an already-exposed name.
         let mut router = inner.router.write().await;
-        let mut exposed_tools = list_native_tools(&inner.native, inner.read_only);
+        let mut exposed_tools = inner.tools.list_tools(&inner.native, inner.read_only);
 
         for (server_id, server_name, tools) in collected {
             let Some(entry) = inner.pool.get_entry(&server_id) else {
@@ -262,33 +286,24 @@ impl McpGatewayServer {
         self.inner.pool.shutdown_all().await;
     }
 
-    /// Checks the live SQLite `extensions` table for `same.quest` when storage is attached.
-    /// Fails closed (`false`) on any DB query error or worker panic so stale long-running
-    /// `same mcp serve` processes immediately hide Quest tools after disable.
-    async fn is_quest_extension_live_enabled(&self) -> bool {
-        if !self.inner.native.quest_extension_enabled {
-            return false;
-        }
+    async fn is_extension_live_enabled(&self, extension_id: &'static str) -> bool {
         let Some(storage) = self.inner.storage.clone() else {
             return true;
         };
-        match tokio::task::spawn_blocking(move || {
-            storage.is_extension_enabled(same_core::QUEST_EXTENSION_ID)
-        })
-        .await
+        match tokio::task::spawn_blocking(move || storage.is_extension_enabled(extension_id)).await
         {
             Ok(Ok(enabled)) => enabled,
             Ok(Err(err)) => {
                 tracing::warn!(
                     "Failed to query live '{}' extension state during tools/list; failing closed: {err:#}",
-                    same_core::QUEST_EXTENSION_ID
+                    extension_id
                 );
                 false
             }
             Err(join_err) => {
                 tracing::warn!(
                     "Worker panicked while querying live '{}' extension state; failing closed: {join_err}",
-                    same_core::QUEST_EXTENSION_ID
+                    extension_id
                 );
                 false
             }
@@ -351,7 +366,10 @@ impl ServerHandler for McpGatewayServer {
     ) -> Result<ListToolsResult, McpError> {
         let needs_initial = !self.inner.discovered_once.load(Ordering::Acquire)
             && (!self.inner.pool.server_entries().is_empty()
-                || self.inner.native.has_any_tools(self.inner.read_only));
+                || self
+                    .inner
+                    .tools
+                    .has_any_tools(&self.inner.native, self.inner.read_only));
         let should_retry_failed = {
             let failed = self.inner.failed_servers.read().await;
             failed
@@ -364,8 +382,10 @@ impl ServerHandler for McpGatewayServer {
             self.inner.cached_tools.read().await.clone()
         };
 
-        if !self.is_quest_extension_live_enabled().await {
-            all_tools.retain(|tool| !is_quest_native_tool_name(tool.name.as_ref()));
+        for id in self.inner.tools.extension_ids() {
+            if !self.is_extension_live_enabled(id).await {
+                all_tools.retain(|tool| self.inner.tools.extension_for(&tool.name) != Some(id));
+            }
         }
 
         let offset: usize = match request.and_then(|p| p.cursor) {
@@ -412,9 +432,10 @@ impl ServerHandler for McpGatewayServer {
     ) -> Result<CallToolResponse, McpError> {
         let exposed_name = request.name.to_string();
 
-        if is_native_tool_name(&exposed_name) {
+        if self.inner.tools.contains(&exposed_name) {
             let started = Instant::now();
             let (result, status, err_msg) = call_native_tool(
+                &self.inner.tools,
                 &exposed_name,
                 request.arguments,
                 &self.inner.native,
@@ -566,11 +587,11 @@ impl ServerHandler for McpGatewayServer {
 
 /// Runs the stdio MCP Gateway for `profile_id`, loading its immutable policy
 /// snapshot from the SAME SQLite database.
-pub async fn serve_profile_stdio(profile_id: &str, db_path: &Path) -> Result<()> {
-    let storage = Arc::new(
-        Storage::open(db_path)
-            .with_context(|| format!("Failed to open SAME DB at {}", db_path.display()))?,
-    );
+pub async fn serve_profile_stdio(
+    profile_id: &str,
+    storage: Arc<Storage>,
+    tools: NativeToolRegistry,
+) -> Result<()> {
     let profile = storage
         .get_mcp_profile(profile_id)?
         .ok_or_else(|| anyhow!("MCP profile '{profile_id}' not found"))?;
@@ -588,7 +609,7 @@ pub async fn serve_profile_stdio(profile_id: &str, db_path: &Path) -> Result<()>
     // Windows `same.exe` Gateway is invoked via WSL interop.
     let agent_target = decode_exec_target(policy.agent_target.as_deref());
     let (list_changed_tx, mut list_changed_rx) = mpsc::unbounded_channel();
-    let gateway = McpGatewayServer::new(
+    let gateway = McpGatewayServer::with_native_tools(
         profile.id.clone(),
         profile.session_id.clone(),
         policy,
@@ -596,6 +617,7 @@ pub async fn serve_profile_stdio(profile_id: &str, db_path: &Path) -> Result<()>
         agent_target,
         Some(storage),
         Some(list_changed_tx),
+        tools,
     );
 
     let gw_notif = gateway.clone();

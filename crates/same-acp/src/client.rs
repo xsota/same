@@ -856,7 +856,7 @@ enum ReadOnlyPermissionDecision {
     /// Safe read-only workspace inspection (`read`, `search`, `think`) or SAME
     /// MCP Gateway tools (`mcp_same_*`, `mcp__same__*`, `same__*`), where
     /// `same mcp serve` independently enforces `read_only`, `NativeMcpRole`, and
-    /// project/quest/task boundaries server-side.
+    /// scope and policy boundaries server-side.
     AutoAllow,
     /// Command execution (`kind == "execute"`): delegated to the user via
     /// `AcpEvent::PermissionRequest` with single-use confirmation only
@@ -1597,43 +1597,18 @@ mod file_uri_tests {
             ReadOnlyPermissionDecision::AutoAllow
         );
         assert_eq!(
-            classify_read_only_permission(&make_params("other", "Run mcp_same_quest_propose_plan")),
-            ReadOnlyPermissionDecision::AutoAllow
-        );
-        assert_eq!(
-            classify_read_only_permission(&make_params("other", "mcp_same_task_complete")),
+            classify_read_only_permission(&make_params("other", "mcp_same_example_report")),
             ReadOnlyPermissionDecision::AutoAllow
         );
 
-        // Every Party Leader SAME Native MCP tool is auto-allowed in ReadOnly ACP
-        for leader_tool in [
-            "quest_get",
-            "quest_update_objective",
-            "quest_propose_plan",
-            "quest_request_input",
-            "quest_submit_evaluation",
-            "party_get_status",
-            "task_create",
-            "task_update",
-            "task_cancel",
-            "party_send_message",
-            "party_propose_member",
+        // The gateway handles authorization for both provider naming conventions.
+        for (kind, title) in [
+            ("other", "Run mcp_same_example_tool"),
+            ("", "mcp__same__example_tool"),
         ] {
             assert_eq!(
-                classify_read_only_permission(&make_params(
-                    "other",
-                    &format!("Run mcp_same_{leader_tool}")
-                )),
+                classify_read_only_permission(&make_params(kind, title)),
                 ReadOnlyPermissionDecision::AutoAllow,
-                "ReadOnly ACP should auto-allow mcp_same_{leader_tool}"
-            );
-            assert_eq!(
-                classify_read_only_permission(&make_params(
-                    "",
-                    &format!("mcp__same__{leader_tool}")
-                )),
-                ReadOnlyPermissionDecision::AutoAllow,
-                "ReadOnly ACP should auto-allow mcp__same__{leader_tool} when kind is omitted"
             );
         }
 
@@ -1667,7 +1642,7 @@ mod file_uri_tests {
         let allowed_resp = handle_agent_request(
             json!(1),
             "session/request_permission",
-            make_params("other", "Run mcp_same_quest_get"),
+            make_params("other", "Run mcp_same_memory_get"),
             &cwd,
             &ExecTarget::Host,
             false,

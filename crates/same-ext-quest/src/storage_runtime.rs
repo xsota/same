@@ -1,5 +1,3 @@
-use crate::context::ContextManager;
-use crate::models::{ApprovalMode, QuestStatus};
 use crate::quest::{QuestPlan, QuestPlanStatus};
 use crate::runtime::{
     evaluate_dag_schedule, instantiate_run_entities, validate_runtime_task_dag,
@@ -9,10 +7,14 @@ use crate::runtime::{
     QuestTaskRuntime, QuestTaskStatus, RecoveredRunSummary, StartupRecoveryReport, TaskArtifact,
     TaskAttempt, TaskAttemptStatus, TaskFailureKind, TurnFinishOutcome,
 };
-use crate::storage::Storage;
+use crate::QuestCrud;
+use crate::QuestStatus;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use same_core::context::ContextManager;
+use same_core::ApprovalMode;
+use same_core::Storage;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -20,13 +22,361 @@ const QUEST_RUN_COLS: &str = "id, quest_id, plan_id, plan_revision, status, base
     max_concurrency, max_retries, leader_summary, completion_report_json, failure_reason, \
     started_at, finished_at, updated_at";
 
-impl Storage {
+pub trait QuestRuntimeStore {
     /// Starts a new [`QuestRun`] from an immutable approved [`QuestPlan`] revision.
     /// - Re-verifies Quest approval state, plan ID/revision, and absence of pending proposals.
     /// - Prevents concurrent active runs (`running` / `pausing` / `paused`) on the same Quest.
     /// - Instantiates `party_members` and `quest_tasks` and transitions the Quest to `Running`.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_quest_run(
+    fn start_quest_run(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        expected_plan_id: &str,
+        expected_revision: i64,
+        base_commit: Option<String>,
+        max_concurrency: usize,
+        max_retries: u32,
+    ) -> Result<(QuestRun, Vec<PartyMemberRuntime>, Vec<QuestTaskRuntime>)>;
+    fn get_quest_run(&self, run_id: &str) -> Result<Option<QuestRun>>;
+    fn get_latest_quest_run(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+    ) -> Result<Option<QuestRun>>;
+    fn list_quest_runs(&self, quest_id: &str, expected_project_id: &str) -> Result<Vec<QuestRun>>;
+    fn list_party_members(&self, run_id: &str) -> Result<Vec<PartyMemberRuntime>>;
+    fn list_quest_tasks(&self, run_id: &str) -> Result<Vec<QuestTaskRuntime>>;
+    fn list_task_attempts(&self, run_id: &str) -> Result<Vec<TaskAttempt>>;
+    /// Exclusively claims a `Ready` or `Interrupted` task for execution under a new [`TaskAttempt`].
+    /// Enforces `run.status == Running`, concurrency cap, `can_run_parallel`, per-member exclusivity,
+    /// and retry cap inside an `IMMEDIATE` transaction so duplicate events can never double-launch a task.
+    #[allow(clippy::too_many_arguments)]
+    fn claim_task_attempt(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        session_id: &str,
+        workdir_path: Option<String>,
+        branch_name: Option<String>,
+        is_worktree: bool,
+    ) -> Result<(QuestTaskRuntime, TaskAttempt, PartyMemberRuntime)>;
+    /// Releases a freshly claimed attempt back to `Ready` when the agent manager rejects
+    /// admission due to temporary capacity limits (so the task is deferred, not failed).
+    fn release_claimed_attempt_as_ready(&self, task_id: &str, attempt_id: &str) -> Result<()>;
+    /// Looks up the currently active `(task, attempt)` bound to `session_id`, if any.
+    /// Uses `quest_tasks.active_attempt_id` as the source of truth so attempts that reported
+    /// `blocked` remain finalizable until their provider turn actually exits.
+    fn get_active_attempt_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(QuestTaskRuntime, TaskAttempt)>>;
+    /// Reads a task and its completed prerequisite tasks (for `task_get` MCP tool).
+    /// Strictly verifies project boundary, active attempt ownership, and session ownership.
+    fn get_task_scoped_for_member(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_session_id: &str,
+        acting_attempt_id: &str,
+    ) -> Result<(
+        QuestTaskRuntime,
+        TaskAttempt,
+        Vec<QuestTaskRuntime>,
+        Vec<PartyMemberRuntime>,
+    )>;
+    /// Records progress note and/or artifacts for the active task attempt.
+    /// Permitted even for Read Only Party Members on their own active task attempt.
+    fn record_task_progress(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_session_id: &str,
+        acting_attempt_id: &str,
+        note: &str,
+        artifacts: Vec<TaskArtifact>,
+    ) -> Result<QuestTaskRuntime>;
+    /// Records an explicit completion report (`task_complete`) from a Party Member.
+    /// Transitions the task/attempt to `CompletionReported` — NOT yet `Completed`!
+    /// Downstream dependencies remain locked until Runtime confirms clean turn exit via
+    /// [`Self::finalize_task_turn`].
+    #[allow(clippy::too_many_arguments)]
+    fn report_task_completion(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_session_id: &str,
+        acting_attempt_id: &str,
+        result_summary: &str,
+        artifacts: Vec<TaskArtifact>,
+        commit_sha: Option<String>,
+    ) -> Result<QuestTaskRuntime>;
+    /// Records a blocker report (`task_report_blocked`) from a Party Member and enqueues a
+    /// [`LeaderEventKind::TaskBlocked`] event for the Party Leader.
+    fn report_task_blocked(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_session_id: &str,
+        acting_attempt_id: &str,
+        reason: &str,
+        artifacts: Vec<TaskArtifact>,
+    ) -> Result<QuestTaskRuntime>;
+    /// Finalizes a task's active turn when the provider session finishes (`Succeeded`, `Failed`,
+    /// or `Cancelled`).
+    /// - Only confirms `Completed` when `outcome == Succeeded` AND the member explicitly called
+    ///   `task_complete` (`CompletionReported`).
+    /// - Marks tasks that ended without `task_complete` as `Blocked`.
+    /// - Never promotes `CompletionReported` to `Completed` if the turn ended in `Failed`.
+    /// - Evaluates DAG dependencies, propagates failure blocks, checks `AllTasksCompleted`,
+    ///   and completes `Pausing -> Paused` once all in-flight turns have stopped.
+    fn finalize_task_turn(
+        &self,
+        task_id: &str,
+        attempt_id: &str,
+        outcome: TurnFinishOutcome,
+    ) -> Result<(QuestRun, QuestTaskRuntime)>;
+    /// Retries a `Failed` (or member-reported `Blocked`) task if it still has retry budget
+    /// remaining (`attempt_count <= max_retries`), resetting downstream dependency blockers
+    /// and re-evaluating the DAG schedule so the task becomes `Ready` for dispatch.
+    fn retry_failed_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+    ) -> Result<(QuestRun, QuestTaskRuntime)>;
+    /// Retries a `Failed` (or member-reported `Blocked`) task on behalf of either the user
+    /// (`acting_leader_session_id == None`) or the authorized Party Leader (`Some(sid)`).
+    fn retry_runtime_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+    ) -> Result<(QuestRun, QuestTaskRuntime)>;
+    /// Records a non-terminal setup/dispatch error on a `Ready` task (e.g. disabled approved
+    /// provider or missing worktree subdirectory) so it remains visible in the execution UI
+    /// without consuming retry budget. Cleared automatically on the next successful claim.
+    fn record_task_setup_error(&self, task_id: &str, message: &str) -> Result<()>;
+    /// Requests pausing an active `Running` Quest run.
+    /// - Stops new task dispatches immediately by entering `Pausing`.
+    /// - Transitions directly to `Paused` only if zero tasks are currently in flight;
+    ///   otherwise waits for active member sessions to confirm stop via [`Self::finalize_task_turn`].
+    ///
+    /// Returns `(updated_run, in_flight_session_ids_to_cancel)`.
+    fn request_pause_quest_run(
+        &self,
+        run_id: &str,
+        expected_project_id: &str,
+    ) -> Result<(QuestRun, Vec<String>)>;
+    /// Requests pausing a `Running` or `Pausing` Quest run, accounting for both persisted
+    /// in-flight task attempts and any additional runtime-only active member sessions
+    /// (such as standalone follow-up instruction turns). Transitions to `Pausing` while any
+    /// session remains active, and only enters `Paused` once all sessions have stopped.
+    fn request_pause_quest_run_with_active_sessions(
+        &self,
+        run_id: &str,
+        expected_project_id: &str,
+        extra_active_sessions: &[String],
+    ) -> Result<(QuestRun, Vec<String>)>;
+    /// Cancels an active or paused Quest run (`Running`, `Pausing`, `Paused`, or
+    /// `AwaitingCompletion`), marking all non-terminal tasks and active attempts `Cancelled`,
+    /// releasing party members, recording `failure_reason`, and moving an active Quest to `Paused`.
+    /// Returns `(cancelled_run, in_flight_session_ids_to_cancel)`.
+    fn cancel_quest_run(
+        &self,
+        run_id: &str,
+        expected_project_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(QuestRun, Vec<String>)>;
+    /// Dynamically adds a new task to an approved active [`QuestRun`] (`Running`, `Paused`, or
+    /// `AwaitingCompletion`). Enforces project boundary, optional Party Leader auth, approved
+    /// plan integrity, approved-member boundary (never creates or expands members), and acyclic DAG.
+    fn add_runtime_task(
+        &self,
+        run_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        spec: DynamicTaskAdd,
+    ) -> Result<(QuestRun, QuestTaskRuntime)>;
+    /// Dynamically updates a non-in-flight, non-terminal task inside an active [`QuestRun`].
+    /// Enforces project boundary, optional leader auth, approved-member boundary on reassignment,
+    /// and strict acyclic DAG validation inside an `IMMEDIATE` transaction.
+    fn update_runtime_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        update: DynamicTaskUpdate,
+    ) -> Result<(QuestRun, QuestTaskRuntime)>;
+    /// Atomically applies an optional [`DynamicTaskUpdate`] and optional retry in a single SQLite
+    /// transaction so a failed retry validation (e.g. exhausted retry budget) rolls back any
+    /// reassignment or dependency edit cleanly.
+    fn update_and_optionally_retry_runtime_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        update: Option<DynamicTaskUpdate>,
+        retry: bool,
+    ) -> Result<(QuestRun, QuestTaskRuntime, bool)>;
+    /// Reassigns a non-in-flight, non-terminal task to another already-approved party member
+    /// within the same [`QuestRun`].
+    fn reassign_runtime_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        new_member_id: &str,
+    ) -> Result<(QuestRun, QuestTaskRuntime)>;
+    /// Dynamically cancels a single task inside an active [`QuestRun`].
+    /// - Rejects already `Completed` or `Cancelled` tasks.
+    /// - If the task is currently in flight, cancels its active attempt, releases the member,
+    ///   and returns `Some(session_id)` so the caller can cancel the provider session.
+    /// - Re-evaluates DAG dependencies (blocking dependent tasks, checking `AllTasksCompleted`,
+    ///   and finalizing `Pausing -> Paused` if no in-flight turns remain).
+    fn cancel_runtime_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<(QuestRun, QuestTaskRuntime, Option<String>)>;
+    /// Overrides the `provider_id` and/or `model` of an existing approved [`PartyMemberRuntime`]
+    /// during a non-terminal [`QuestRun`]. Never modifies the member's approved `approval_mode`,
+    /// `skills`, `constraints`, or `role`. Also syncs the bound `sessions` row when present.
+    fn override_party_member_model(
+        &self,
+        run_id: &str,
+        member_id_or_planned: &str,
+        expected_project_id: &str,
+        override_spec: PartyMemberModelOverride,
+    ) -> Result<PartyMemberRuntime>;
+    /// Queues an additional mid-run instruction for an existing approved [`PartyMemberRuntime`].
+    /// - Enforces project isolation, non-terminal run status, approved-member boundary, and
+    ///   (when `acting_leader_session_id` is `Some`) current Party Leader ownership.
+    /// - User-originated instructions (`acting_leader_session_id == None`) also emit a
+    ///   [`LeaderEventKind::AdditionalInstruction`] event so the Party Leader stays aligned.
+    fn enqueue_member_instruction(
+        &self,
+        run_id: &str,
+        member_id_or_planned: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        task_id: Option<&str>,
+        content: &str,
+    ) -> Result<MemberInstruction>;
+    fn list_pending_member_instructions(
+        &self,
+        run_id: &str,
+        party_member_id: &str,
+    ) -> Result<Vec<MemberInstruction>>;
+    fn list_run_member_instructions(
+        &self,
+        run_id: &str,
+        include_delivered: bool,
+    ) -> Result<Vec<MemberInstruction>>;
+    fn mark_member_instructions_delivered(&self, instruction_ids: &[String]) -> Result<()>;
+    /// Explicitly records a `QuotaExceeded` (`TaskFailureKind::QuotaExhausted`) failure on a
+    /// `Ready` or in-flight task, emits [`LeaderEventKind::QuotaExceeded`], propagates dependency
+    /// blocks, and optionally pauses the run (`pause_run = true`).
+    /// Returns `(updated_run, failed_task, other_in_flight_sessions_to_cancel)`.
+    fn record_quota_exceeded(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        error: &str,
+        pause_run: bool,
+    ) -> Result<(QuestRun, QuestTaskRuntime, Vec<String>)>;
+    /// Recovers a task that failed with [`TaskFailureKind::QuotaExhausted`]:
+    /// - Optionally reassigns it to another already-approved member in the run
+    /// - Optionally overrides the target member's `provider_id`/`model` (without expanding permissions)
+    /// - Restores the quota-failed attempt from the retry cap so recovery is not blocked by `max_retries`
+    /// - Resets scheduler-blocked downstream tasks and re-evaluates the DAG
+    /// - Optionally resumes the run if it was `Paused` (after re-verifying approved plan validity)
+    fn recover_quota_exceeded_task(
+        &self,
+        task_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: Option<&str>,
+        new_member_id: Option<&str>,
+        model_override: Option<PartyMemberModelOverride>,
+        resume_run_if_paused: bool,
+    ) -> Result<(QuestRun, QuestTaskRuntime, PartyMemberRuntime)>;
+    /// Resumes a `Paused` Quest run after re-verifying the approved plan is still valid and
+    /// no pending replacement proposal awaits approval.
+    fn resume_quest_run(&self, run_id: &str, expected_project_id: &str) -> Result<QuestRun>;
+    /// Explicitly completes an `AwaitingCompletion` Quest and its latest Run on user approval.
+    fn complete_quest_run(&self, quest_id: &str, expected_project_id: &str) -> Result<QuestRun>;
+    /// Explicitly completes an `AwaitingCompletion` Quest and its latest Run on user approval,
+    /// optionally recording or updating the structured [`QuestCompletionReport`].
+    fn complete_quest_run_with_report(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        final_report: Option<QuestCompletionReportInput>,
+    ) -> Result<QuestRun>;
+    /// Resolves the `(quest_id, project_id)` currently led by `leader_session_id` directly from SQLite,
+    /// independent of which project is currently selected in the UI.
+    fn get_quest_by_leader_session(
+        &self,
+        leader_session_id: &str,
+    ) -> Result<Option<(String, String)>>;
+    /// Called once on application startup to safely recover any runs/tasks that were still
+    /// in flight when the app exited. Returns the count of recovered runs.
+    fn recover_interrupted_runs_on_startup(&self) -> Result<usize>;
+    /// Called once on application startup to safely recover any runs/tasks that were still
+    /// in flight when the app exited, returning a structured [`StartupRecoveryReport`].
+    /// Never auto-restarts or auto-retries tasks:
+    /// - `Running` / `Pausing` runs -> `Paused` (and parent Quest -> `Paused`)
+    /// - `Running` / `CompletionReported` tasks & attempts -> `Interrupted` (without burning retries)
+    /// - `Working` / `WaitingApproval` party members -> `Paused`
+    /// - Enqueues a [`LeaderEventKind::RunInterrupted`] event per recovered run
+    fn recover_interrupted_runs_detailed(&self) -> Result<StartupRecoveryReport>;
+    /// Counts active (`Running` or `Pausing`) Quest runs and in-flight Party Member tasks across
+    /// all workspaces and projects, matching the exact scope of
+    /// [`Self::pause_all_active_quest_runs_for_disable`].
+    fn count_active_quest_runs_and_tasks(&self) -> Result<(usize, usize)>;
+    /// Atomically pauses all active Quest runs across all projects when disabling the `same.quest`
+    /// extension, reusing the exact transition semantics of [`Self::recover_interrupted_runs_detailed`].
+    /// Never leaves any run stranded in `Pausing` and never deletes Quest data or worktrees.
+    /// Returns all active Party Member and Party Leader session IDs that should be cancelled.
+    fn pause_all_active_quest_runs_for_disable(&self) -> Result<DisableQuestRunsReport>;
+    /// Lists paused runs (optionally filtered to `project_id`) that still have interrupted,
+    /// quota-failed, or pending/ready work available for user recovery/resume.
+    fn list_recoverable_runs(&self, project_id: Option<&str>) -> Result<Vec<QuestRun>>;
+    fn list_pending_leader_events(&self, run_id: &str) -> Result<Vec<LeaderEvent>>;
+    /// Lists all [`LeaderEvent`] records (both delivered and pending) for a [`QuestRun`],
+    /// ordered chronologically so the Quest Board timeline preserves full audit history.
+    fn list_leader_events(&self, run_id: &str) -> Result<Vec<LeaderEvent>>;
+    fn mark_leader_events_delivered(&self, event_ids: &[String]) -> Result<()>;
+    /// Records the Party Leader's evaluation after verifying results against success criteria.
+    /// Delegates to [`Self::record_leader_completion_report`] with a summary-only report.
+    fn record_leader_evaluation(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: &str,
+        summary: &str,
+        ready_for_completion: bool,
+    ) -> Result<QuestRun>;
+    /// Records the Party Leader's structured final report / evaluation after verifying results
+    /// against Quest success criteria.
+    /// - Only the currently authorized Party Leader session may call this.
+    /// - Persists both `completion_report_json` (structured outcomes, artifacts, decisions,
+    ///   lessons learned, unresolved items) and `leader_summary` (for backward compatibility).
+    /// - If `ready_for_completion` is true, verifies every active task in the run is `Completed`
+    ///   and transitions both the Run and Quest to `AwaitingCompletion` (NEVER directly to
+    ///   `Completed`; only the user may explicitly complete a Quest).
+    fn record_leader_completion_report(
+        &self,
+        quest_id: &str,
+        expected_project_id: &str,
+        acting_leader_session_id: &str,
+        report_input: QuestCompletionReportInput,
+    ) -> Result<QuestRun>;
+}
+
+impl QuestRuntimeStore for Storage {
+    fn start_quest_run(
         &self,
         quest_id: &str,
         expected_project_id: &str,
@@ -36,8 +386,7 @@ impl Storage {
         max_concurrency: usize,
         max_retries: u32,
     ) -> Result<(QuestRun, Vec<PartyMemberRuntime>, Vec<QuestTaskRuntime>)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
 
         let (proj_id, quest_status_str, approved_plan_id): (String, String, Option<String>) = tx
             .query_row(
@@ -234,16 +583,15 @@ impl Storage {
             "UPDATE quests SET status = 'running', updated_at = ?2 WHERE id = ?1",
             params![quest_id, now.to_rfc3339()],
         )?;
-        tx.commit()?;
         Ok((run, members, tasks))
+        })
     }
 
-    pub fn get_quest_run(&self, run_id: &str) -> Result<Option<QuestRun>> {
-        let conn = self.conn.lock().unwrap();
-        get_quest_run_conn(&conn, run_id)
+    fn get_quest_run(&self, run_id: &str) -> Result<Option<QuestRun>> {
+        self.with_conn(|conn| get_quest_run_conn(conn, run_id))
     }
 
-    pub fn get_latest_quest_run(
+    fn get_latest_quest_run(
         &self,
         quest_id: &str,
         expected_project_id: &str,
@@ -254,81 +602,76 @@ impl Storage {
         {
             return Ok(None);
         }
-        let conn = self.conn.lock().unwrap();
-        get_latest_quest_run_conn(&conn, quest_id)
+        self.with_conn(|conn| get_latest_quest_run_conn(conn, quest_id))
     }
 
-    pub fn list_quest_runs(
-        &self,
-        quest_id: &str,
-        expected_project_id: &str,
-    ) -> Result<Vec<QuestRun>> {
+    fn list_quest_runs(&self, quest_id: &str, expected_project_id: &str) -> Result<Vec<QuestRun>> {
         if self
             .get_quest_scoped(quest_id, expected_project_id)?
             .is_none()
         {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap();
-        let sql = format!(
+        self.with_conn(|conn| {
+            let sql = format!(
             "SELECT {QUEST_RUN_COLS} FROM quest_runs WHERE quest_id = ?1 ORDER BY started_at DESC"
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![quest_id], row_to_quest_run)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![quest_id], row_to_quest_run)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
-    pub fn list_party_members(&self, run_id: &str) -> Result<Vec<PartyMemberRuntime>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, run_id, quest_id, planned_member_id, name, role, description,
+    fn list_party_members(&self, run_id: &str) -> Result<Vec<PartyMemberRuntime>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, run_id, quest_id, planned_member_id, name, role, description,
                     provider_id, model, skills_json, approval_mode, constraints_json,
                     session_id, workdir_path, branch_name, is_worktree,
                     current_task_id, current_attempt_id, status, updated_at
              FROM party_members WHERE run_id = ?1
              ORDER BY rowid ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], row_to_party_member)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            )?;
+            let rows = stmt.query_map(params![run_id], row_to_party_member)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
-    pub fn list_quest_tasks(&self, run_id: &str) -> Result<Vec<QuestTaskRuntime>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, run_id, quest_id, planned_task_id, title, description,
+    fn list_quest_tasks(&self, run_id: &str) -> Result<Vec<QuestTaskRuntime>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, run_id, quest_id, planned_task_id, title, description,
                     assigned_party_member_id, depends_on_json, can_run_parallel,
                     acceptance_criteria_json, status, active_attempt_id, attempt_count,
                     max_retries, result_summary, artifacts_json, progress_notes_json,
                     blocker_reason, failure_kind, error, started_at, finished_at, updated_at
              FROM quest_tasks WHERE run_id = ?1
              ORDER BY rowid ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], row_to_quest_task)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            )?;
+            let rows = stmt.query_map(params![run_id], row_to_quest_task)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
-    pub fn list_task_attempts(&self, run_id: &str) -> Result<Vec<TaskAttempt>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, task_id, run_id, party_member_id, session_id, attempt_number,
+    fn list_task_attempts(&self, run_id: &str) -> Result<Vec<TaskAttempt>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, run_id, party_member_id, session_id, attempt_number,
                     status, workdir_path, branch_name, commit_sha, result_summary,
                     error, failure_kind, started_at, finished_at
              FROM task_attempts WHERE run_id = ?1
              ORDER BY started_at ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], row_to_task_attempt)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            )?;
+            let rows = stmt.query_map(params![run_id], row_to_task_attempt)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
-    /// Exclusively claims a `Ready` or `Interrupted` task for execution under a new [`TaskAttempt`].
-    /// Enforces `run.status == Running`, concurrency cap, `can_run_parallel`, per-member exclusivity,
-    /// and retry cap inside an `IMMEDIATE` transaction so duplicate events can never double-launch a task.
-    #[allow(clippy::too_many_arguments)]
-    pub fn claim_task_attempt(
+    fn claim_task_attempt(
         &self,
         run_id: &str,
         task_id: &str,
@@ -337,281 +680,274 @@ impl Storage {
         branch_name: Option<String>,
         is_worktree: bool,
     ) -> Result<(QuestTaskRuntime, TaskAttempt, PartyMemberRuntime)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let run = get_quest_run_conn(tx, run_id)?
+                .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
 
-        let run = get_quest_run_conn(&tx, run_id)?
-            .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
+            if run.status != QuestRunStatus::Running {
+                bail!(
+                    "Cannot claim task '{task_id}': run '{run_id}' is in status '{}'",
+                    run.status.as_str()
+                );
+            }
 
-        if run.status != QuestRunStatus::Running {
-            bail!(
-                "Cannot claim task '{task_id}': run '{run_id}' is in status '{}'",
-                run.status.as_str()
-            );
-        }
+            let all_tasks = list_tasks_tx(tx, run_id)?;
+            let mut task = all_tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found in run '{run_id}'"))?;
 
-        let all_tasks = list_tasks_tx(&tx, run_id)?;
-        let mut task = all_tasks
-            .iter()
-            .find(|t| t.id == task_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found in run '{run_id}'"))?;
+            if task.status != QuestTaskStatus::Ready {
+                bail!(
+                    "Task '{}' is not claimable (status='{}')",
+                    task.planned_task_id,
+                    task.status.as_str()
+                );
+            }
+            if task.attempt_count > task.max_retries {
+                bail!(
+                    "Task '{}' exceeded retry limit ({}/{})",
+                    task.planned_task_id,
+                    task.attempt_count,
+                    task.max_retries
+                );
+            }
 
-        if task.status != QuestTaskStatus::Ready {
-            bail!(
-                "Task '{}' is not claimable (status='{}')",
-                task.planned_task_id,
-                task.status.as_str()
-            );
-        }
-        if task.attempt_count > task.max_retries {
-            bail!(
-                "Task '{}' exceeded retry limit ({}/{})",
-                task.planned_task_id,
-                task.attempt_count,
-                task.max_retries
-            );
-        }
+            let in_flight: Vec<&QuestTaskRuntime> = all_tasks
+                .iter()
+                .filter(|t| t.active_attempt_id.is_some() || t.status.is_in_flight())
+                .collect();
+            if in_flight.iter().any(|t| !t.can_run_parallel) {
+                bail!("Another non-parallel task is currently running in run '{run_id}'");
+            }
+            if !task.can_run_parallel && !in_flight.is_empty() {
+                bail!(
+                    "Task '{}' is non-parallel and cannot start while {} other task(s) are running",
+                    task.planned_task_id,
+                    in_flight.len()
+                );
+            }
+            if in_flight.len() >= run.max_concurrency.max(1) {
+                bail!(
+                    "Run '{run_id}' reached max concurrency ({})",
+                    run.max_concurrency
+                );
+            }
+            if in_flight
+                .iter()
+                .any(|t| t.assigned_party_member_id == task.assigned_party_member_id)
+            {
+                bail!(
+                    "Party member '{}' is already executing another task",
+                    task.assigned_party_member_id
+                );
+            }
 
-        let in_flight: Vec<&QuestTaskRuntime> = all_tasks
-            .iter()
-            .filter(|t| t.active_attempt_id.is_some() || t.status.is_in_flight())
-            .collect();
-        if in_flight.iter().any(|t| !t.can_run_parallel) {
-            bail!("Another non-parallel task is currently running in run '{run_id}'");
-        }
-        if !task.can_run_parallel && !in_flight.is_empty() {
-            bail!(
-                "Task '{}' is non-parallel and cannot start while {} other task(s) are running",
-                task.planned_task_id,
-                in_flight.len()
-            );
-        }
-        if in_flight.len() >= run.max_concurrency.max(1) {
-            bail!(
-                "Run '{run_id}' reached max concurrency ({})",
-                run.max_concurrency
-            );
-        }
-        if in_flight
-            .iter()
-            .any(|t| t.assigned_party_member_id == task.assigned_party_member_id)
-        {
-            bail!(
-                "Party member '{}' is already executing another task",
-                task.assigned_party_member_id
-            );
-        }
-
-        let mut member: PartyMemberRuntime = tx
-            .query_row(
-                "SELECT id, run_id, quest_id, planned_member_id, name, role, description,
+            let mut member: PartyMemberRuntime = tx
+                .query_row(
+                    "SELECT id, run_id, quest_id, planned_member_id, name, role, description,
                         provider_id, model, skills_json, approval_mode, constraints_json,
                         session_id, workdir_path, branch_name, is_worktree,
                         current_task_id, current_attempt_id, status, updated_at
                  FROM party_members WHERE id = ?1",
-                params![task.assigned_party_member_id],
-                row_to_party_member,
-            )
-            .optional()?
-            .ok_or_else(|| {
-                anyhow::anyhow!("Party member '{}' not found", task.assigned_party_member_id)
-            })?;
+                    params![task.assigned_party_member_id],
+                    row_to_party_member,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Party member '{}' not found", task.assigned_party_member_id)
+                })?;
 
-        let now = Utc::now();
-        let max_attempt_num: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(attempt_number), 0) FROM task_attempts WHERE task_id = ?1",
-            params![task.id],
-            |r| r.get(0),
-        )?;
-        let next_attempt_num = (max_attempt_num.max(0) as u32) + 1;
-        let next_budget_used = task.attempt_count + 1;
-        let attempt = TaskAttempt {
-            id: Uuid::new_v4().to_string(),
-            task_id: task.id.clone(),
-            run_id: run_id.to_string(),
-            party_member_id: member.id.clone(),
-            session_id: session_id.to_string(),
-            attempt_number: next_attempt_num,
-            status: TaskAttemptStatus::Running,
-            workdir_path: workdir_path.clone(),
-            branch_name: branch_name.clone(),
-            commit_sha: None,
-            result_summary: None,
-            error: None,
-            failure_kind: None,
-            started_at: now,
-            finished_at: None,
-        };
+            let now = Utc::now();
+            let max_attempt_num: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(attempt_number), 0) FROM task_attempts WHERE task_id = ?1",
+                params![task.id],
+                |r| r.get(0),
+            )?;
+            let next_attempt_num = (max_attempt_num.max(0) as u32) + 1;
+            let next_budget_used = task.attempt_count + 1;
+            let attempt = TaskAttempt {
+                id: Uuid::new_v4().to_string(),
+                task_id: task.id.clone(),
+                run_id: run_id.to_string(),
+                party_member_id: member.id.clone(),
+                session_id: session_id.to_string(),
+                attempt_number: next_attempt_num,
+                status: TaskAttemptStatus::Running,
+                workdir_path: workdir_path.clone(),
+                branch_name: branch_name.clone(),
+                commit_sha: None,
+                result_summary: None,
+                error: None,
+                failure_kind: None,
+                started_at: now,
+                finished_at: None,
+            };
 
-        tx.execute(
-            "INSERT INTO task_attempts (
+            tx.execute(
+                "INSERT INTO task_attempts (
                 id, task_id, run_id, party_member_id, session_id, attempt_number,
                 status, workdir_path, branch_name, commit_sha, result_summary,
                 error, failure_kind, started_at, finished_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                attempt.id,
-                attempt.task_id,
-                attempt.run_id,
-                attempt.party_member_id,
-                attempt.session_id,
-                attempt.attempt_number as i64,
-                attempt.status.as_str(),
-                attempt.workdir_path,
-                attempt.branch_name,
-                attempt.commit_sha,
-                attempt.result_summary,
-                attempt.error,
-                attempt.failure_kind.map(|f| f.as_str()),
-                attempt.started_at.to_rfc3339(),
-                attempt.finished_at.map(|d| d.to_rfc3339()),
-            ],
-        )?;
+                params![
+                    attempt.id,
+                    attempt.task_id,
+                    attempt.run_id,
+                    attempt.party_member_id,
+                    attempt.session_id,
+                    attempt.attempt_number as i64,
+                    attempt.status.as_str(),
+                    attempt.workdir_path,
+                    attempt.branch_name,
+                    attempt.commit_sha,
+                    attempt.result_summary,
+                    attempt.error,
+                    attempt.failure_kind.map(|f| f.as_str()),
+                    attempt.started_at.to_rfc3339(),
+                    attempt.finished_at.map(|d| d.to_rfc3339()),
+                ],
+            )?;
 
-        task.status = QuestTaskStatus::Running;
-        task.active_attempt_id = Some(attempt.id.clone());
-        task.attempt_count = next_budget_used;
-        task.result_summary = None;
-        task.artifacts.clear();
-        task.blocker_reason = None;
-        task.error = None;
-        task.failure_kind = None;
-        if task.started_at.is_none() {
-            task.started_at = Some(now);
-        }
-        task.updated_at = now;
+            task.status = QuestTaskStatus::Running;
+            task.active_attempt_id = Some(attempt.id.clone());
+            task.attempt_count = next_budget_used;
+            task.result_summary = None;
+            task.artifacts.clear();
+            task.blocker_reason = None;
+            task.error = None;
+            task.failure_kind = None;
+            if task.started_at.is_none() {
+                task.started_at = Some(now);
+            }
+            task.updated_at = now;
 
-        tx.execute(
-            "UPDATE quest_tasks
+            tx.execute(
+                "UPDATE quest_tasks
              SET status = 'running', active_attempt_id = ?2, attempt_count = ?3,
                  result_summary = NULL, artifacts_json = '[]',
                  blocker_reason = NULL, error = NULL, failure_kind = NULL,
                  started_at = COALESCE(started_at, ?4), updated_at = ?4
              WHERE id = ?1",
-            params![
-                task.id,
-                task.active_attempt_id,
-                task.attempt_count as i64,
-                now.to_rfc3339()
-            ],
-        )?;
+                params![
+                    task.id,
+                    task.active_attempt_id,
+                    task.attempt_count as i64,
+                    now.to_rfc3339()
+                ],
+            )?;
 
-        member.session_id = Some(session_id.to_string());
-        if workdir_path.is_some() {
-            member.workdir_path = workdir_path;
-        }
-        if branch_name.is_some() {
-            member.branch_name = branch_name;
-        }
-        member.is_worktree = is_worktree || member.is_worktree;
-        member.current_task_id = Some(task.id.clone());
-        member.current_attempt_id = Some(attempt.id.clone());
-        member.status = PartyMemberStatus::Working;
-        member.updated_at = now;
+            member.session_id = Some(session_id.to_string());
+            if workdir_path.is_some() {
+                member.workdir_path = workdir_path;
+            }
+            if branch_name.is_some() {
+                member.branch_name = branch_name;
+            }
+            member.is_worktree = is_worktree || member.is_worktree;
+            member.current_task_id = Some(task.id.clone());
+            member.current_attempt_id = Some(attempt.id.clone());
+            member.status = PartyMemberStatus::Working;
+            member.updated_at = now;
 
-        tx.execute(
-            "UPDATE party_members
+            tx.execute(
+                "UPDATE party_members
              SET session_id = ?2, workdir_path = ?3, branch_name = ?4, is_worktree = ?5,
                  current_task_id = ?6, current_attempt_id = ?7, status = 'working', updated_at = ?8
              WHERE id = ?1",
-            params![
-                member.id,
-                member.session_id,
-                member.workdir_path,
-                member.branch_name,
-                member.is_worktree as i64,
-                member.current_task_id,
-                member.current_attempt_id,
-                now.to_rfc3339(),
-            ],
-        )?;
+                params![
+                    member.id,
+                    member.session_id,
+                    member.workdir_path,
+                    member.branch_name,
+                    member.is_worktree as i64,
+                    member.current_task_id,
+                    member.current_attempt_id,
+                    now.to_rfc3339(),
+                ],
+            )?;
 
-        tx.commit()?;
-        Ok((task, attempt, member))
+            Ok((task, attempt, member))
+        })
     }
 
-    /// Releases a freshly claimed attempt back to `Ready` when the agent manager rejects
-    /// admission due to temporary capacity limits (so the task is deferred, not failed).
-    pub fn release_claimed_attempt_as_ready(&self, task_id: &str, attempt_id: &str) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (active_aid, member_id, attempt_cnt): (Option<String>, String, i64) = tx
-            .query_row(
-                "SELECT active_attempt_id, assigned_party_member_id, attempt_count
+    fn release_claimed_attempt_as_ready(&self, task_id: &str, attempt_id: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let (active_aid, member_id, attempt_cnt): (Option<String>, String, i64) = tx
+                .query_row(
+                    "SELECT active_attempt_id, assigned_party_member_id, attempt_count
                  FROM quest_tasks WHERE id = ?1",
-                params![task_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
-        if active_aid.as_deref() != Some(attempt_id) {
-            return Ok(());
-        }
-        let now = Utc::now().to_rfc3339();
-        tx.execute(
-            "DELETE FROM task_attempts WHERE id = ?1",
-            params![attempt_id],
-        )?;
-        tx.execute(
-            "UPDATE quest_tasks
+                    params![task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
+            if active_aid.as_deref() != Some(attempt_id) {
+                return Ok(());
+            }
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "DELETE FROM task_attempts WHERE id = ?1",
+                params![attempt_id],
+            )?;
+            tx.execute(
+                "UPDATE quest_tasks
              SET status = 'ready', active_attempt_id = NULL,
                  attempt_count = ?2, updated_at = ?3
              WHERE id = ?1",
-            params![task_id, (attempt_cnt - 1).max(0), now],
-        )?;
-        tx.execute(
-            "UPDATE party_members
+                params![task_id, (attempt_cnt - 1).max(0), now],
+            )?;
+            tx.execute(
+                "UPDATE party_members
              SET current_task_id = NULL, current_attempt_id = NULL, status = 'idle', updated_at = ?2
              WHERE id = ?1",
-            params![member_id, now],
-        )?;
-        tx.commit()?;
-        Ok(())
+                params![member_id, now],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
-    /// Looks up the currently active `(task, attempt)` bound to `session_id`, if any.
-    /// Uses `quest_tasks.active_attempt_id` as the source of truth so attempts that reported
-    /// `blocked` remain finalizable until their provider turn actually exits.
-    pub fn get_active_attempt_for_session(
+    fn get_active_attempt_for_session(
         &self,
         session_id: &str,
     ) -> Result<Option<(QuestTaskRuntime, TaskAttempt)>> {
-        let conn = self.conn.lock().unwrap();
-        let attempt: Option<TaskAttempt> = conn
-            .query_row(
-                "SELECT a.id, a.task_id, a.run_id, a.party_member_id, a.session_id, a.attempt_number,
-                        a.status, a.workdir_path, a.branch_name, a.commit_sha, a.result_summary,
-                        a.error, a.failure_kind, a.started_at, a.finished_at
-                 FROM task_attempts a
-                 JOIN quest_tasks t ON t.active_attempt_id = a.id
-                 WHERE a.session_id = ?1
-                 ORDER BY a.started_at DESC LIMIT 1",
-                params![session_id],
-                row_to_task_attempt,
-            )
-            .optional()?;
-        let Some(attempt) = attempt else {
-            return Ok(None);
-        };
-        let task: Option<QuestTaskRuntime> = conn
-            .query_row(
-                "SELECT id, run_id, quest_id, planned_task_id, title, description,
-                        assigned_party_member_id, depends_on_json, can_run_parallel,
-                        acceptance_criteria_json, status, active_attempt_id, attempt_count,
-                        max_retries, result_summary, artifacts_json, progress_notes_json,
-                        blocker_reason, failure_kind, error, started_at, finished_at, updated_at
-                 FROM quest_tasks WHERE id = ?1",
-                params![attempt.task_id],
-                row_to_quest_task,
-            )
-            .optional()?;
-        Ok(task.map(|t| (t, attempt)))
+        self.with_conn(|conn| {
+            let attempt: Option<TaskAttempt> = conn
+                .query_row(
+                    "SELECT a.id, a.task_id, a.run_id, a.party_member_id, a.session_id, a.attempt_number,
+                            a.status, a.workdir_path, a.branch_name, a.commit_sha, a.result_summary,
+                            a.error, a.failure_kind, a.started_at, a.finished_at
+                     FROM task_attempts a
+                     JOIN quest_tasks t ON t.active_attempt_id = a.id
+                     WHERE a.session_id = ?1
+                     ORDER BY a.started_at DESC LIMIT 1",
+                    params![session_id],
+                    row_to_task_attempt,
+                )
+                .optional()?;
+            let Some(attempt) = attempt else {
+                return Ok(None);
+            };
+            let task: Option<QuestTaskRuntime> = conn
+                .query_row(
+                    "SELECT id, run_id, quest_id, planned_task_id, title, description,
+                            assigned_party_member_id, depends_on_json, can_run_parallel,
+                            acceptance_criteria_json, status, active_attempt_id, attempt_count,
+                            max_retries, result_summary, artifacts_json, progress_notes_json,
+                            blocker_reason, failure_kind, error, started_at, finished_at, updated_at
+                     FROM quest_tasks WHERE id = ?1",
+                    params![attempt.task_id],
+                    row_to_quest_task,
+                )
+                .optional()?;
+            Ok(task.map(|t| (t, attempt)))
+        })
     }
 
-    /// Reads a task and its completed prerequisite tasks (for `task_get` MCP tool).
-    /// Strictly verifies project boundary, active attempt ownership, and session ownership.
-    pub fn get_task_scoped_for_member(
+    fn get_task_scoped_for_member(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -623,27 +959,26 @@ impl Storage {
         Vec<QuestTaskRuntime>,
         Vec<PartyMemberRuntime>,
     )> {
-        let conn = self.conn.lock().unwrap();
-        let (task, attempt) = verify_active_member_attempt(
-            &conn,
-            task_id,
-            expected_project_id,
-            acting_session_id,
-            acting_attempt_id,
-            false,
-        )?;
-        let all_tasks = list_tasks_conn(&conn, &task.run_id)?;
-        let prereqs: Vec<QuestTaskRuntime> = all_tasks
-            .into_iter()
-            .filter(|t| task.depends_on.contains(&t.planned_task_id))
-            .collect();
-        let members = list_members_conn(&conn, &task.run_id)?;
-        Ok((task, attempt, prereqs, members))
+        self.with_conn(|conn| {
+            let (task, attempt) = verify_active_member_attempt(
+                conn,
+                task_id,
+                expected_project_id,
+                acting_session_id,
+                acting_attempt_id,
+                false,
+            )?;
+            let all_tasks = list_tasks_conn(conn, &task.run_id)?;
+            let prereqs: Vec<QuestTaskRuntime> = all_tasks
+                .into_iter()
+                .filter(|t| task.depends_on.contains(&t.planned_task_id))
+                .collect();
+            let members = list_members_conn(conn, &task.run_id)?;
+            Ok((task, attempt, prereqs, members))
+        })
     }
 
-    /// Records progress note and/or artifacts for the active task attempt.
-    /// Permitted even for Read Only Party Members on their own active task attempt.
-    pub fn record_task_progress(
+    fn record_task_progress(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -652,50 +987,44 @@ impl Storage {
         note: &str,
         artifacts: Vec<TaskArtifact>,
     ) -> Result<QuestTaskRuntime> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut task, _attempt) = verify_active_member_attempt(
-            &tx,
-            task_id,
-            expected_project_id,
-            acting_session_id,
-            acting_attempt_id,
-            true,
-        )?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let (mut task, _attempt) = verify_active_member_attempt(
+                tx,
+                task_id,
+                expected_project_id,
+                acting_session_id,
+                acting_attempt_id,
+                true,
+            )?;
 
-        let clean_note = ContextManager::sanitize_text(note.trim());
-        if !clean_note.is_empty() {
-            task.progress_notes.push(clean_note);
-        }
-        for art in artifacts {
-            let clean = art.sanitized();
-            if !clean.label.is_empty() || !clean.value.is_empty() {
-                task.artifacts.push(clean);
+            let clean_note = ContextManager::sanitize_text(note.trim());
+            if !clean_note.is_empty() {
+                task.progress_notes.push(clean_note);
             }
-        }
-        let now = Utc::now();
-        task.updated_at = now;
-        tx.execute(
-            "UPDATE quest_tasks
+            for art in artifacts {
+                let clean = art.sanitized();
+                if !clean.label.is_empty() || !clean.value.is_empty() {
+                    task.artifacts.push(clean);
+                }
+            }
+            let now = Utc::now();
+            task.updated_at = now;
+            tx.execute(
+                "UPDATE quest_tasks
              SET progress_notes_json = ?2, artifacts_json = ?3, updated_at = ?4
              WHERE id = ?1",
-            params![
-                task.id,
-                serde_json::to_string(&task.progress_notes)?,
-                serde_json::to_string(&task.artifacts)?,
-                now.to_rfc3339(),
-            ],
-        )?;
-        tx.commit()?;
-        Ok(task)
+                params![
+                    task.id,
+                    serde_json::to_string(&task.progress_notes)?,
+                    serde_json::to_string(&task.artifacts)?,
+                    now.to_rfc3339(),
+                ],
+            )?;
+            Ok(task)
+        })
     }
 
-    /// Records an explicit completion report (`task_complete`) from a Party Member.
-    /// Transitions the task/attempt to `CompletionReported` — NOT yet `Completed`!
-    /// Downstream dependencies remain locked until Runtime confirms clean turn exit via
-    /// [`Self::finalize_task_turn`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn report_task_completion(
+    fn report_task_completion(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -709,61 +1038,58 @@ impl Storage {
         if clean_summary.is_empty() {
             bail!("Argument 'result_summary' must be non-empty");
         }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut task, attempt) = verify_active_member_attempt(
-            &tx,
-            task_id,
-            expected_project_id,
-            acting_session_id,
-            acting_attempt_id,
-            true,
-        )?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let (mut task, attempt) = verify_active_member_attempt(
+                tx,
+                task_id,
+                expected_project_id,
+                acting_session_id,
+                acting_attempt_id,
+                true,
+            )?;
 
-        for art in artifacts {
-            let clean = art.sanitized();
-            if !clean.label.is_empty() || !clean.value.is_empty() {
-                task.artifacts.push(clean);
+            for art in artifacts {
+                let clean = art.sanitized();
+                if !clean.label.is_empty() || !clean.value.is_empty() {
+                    task.artifacts.push(clean);
+                }
             }
-        }
-        let now = Utc::now();
-        task.status = QuestTaskStatus::CompletionReported;
-        task.result_summary = Some(clean_summary.clone());
-        task.updated_at = now;
+            let now = Utc::now();
+            task.status = QuestTaskStatus::CompletionReported;
+            task.result_summary = Some(clean_summary.clone());
+            task.updated_at = now;
 
-        tx.execute(
-            "UPDATE quest_tasks
+            tx.execute(
+                "UPDATE quest_tasks
              SET status = 'completion_reported', result_summary = ?2,
                  artifacts_json = ?3, updated_at = ?4
              WHERE id = ?1",
-            params![
-                task.id,
-                task.result_summary,
-                serde_json::to_string(&task.artifacts)?,
-                now.to_rfc3339(),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE task_attempts
+                params![
+                    task.id,
+                    task.result_summary,
+                    serde_json::to_string(&task.artifacts)?,
+                    now.to_rfc3339(),
+                ],
+            )?;
+            tx.execute(
+                "UPDATE task_attempts
              SET status = 'completion_reported', result_summary = ?2,
                  commit_sha = COALESCE(?3, commit_sha)
              WHERE id = ?1",
-            params![
-                attempt.id,
-                clean_summary,
-                commit_sha
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ],
-        )?;
-        tx.commit()?;
-        Ok(task)
+                params![
+                    attempt.id,
+                    clean_summary,
+                    commit_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ],
+            )?;
+            Ok(task)
+        })
     }
 
-    /// Records a blocker report (`task_report_blocked`) from a Party Member and enqueues a
-    /// [`LeaderEventKind::TaskBlocked`] event for the Party Leader.
-    pub fn report_task_blocked(
+    fn report_task_blocked(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -776,80 +1102,70 @@ impl Storage {
         if clean_reason.is_empty() {
             bail!("Argument 'reason' must be non-empty");
         }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut task, attempt) = verify_active_member_attempt(
-            &tx,
-            task_id,
-            expected_project_id,
-            acting_session_id,
-            acting_attempt_id,
-            true,
-        )?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let (mut task, attempt) = verify_active_member_attempt(
+                tx,
+                task_id,
+                expected_project_id,
+                acting_session_id,
+                acting_attempt_id,
+                true,
+            )?;
 
-        for art in artifacts {
-            let clean = art.sanitized();
-            if !clean.label.is_empty() || !clean.value.is_empty() {
-                task.artifacts.push(clean);
+            for art in artifacts {
+                let clean = art.sanitized();
+                if !clean.label.is_empty() || !clean.value.is_empty() {
+                    task.artifacts.push(clean);
+                }
             }
-        }
-        let now = Utc::now();
-        task.status = QuestTaskStatus::Blocked;
-        task.blocker_reason = Some(clean_reason.clone());
-        task.updated_at = now;
+            let now = Utc::now();
+            task.status = QuestTaskStatus::Blocked;
+            task.blocker_reason = Some(clean_reason.clone());
+            task.updated_at = now;
 
-        tx.execute(
-            "UPDATE quest_tasks
+            tx.execute(
+                "UPDATE quest_tasks
              SET status = 'blocked', blocker_reason = ?2,
                  artifacts_json = ?3, updated_at = ?4
              WHERE id = ?1",
-            params![
-                task.id,
-                task.blocker_reason,
-                serde_json::to_string(&task.artifacts)?,
-                now.to_rfc3339(),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE task_attempts SET status = 'blocked', error = ?2 WHERE id = ?1",
-            params![attempt.id, clean_reason],
-        )?;
-        tx.execute(
-            "UPDATE party_members SET status = 'blocked', updated_at = ?2 WHERE id = ?1",
-            params![task.assigned_party_member_id, now.to_rfc3339()],
-        )?;
-        insert_leader_event_tx(
-            &tx,
-            &task.run_id,
-            &task.quest_id,
-            LeaderEventKind::TaskBlocked,
-            Some(&task.id),
-            &format!(
-                "Task [{}] '{}' reported blocked: {}",
-                task.planned_task_id, task.title, clean_reason
-            ),
-            now,
-        )?;
-        tx.commit()?;
-        Ok(task)
+                params![
+                    task.id,
+                    task.blocker_reason,
+                    serde_json::to_string(&task.artifacts)?,
+                    now.to_rfc3339(),
+                ],
+            )?;
+            tx.execute(
+                "UPDATE task_attempts SET status = 'blocked', error = ?2 WHERE id = ?1",
+                params![attempt.id, clean_reason],
+            )?;
+            tx.execute(
+                "UPDATE party_members SET status = 'blocked', updated_at = ?2 WHERE id = ?1",
+                params![task.assigned_party_member_id, now.to_rfc3339()],
+            )?;
+            insert_leader_event_tx(
+                tx,
+                &task.run_id,
+                &task.quest_id,
+                LeaderEventKind::TaskBlocked,
+                Some(&task.id),
+                &format!(
+                    "Task [{}] '{}' reported blocked: {}",
+                    task.planned_task_id, task.title, clean_reason
+                ),
+                now,
+            )?;
+            Ok(task)
+        })
     }
 
-    /// Finalizes a task's active turn when the provider session finishes (`Succeeded`, `Failed`,
-    /// or `Cancelled`).
-    /// - Only confirms `Completed` when `outcome == Succeeded` AND the member explicitly called
-    ///   `task_complete` (`CompletionReported`).
-    /// - Marks tasks that ended without `task_complete` as `Blocked`.
-    /// - Never promotes `CompletionReported` to `Completed` if the turn ended in `Failed`.
-    /// - Evaluates DAG dependencies, propagates failure blocks, checks `AllTasksCompleted`,
-    ///   and completes `Pausing -> Paused` once all in-flight turns have stopped.
-    pub fn finalize_task_turn(
+    fn finalize_task_turn(
         &self,
         task_id: &str,
         attempt_id: &str,
         outcome: TurnFinishOutcome,
     ) -> Result<(QuestRun, QuestTaskRuntime)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
 
         let mut task: QuestTaskRuntime = tx
             .query_row(
@@ -873,7 +1189,7 @@ impl Storage {
             );
         }
 
-        let mut run = get_quest_run_conn(&tx, &task.run_id)?
+        let mut run = get_quest_run_conn(tx, &task.run_id)?
             .ok_or_else(|| anyhow::anyhow!("Quest run '{}' not found", task.run_id))?;
 
         let now = Utc::now();
@@ -881,7 +1197,7 @@ impl Storage {
             TurnFinishOutcome::Succeeded => match task.status {
                 QuestTaskStatus::CompletionReported => {
                     insert_leader_event_tx(
-                        &tx,
+                        tx,
                         &run.id,
                         &task.quest_id,
                         LeaderEventKind::TaskCompleted,
@@ -911,7 +1227,7 @@ impl Storage {
                         "Session turn ended without an explicit task_complete report".to_string();
                     task.blocker_reason = Some(reason.clone());
                     insert_leader_event_tx(
-                        &tx,
+                        tx,
                         &run.id,
                         &task.quest_id,
                         LeaderEventKind::TaskBlocked,
@@ -939,7 +1255,7 @@ impl Storage {
                     LeaderEventKind::TaskFailed
                 };
                 insert_leader_event_tx(
-                    &tx,
+                    tx,
                     &run.id,
                     &task.quest_id,
                     event_kind,
@@ -965,7 +1281,7 @@ impl Storage {
                 task.attempt_count = task.attempt_count.saturating_sub(1);
                 task.failure_kind = Some(TaskFailureKind::Cancelled);
                 insert_leader_event_tx(
-                    &tx,
+                    tx,
                     &run.id,
                     &task.quest_id,
                     LeaderEventKind::RunInterrupted,
@@ -1037,7 +1353,7 @@ impl Storage {
         )?;
 
         // Re-evaluate DAG schedule across the entire run.
-        let all_tasks = list_tasks_tx(&tx, &run.id)?;
+        let all_tasks = list_tasks_tx(tx, &run.id)?;
         let eval = evaluate_dag_schedule(&all_tasks);
         for ready_id in &eval.promote_to_ready {
             tx.execute(
@@ -1053,7 +1369,7 @@ impl Storage {
                 params![blocked_id, reason, now.to_rfc3339()],
             )?;
             insert_leader_event_tx(
-                &tx,
+                tx,
                 &run.id,
                 &run.quest_id,
                 LeaderEventKind::TaskBlocked,
@@ -1072,7 +1388,7 @@ impl Storage {
             )?;
             if already_queued == 0 {
                 insert_leader_event_tx(
-                    &tx,
+                    tx,
                     &run.id,
                     &run.quest_id,
                     LeaderEventKind::AllTasksCompleted,
@@ -1101,7 +1417,7 @@ impl Storage {
                     params![run.quest_id, now.to_rfc3339()],
                 )?;
                 insert_leader_event_tx(
-                    &tx,
+                    tx,
                     &run.id,
                     &run.quest_id,
                     LeaderEventKind::RunPaused,
@@ -1112,14 +1428,11 @@ impl Storage {
             }
         }
 
-        tx.commit()?;
         Ok((run, task))
+        })
     }
 
-    /// Retries a `Failed` (or member-reported `Blocked`) task if it still has retry budget
-    /// remaining (`attempt_count <= max_retries`), resetting downstream dependency blockers
-    /// and re-evaluating the DAG schedule so the task becomes `Ready` for dispatch.
-    pub fn retry_failed_task(
+    fn retry_failed_task(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -1127,44 +1440,33 @@ impl Storage {
         self.retry_runtime_task(task_id, expected_project_id, None)
     }
 
-    /// Retries a `Failed` (or member-reported `Blocked`) task on behalf of either the user
-    /// (`acting_leader_session_id == None`) or the authorized Party Leader (`Some(sid)`).
-    pub fn retry_runtime_task(
+    fn retry_runtime_task(
         &self,
         task_id: &str,
         expected_project_id: &str,
         acting_leader_session_id: Option<&str>,
     ) -> Result<(QuestRun, QuestTaskRuntime)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let res =
-            retry_runtime_task_tx(&tx, task_id, expected_project_id, acting_leader_session_id)?;
-        tx.commit()?;
-        Ok(res)
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let res =
+                retry_runtime_task_tx(tx, task_id, expected_project_id, acting_leader_session_id)?;
+            Ok(res)
+        })
     }
 
-    /// Records a non-terminal setup/dispatch error on a `Ready` task (e.g. disabled approved
-    /// provider or missing worktree subdirectory) so it remains visible in the execution UI
-    /// without consuming retry budget. Cleared automatically on the next successful claim.
-    pub fn record_task_setup_error(&self, task_id: &str, message: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let clean = ContextManager::sanitize_text(message.trim());
-        conn.execute(
-            "UPDATE quest_tasks
+    fn record_task_setup_error(&self, task_id: &str, message: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            let clean = ContextManager::sanitize_text(message.trim());
+            conn.execute(
+                "UPDATE quest_tasks
              SET error = ?2, updated_at = ?3
              WHERE id = ?1 AND status = 'ready' AND active_attempt_id IS NULL",
-            params![task_id, clean, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
+                params![task_id, clean, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
     }
 
-    /// Requests pausing an active `Running` Quest run.
-    /// - Stops new task dispatches immediately by entering `Pausing`.
-    /// - Transitions directly to `Paused` only if zero tasks are currently in flight;
-    ///   otherwise waits for active member sessions to confirm stop via [`Self::finalize_task_turn`].
-    ///
-    /// Returns `(updated_run, in_flight_session_ids_to_cancel)`.
-    pub fn request_pause_quest_run(
+    fn request_pause_quest_run(
         &self,
         run_id: &str,
         expected_project_id: &str,
@@ -1172,88 +1474,77 @@ impl Storage {
         self.request_pause_quest_run_with_active_sessions(run_id, expected_project_id, &[])
     }
 
-    /// Requests pausing a `Running` or `Pausing` Quest run, accounting for both persisted
-    /// in-flight task attempts and any additional runtime-only active member sessions
-    /// (such as standalone follow-up instruction turns). Transitions to `Pausing` while any
-    /// session remains active, and only enters `Paused` once all sessions have stopped.
-    pub fn request_pause_quest_run_with_active_sessions(
+    fn request_pause_quest_run_with_active_sessions(
         &self,
         run_id: &str,
         expected_project_id: &str,
         extra_active_sessions: &[String],
     ) -> Result<(QuestRun, Vec<String>)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let mut run = get_quest_run_conn(tx, run_id)?
+                .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
 
-        let mut run = get_quest_run_conn(&tx, run_id)?
-            .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
-
-        let proj_id: String = tx.query_row(
-            "SELECT project_id FROM quests WHERE id = ?1",
-            params![run.quest_id],
-            |r| r.get(0),
-        )?;
-        if proj_id != expected_project_id {
-            bail!("Quest run '{run_id}' does not belong to the active project");
-        }
-        if !matches!(
-            run.status,
-            QuestRunStatus::Running | QuestRunStatus::Pausing
-        ) {
-            bail!(
-                "Quest run '{run_id}' cannot be paused from status '{}'",
-                run.status.as_str()
-            );
-        }
-
-        let mut active_sessions = list_in_flight_session_ids_tx(&tx, run_id)?;
-        for sid in extra_active_sessions {
-            let trimmed = sid.trim();
-            if !trimmed.is_empty() && !active_sessions.iter().any(|s| s == trimmed) {
-                active_sessions.push(trimmed.to_string());
+            let proj_id: String = tx.query_row(
+                "SELECT project_id FROM quests WHERE id = ?1",
+                params![run.quest_id],
+                |r| r.get(0),
+            )?;
+            if proj_id != expected_project_id {
+                bail!("Quest run '{run_id}' does not belong to the active project");
             }
-        }
+            if !matches!(
+                run.status,
+                QuestRunStatus::Running | QuestRunStatus::Pausing
+            ) {
+                bail!(
+                    "Quest run '{run_id}' cannot be paused from status '{}'",
+                    run.status.as_str()
+                );
+            }
 
-        let now = Utc::now();
-        if active_sessions.is_empty() {
-            run.status = QuestRunStatus::Paused;
-            run.updated_at = now;
-            tx.execute(
-                "UPDATE quest_runs SET status = 'paused', updated_at = ?2 WHERE id = ?1",
-                params![run.id, now.to_rfc3339()],
-            )?;
-            tx.execute(
-                "UPDATE quests SET status = 'paused', updated_at = ?2 WHERE id = ?1",
-                params![run.quest_id, now.to_rfc3339()],
-            )?;
-        } else {
-            run.status = QuestRunStatus::Pausing;
-            run.updated_at = now;
-            tx.execute(
-                "UPDATE quest_runs SET status = 'pausing', updated_at = ?2 WHERE id = ?1",
-                params![run.id, now.to_rfc3339()],
-            )?;
-        }
-        tx.commit()?;
-        Ok((run, active_sessions))
+            let mut active_sessions = list_in_flight_session_ids_tx(tx, run_id)?;
+            for sid in extra_active_sessions {
+                let trimmed = sid.trim();
+                if !trimmed.is_empty() && !active_sessions.iter().any(|s| s == trimmed) {
+                    active_sessions.push(trimmed.to_string());
+                }
+            }
+
+            let now = Utc::now();
+            if active_sessions.is_empty() {
+                run.status = QuestRunStatus::Paused;
+                run.updated_at = now;
+                tx.execute(
+                    "UPDATE quest_runs SET status = 'paused', updated_at = ?2 WHERE id = ?1",
+                    params![run.id, now.to_rfc3339()],
+                )?;
+                tx.execute(
+                    "UPDATE quests SET status = 'paused', updated_at = ?2 WHERE id = ?1",
+                    params![run.quest_id, now.to_rfc3339()],
+                )?;
+            } else {
+                run.status = QuestRunStatus::Pausing;
+                run.updated_at = now;
+                tx.execute(
+                    "UPDATE quest_runs SET status = 'pausing', updated_at = ?2 WHERE id = ?1",
+                    params![run.id, now.to_rfc3339()],
+                )?;
+            }
+            Ok((run, active_sessions))
+        })
     }
 
-    /// Cancels an active or paused Quest run (`Running`, `Pausing`, `Paused`, or
-    /// `AwaitingCompletion`), marking all non-terminal tasks and active attempts `Cancelled`,
-    /// releasing party members, recording `failure_reason`, and moving an active Quest to `Paused`.
-    /// Returns `(cancelled_run, in_flight_session_ids_to_cancel)`.
-    pub fn cancel_quest_run(
+    fn cancel_quest_run(
         &self,
         run_id: &str,
         expected_project_id: &str,
         reason: Option<&str>,
     ) -> Result<(QuestRun, Vec<String>)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
 
-        let mut run = get_quest_run_conn(&tx, run_id)?
+        let mut run = get_quest_run_conn(tx, run_id)?
             .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
-        verify_quest_scope_and_leader_tx(&tx, &run.quest_id, expected_project_id, None)?;
+        verify_quest_scope_and_leader_tx(tx, &run.quest_id, expected_project_id, None)?;
 
         if matches!(
             run.status,
@@ -1265,7 +1556,7 @@ impl Storage {
             );
         }
 
-        let active_sessions = list_in_flight_session_ids_tx(&tx, run_id)?;
+        let active_sessions = list_in_flight_session_ids_tx(tx, run_id)?;
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let clean_reason = reason
@@ -1322,7 +1613,7 @@ impl Storage {
             None => format!("Quest run '{}' was cancelled by user.", run.id),
         };
         insert_leader_event_tx(
-            &tx,
+            tx,
             &run.id,
             &run.quest_id,
             LeaderEventKind::RunCancelled,
@@ -1331,27 +1622,23 @@ impl Storage {
             now,
         )?;
 
-        tx.commit()?;
         Ok((run, active_sessions))
+        })
     }
 
-    /// Dynamically adds a new task to an approved active [`QuestRun`] (`Running`, `Paused`, or
-    /// `AwaitingCompletion`). Enforces project boundary, optional Party Leader auth, approved
-    /// plan integrity, approved-member boundary (never creates or expands members), and acyclic DAG.
-    pub fn add_runtime_task(
+    fn add_runtime_task(
         &self,
         run_id: &str,
         expected_project_id: &str,
         acting_leader_session_id: Option<&str>,
         spec: DynamicTaskAdd,
     ) -> Result<(QuestRun, QuestTaskRuntime)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
 
-        let mut run = get_quest_run_conn(&tx, run_id)?
+        let mut run = get_quest_run_conn(tx, run_id)?
             .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
         verify_run_mutable_tx(
-            &tx,
+            tx,
             &run,
             expected_project_id,
             acting_leader_session_id,
@@ -1372,7 +1659,7 @@ impl Storage {
         }
 
         // Strict approved-member boundary: member must already exist in this run's party_members.
-        let member = resolve_approved_member_tx(&tx, &run.id, &spec.assigned_member_id)?;
+        let member = resolve_approved_member_tx(tx, &run.id, &spec.assigned_member_id)?;
 
         let now = Utc::now();
         let now_str = now.to_rfc3339();
@@ -1407,7 +1694,7 @@ impl Storage {
             updated_at: now,
         };
 
-        let mut candidate_tasks = list_tasks_tx(&tx, &run.id)?;
+        let mut candidate_tasks = list_tasks_tx(tx, &run.id)?;
         candidate_tasks.push(new_task.clone());
         validate_runtime_task_dag(&candidate_tasks)?;
 
@@ -1460,7 +1747,7 @@ impl Storage {
             )?;
         }
 
-        let all_tasks = list_tasks_tx(&tx, &run.id)?;
+        let all_tasks = list_tasks_tx(tx, &run.id)?;
         let eval = evaluate_dag_schedule(&all_tasks);
         for ready_id in &eval.promote_to_ready {
             tx.execute(
@@ -1477,39 +1764,32 @@ impl Storage {
             )?;
         }
 
-        let persisted = get_task_conn(&tx, &new_task.id)?
+        let persisted = get_task_conn(tx, &new_task.id)?
             .ok_or_else(|| anyhow::anyhow!("Inserted runtime task missing"))?;
-        tx.commit()?;
         Ok((run, persisted))
+        })
     }
 
-    /// Dynamically updates a non-in-flight, non-terminal task inside an active [`QuestRun`].
-    /// Enforces project boundary, optional leader auth, approved-member boundary on reassignment,
-    /// and strict acyclic DAG validation inside an `IMMEDIATE` transaction.
-    pub fn update_runtime_task(
+    fn update_runtime_task(
         &self,
         task_id: &str,
         expected_project_id: &str,
         acting_leader_session_id: Option<&str>,
         update: DynamicTaskUpdate,
     ) -> Result<(QuestRun, QuestTaskRuntime)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let res = update_runtime_task_tx(
-            &tx,
-            task_id,
-            expected_project_id,
-            acting_leader_session_id,
-            update,
-        )?;
-        tx.commit()?;
-        Ok(res)
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let res = update_runtime_task_tx(
+                tx,
+                task_id,
+                expected_project_id,
+                acting_leader_session_id,
+                update,
+            )?;
+            Ok(res)
+        })
     }
 
-    /// Atomically applies an optional [`DynamicTaskUpdate`] and optional retry in a single SQLite
-    /// transaction so a failed retry validation (e.g. exhausted retry budget) rolls back any
-    /// reassignment or dependency edit cleanly.
-    pub fn update_and_optionally_retry_runtime_task(
+    fn update_and_optionally_retry_runtime_task(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -1517,50 +1797,47 @@ impl Storage {
         update: Option<DynamicTaskUpdate>,
         retry: bool,
     ) -> Result<(QuestRun, QuestTaskRuntime, bool)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let has_patch = update.is_some();
-        let (mut final_run, mut final_task) = if let Some(patch) = update {
-            update_runtime_task_tx(
-                &tx,
-                task_id,
-                expected_project_id,
-                acting_leader_session_id,
-                patch,
-            )?
-        } else {
-            let t = get_task_conn(&tx, task_id)?
-                .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
-            let r = get_quest_run_conn(&tx, &t.run_id)?
-                .ok_or_else(|| anyhow::anyhow!("Quest run '{}' not found", t.run_id))?;
-            (r, t)
-        };
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let has_patch = update.is_some();
+            let (mut final_run, mut final_task) = if let Some(patch) = update {
+                update_runtime_task_tx(
+                    tx,
+                    task_id,
+                    expected_project_id,
+                    acting_leader_session_id,
+                    patch,
+                )?
+            } else {
+                let t = get_task_conn(tx, task_id)?
+                    .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
+                let r = get_quest_run_conn(tx, &t.run_id)?
+                    .ok_or_else(|| anyhow::anyhow!("Quest run '{}' not found", t.run_id))?;
+                (r, t)
+            };
 
-        let mut retried = false;
-        if retry
-            && (!has_patch
-                || matches!(
-                    final_task.status,
-                    QuestTaskStatus::Failed | QuestTaskStatus::Blocked
-                ))
-        {
-            let (r, t) = retry_runtime_task_tx(
-                &tx,
-                &final_task.id,
-                expected_project_id,
-                acting_leader_session_id,
-            )?;
-            final_run = r;
-            final_task = t;
-            retried = true;
-        }
-        tx.commit()?;
-        Ok((final_run, final_task, retried))
+            let mut retried = false;
+            if retry
+                && (!has_patch
+                    || matches!(
+                        final_task.status,
+                        QuestTaskStatus::Failed | QuestTaskStatus::Blocked
+                    ))
+            {
+                let (r, t) = retry_runtime_task_tx(
+                    tx,
+                    &final_task.id,
+                    expected_project_id,
+                    acting_leader_session_id,
+                )?;
+                final_run = r;
+                final_task = t;
+                retried = true;
+            }
+            Ok((final_run, final_task, retried))
+        })
     }
 
-    /// Reassigns a non-in-flight, non-terminal task to another already-approved party member
-    /// within the same [`QuestRun`].
-    pub fn reassign_runtime_task(
+    fn reassign_runtime_task(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -1578,28 +1855,21 @@ impl Storage {
         )
     }
 
-    /// Dynamically cancels a single task inside an active [`QuestRun`].
-    /// - Rejects already `Completed` or `Cancelled` tasks.
-    /// - If the task is currently in flight, cancels its active attempt, releases the member,
-    ///   and returns `Some(session_id)` so the caller can cancel the provider session.
-    /// - Re-evaluates DAG dependencies (blocking dependent tasks, checking `AllTasksCompleted`,
-    ///   and finalizing `Pausing -> Paused` if no in-flight turns remain).
-    pub fn cancel_runtime_task(
+    fn cancel_runtime_task(
         &self,
         task_id: &str,
         expected_project_id: &str,
         acting_leader_session_id: Option<&str>,
         reason: Option<&str>,
     ) -> Result<(QuestRun, QuestTaskRuntime, Option<String>)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
 
-        let mut task = get_task_conn(&tx, task_id)?
+        let mut task = get_task_conn(tx, task_id)?
             .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
-        let mut run = get_quest_run_conn(&tx, &task.run_id)?
+        let mut run = get_quest_run_conn(tx, &task.run_id)?
             .ok_or_else(|| anyhow::anyhow!("Quest run '{}' not found", task.run_id))?;
         verify_run_mutable_tx(
-            &tx,
+            tx,
             &run,
             expected_project_id,
             acting_leader_session_id,
@@ -1663,7 +1933,7 @@ impl Storage {
             params![task.id, task.error, now_str],
         )?;
 
-        let all_tasks = list_tasks_tx(&tx, &run.id)?;
+        let all_tasks = list_tasks_tx(tx, &run.id)?;
         let eval = evaluate_dag_schedule(&all_tasks);
         for ready_id in &eval.promote_to_ready {
             tx.execute(
@@ -1679,7 +1949,7 @@ impl Storage {
                 params![blocked_id, block_reason, now_str],
             )?;
             insert_leader_event_tx(
-                &tx,
+                tx,
                 &run.id,
                 &run.quest_id,
                 LeaderEventKind::TaskBlocked,
@@ -1697,7 +1967,7 @@ impl Storage {
             )?;
             if already_queued == 0 {
                 insert_leader_event_tx(
-                    &tx,
+                    tx,
                     &run.id,
                     &run.quest_id,
                     LeaderEventKind::AllTasksCompleted,
@@ -1725,7 +1995,7 @@ impl Storage {
                     params![run.quest_id, now_str],
                 )?;
                 insert_leader_event_tx(
-                    &tx,
+                    tx,
                     &run.id,
                     &run.quest_id,
                     LeaderEventKind::RunPaused,
@@ -1736,49 +2006,39 @@ impl Storage {
             }
         }
 
-        tx.commit()?;
         Ok((run, task, session_to_cancel))
+        })
     }
 
-    /// Overrides the `provider_id` and/or `model` of an existing approved [`PartyMemberRuntime`]
-    /// during a non-terminal [`QuestRun`]. Never modifies the member's approved `approval_mode`,
-    /// `skills`, `constraints`, or `role`. Also syncs the bound `sessions` row when present.
-    pub fn override_party_member_model(
+    fn override_party_member_model(
         &self,
         run_id: &str,
         member_id_or_planned: &str,
         expected_project_id: &str,
         override_spec: PartyMemberModelOverride,
     ) -> Result<PartyMemberRuntime> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let run = get_quest_run_conn(tx, run_id)?
+                .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
+            verify_quest_scope_and_leader_tx(tx, &run.quest_id, expected_project_id, None)?;
+            if matches!(
+                run.status,
+                QuestRunStatus::Completed | QuestRunStatus::Failed | QuestRunStatus::Cancelled
+            ) {
+                bail!(
+                    "Cannot override member model on quest run '{}' in terminal status '{}'",
+                    run.id,
+                    run.status.as_str()
+                );
+            }
 
-        let run = get_quest_run_conn(&tx, run_id)?
-            .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
-        verify_quest_scope_and_leader_tx(&tx, &run.quest_id, expected_project_id, None)?;
-        if matches!(
-            run.status,
-            QuestRunStatus::Completed | QuestRunStatus::Failed | QuestRunStatus::Cancelled
-        ) {
-            bail!(
-                "Cannot override member model on quest run '{}' in terminal status '{}'",
-                run.id,
-                run.status.as_str()
-            );
-        }
-
-        let member = resolve_approved_member_tx(&tx, &run.id, member_id_or_planned)?;
-        let updated = apply_member_model_override_tx(&tx, member, override_spec, Utc::now())?;
-        tx.commit()?;
-        Ok(updated)
+            let member = resolve_approved_member_tx(tx, &run.id, member_id_or_planned)?;
+            let updated = apply_member_model_override_tx(tx, member, override_spec, Utc::now())?;
+            Ok(updated)
+        })
     }
 
-    /// Queues an additional mid-run instruction for an existing approved [`PartyMemberRuntime`].
-    /// - Enforces project isolation, non-terminal run status, approved-member boundary, and
-    ///   (when `acting_leader_session_id` is `Some`) current Party Leader ownership.
-    /// - User-originated instructions (`acting_leader_session_id == None`) also emit a
-    ///   [`LeaderEventKind::AdditionalInstruction`] event so the Party Leader stays aligned.
-    pub fn enqueue_member_instruction(
+    fn enqueue_member_instruction(
         &self,
         run_id: &str,
         member_id_or_planned: &str,
@@ -1792,170 +2052,166 @@ impl Storage {
             bail!("Additional instruction content must be non-empty");
         }
 
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let run = get_quest_run_conn(tx, run_id)?
+                .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
+            verify_quest_scope_and_leader_tx(
+                tx,
+                &run.quest_id,
+                expected_project_id,
+                acting_leader_session_id,
+            )?;
+            if matches!(
+                run.status,
+                QuestRunStatus::Completed | QuestRunStatus::Failed | QuestRunStatus::Cancelled
+            ) {
+                bail!(
+                    "Cannot queue instruction on quest run '{}' in terminal status '{}'",
+                    run.id,
+                    run.status.as_str()
+                );
+            }
 
-        let run = get_quest_run_conn(&tx, run_id)?
-            .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
-        verify_quest_scope_and_leader_tx(
-            &tx,
-            &run.quest_id,
-            expected_project_id,
-            acting_leader_session_id,
-        )?;
-        if matches!(
-            run.status,
-            QuestRunStatus::Completed | QuestRunStatus::Failed | QuestRunStatus::Cancelled
-        ) {
-            bail!(
-                "Cannot queue instruction on quest run '{}' in terminal status '{}'",
-                run.id,
-                run.status.as_str()
-            );
-        }
-
-        let member = resolve_approved_member_tx(&tx, &run.id, member_id_or_planned)?;
-        let resolved_task_id = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(tid_or_planned) => {
-                let found: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM quest_tasks
+            let member = resolve_approved_member_tx(tx, &run.id, member_id_or_planned)?;
+            let resolved_task_id = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(tid_or_planned) => {
+                    let found: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM quest_tasks
                          WHERE run_id = ?1 AND (id = ?2 OR planned_task_id = ?2)
                          LIMIT 1",
-                        params![run.id, tid_or_planned],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let Some(tid) = found else {
-                    bail!("Task '{tid_or_planned}' not found in run '{}'", run.id);
-                };
-                Some(tid)
-            }
-            None => None,
-        };
+                            params![run.id, tid_or_planned],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(tid) = found else {
+                        bail!("Task '{tid_or_planned}' not found in run '{}'", run.id);
+                    };
+                    Some(tid)
+                }
+                None => None,
+            };
 
-        let sender = if acting_leader_session_id.is_some() {
-            InstructionSender::Leader
-        } else {
-            InstructionSender::User
-        };
-        let now = Utc::now();
-        let instruction = MemberInstruction {
-            id: Uuid::new_v4().to_string(),
-            run_id: run.id.clone(),
-            quest_id: run.quest_id.clone(),
-            party_member_id: member.id.clone(),
-            task_id: resolved_task_id,
-            sender,
-            content: clean_content,
-            delivered: false,
-            created_at: now,
-            delivered_at: None,
-        };
+            let sender = if acting_leader_session_id.is_some() {
+                InstructionSender::Leader
+            } else {
+                InstructionSender::User
+            };
+            let now = Utc::now();
+            let instruction = MemberInstruction {
+                id: Uuid::new_v4().to_string(),
+                run_id: run.id.clone(),
+                quest_id: run.quest_id.clone(),
+                party_member_id: member.id.clone(),
+                task_id: resolved_task_id,
+                sender,
+                content: clean_content,
+                delivered: false,
+                created_at: now,
+                delivered_at: None,
+            };
 
-        tx.execute(
-            "INSERT INTO quest_member_instructions (
+            tx.execute(
+                "INSERT INTO quest_member_instructions (
                 id, run_id, quest_id, party_member_id, task_id, sender,
                 content, delivered, created_at, delivered_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL)",
-            params![
-                instruction.id,
-                instruction.run_id,
-                instruction.quest_id,
-                instruction.party_member_id,
-                instruction.task_id,
-                instruction.sender.as_str(),
-                instruction.content,
-                instruction.created_at.to_rfc3339(),
-            ],
-        )?;
-
-        if sender == InstructionSender::User {
-            insert_leader_event_tx(
-                &tx,
-                &run.id,
-                &run.quest_id,
-                LeaderEventKind::AdditionalInstruction,
-                instruction.task_id.as_deref(),
-                &format!(
-                    "User queued an additional instruction for member '{}' [{}]: {}",
-                    member.name, member.planned_member_id, instruction.content
-                ),
-                now,
+                params![
+                    instruction.id,
+                    instruction.run_id,
+                    instruction.quest_id,
+                    instruction.party_member_id,
+                    instruction.task_id,
+                    instruction.sender.as_str(),
+                    instruction.content,
+                    instruction.created_at.to_rfc3339(),
+                ],
             )?;
-        }
 
-        tx.commit()?;
-        Ok(instruction)
+            if sender == InstructionSender::User {
+                insert_leader_event_tx(
+                    tx,
+                    &run.id,
+                    &run.quest_id,
+                    LeaderEventKind::AdditionalInstruction,
+                    instruction.task_id.as_deref(),
+                    &format!(
+                        "User queued an additional instruction for member '{}' [{}]: {}",
+                        member.name, member.planned_member_id, instruction.content
+                    ),
+                    now,
+                )?;
+            }
+
+            Ok(instruction)
+        })
     }
 
-    pub fn list_pending_member_instructions(
+    fn list_pending_member_instructions(
         &self,
         run_id: &str,
         party_member_id: &str,
     ) -> Result<Vec<MemberInstruction>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, run_id, quest_id, party_member_id, task_id, sender,
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, run_id, quest_id, party_member_id, task_id, sender,
                     content, delivered, created_at, delivered_at
              FROM quest_member_instructions
              WHERE run_id = ?1 AND party_member_id = ?2 AND delivered = 0
              ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id, party_member_id], row_to_member_instruction)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            )?;
+            let rows =
+                stmt.query_map(params![run_id, party_member_id], row_to_member_instruction)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
-    pub fn list_run_member_instructions(
+    fn list_run_member_instructions(
         &self,
         run_id: &str,
         include_delivered: bool,
     ) -> Result<Vec<MemberInstruction>> {
-        let conn = self.conn.lock().unwrap();
-        let sql = if include_delivered {
-            "SELECT id, run_id, quest_id, party_member_id, task_id, sender,
+        self.with_conn(|conn| {
+            let sql = if include_delivered {
+                "SELECT id, run_id, quest_id, party_member_id, task_id, sender,
                     content, delivered, created_at, delivered_at
              FROM quest_member_instructions
              WHERE run_id = ?1
              ORDER BY created_at ASC"
-        } else {
-            "SELECT id, run_id, quest_id, party_member_id, task_id, sender,
+            } else {
+                "SELECT id, run_id, quest_id, party_member_id, task_id, sender,
                     content, delivered, created_at, delivered_at
              FROM quest_member_instructions
              WHERE run_id = ?1 AND delivered = 0
              ORDER BY created_at ASC"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![run_id], row_to_member_instruction)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![run_id], row_to_member_instruction)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
-    pub fn mark_member_instructions_delivered(&self, instruction_ids: &[String]) -> Result<()> {
+    fn mark_member_instructions_delivered(&self, instruction_ids: &[String]) -> Result<()> {
         if instruction_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now().to_rfc3339();
-        for iid in instruction_ids {
-            tx.execute(
-                "UPDATE quest_member_instructions
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = Utc::now().to_rfc3339();
+            for iid in instruction_ids {
+                tx.execute(
+                    "UPDATE quest_member_instructions
                  SET delivered = 1, delivered_at = ?2
                  WHERE id = ?1",
-                params![iid, now],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+                    params![iid, now],
+                )?;
+            }
+            Ok(())
+        })
     }
 
-    /// Explicitly records a `QuotaExceeded` (`TaskFailureKind::QuotaExhausted`) failure on a
-    /// `Ready` or in-flight task, emits [`LeaderEventKind::QuotaExceeded`], propagates dependency
-    /// blocks, and optionally pauses the run (`pause_run = true`).
-    /// Returns `(updated_run, failed_task, other_in_flight_sessions_to_cancel)`.
-    pub fn record_quota_exceeded(
+    fn record_quota_exceeded(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -1969,136 +2225,130 @@ impl Storage {
             clean_err
         };
 
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let mut task = get_task_conn(tx, task_id)?
+                .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
+            let mut run = get_quest_run_conn(tx, &task.run_id)?
+                .ok_or_else(|| anyhow::anyhow!("Quest run '{}' not found", task.run_id))?;
+            verify_quest_scope_and_leader_tx(tx, &run.quest_id, expected_project_id, None)?;
 
-        let mut task = get_task_conn(&tx, task_id)?
-            .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
-        let mut run = get_quest_run_conn(&tx, &task.run_id)?
-            .ok_or_else(|| anyhow::anyhow!("Quest run '{}' not found", task.run_id))?;
-        verify_quest_scope_and_leader_tx(&tx, &run.quest_id, expected_project_id, None)?;
+            if !run.status.is_active() {
+                bail!(
+                    "Cannot record quota failure while quest run '{}' is in status '{}'",
+                    run.id,
+                    run.status.as_str()
+                );
+            }
+            if !matches!(
+                task.status,
+                QuestTaskStatus::Ready
+                    | QuestTaskStatus::Running
+                    | QuestTaskStatus::CompletionReported
+            ) {
+                bail!(
+                    "Cannot record quota failure on task '{}' in status '{}'",
+                    task.planned_task_id,
+                    task.status.as_str()
+                );
+            }
 
-        if !run.status.is_active() {
-            bail!(
-                "Cannot record quota failure while quest run '{}' is in status '{}'",
-                run.id,
-                run.status.as_str()
-            );
-        }
-        if !matches!(
-            task.status,
-            QuestTaskStatus::Ready | QuestTaskStatus::Running | QuestTaskStatus::CompletionReported
-        ) {
-            bail!(
-                "Cannot record quota failure on task '{}' in status '{}'",
-                task.planned_task_id,
-                task.status.as_str()
-            );
-        }
-
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        if let Some(ref aid) = task.active_attempt_id {
-            tx.execute(
-                "UPDATE task_attempts
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            if let Some(ref aid) = task.active_attempt_id {
+                tx.execute(
+                    "UPDATE task_attempts
                  SET status = 'failed', failure_kind = 'quota_exhausted',
                      error = ?2, finished_at = ?3
                  WHERE id = ?1",
-                params![aid, err_msg, now_str],
-            )?;
-        }
+                    params![aid, err_msg, now_str],
+                )?;
+            }
 
-        task.status = QuestTaskStatus::Failed;
-        task.active_attempt_id = None;
-        task.failure_kind = Some(TaskFailureKind::QuotaExhausted);
-        task.error = Some(err_msg.clone());
-        task.finished_at = Some(now);
-        task.updated_at = now;
+            task.status = QuestTaskStatus::Failed;
+            task.active_attempt_id = None;
+            task.failure_kind = Some(TaskFailureKind::QuotaExhausted);
+            task.error = Some(err_msg.clone());
+            task.finished_at = Some(now);
+            task.updated_at = now;
 
-        tx.execute(
-            "UPDATE quest_tasks
+            tx.execute(
+                "UPDATE quest_tasks
              SET status = 'failed', active_attempt_id = NULL,
                  failure_kind = 'quota_exhausted', error = ?2,
                  finished_at = ?3, updated_at = ?3
              WHERE id = ?1",
-            params![task.id, err_msg, now_str],
-        )?;
-        tx.execute(
-            "UPDATE party_members
+                params![task.id, err_msg, now_str],
+            )?;
+            tx.execute(
+                "UPDATE party_members
              SET current_task_id = NULL, current_attempt_id = NULL,
                  status = 'failed', updated_at = ?2
              WHERE id = ?1",
-            params![task.assigned_party_member_id, now_str],
-        )?;
-
-        insert_leader_event_tx(
-            &tx,
-            &run.id,
-            &run.quest_id,
-            LeaderEventKind::QuotaExceeded,
-            Some(&task.id),
-            &format!(
-                "Task [{}] '{}' failed due to provider quota limit: {}",
-                task.planned_task_id, task.title, err_msg
-            ),
-            now,
-        )?;
-
-        let all_tasks = list_tasks_tx(&tx, &run.id)?;
-        let eval = evaluate_dag_schedule(&all_tasks);
-        for (blocked_id, block_reason) in &eval.block_due_to_deps {
-            tx.execute(
-                "UPDATE quest_tasks
-                 SET status = 'blocked', blocker_reason = ?2, updated_at = ?3
-                 WHERE id = ?1",
-                params![blocked_id, block_reason, now_str],
+                params![task.assigned_party_member_id, now_str],
             )?;
+
             insert_leader_event_tx(
-                &tx,
+                tx,
                 &run.id,
                 &run.quest_id,
-                LeaderEventKind::TaskBlocked,
-                Some(blocked_id),
-                block_reason,
+                LeaderEventKind::QuotaExceeded,
+                Some(&task.id),
+                &format!(
+                    "Task [{}] '{}' failed due to provider quota limit: {}",
+                    task.planned_task_id, task.title, err_msg
+                ),
                 now,
             )?;
-        }
 
-        let mut sessions_to_cancel = Vec::new();
-        if pause_run {
-            sessions_to_cancel = list_in_flight_session_ids_tx(&tx, &run.id)?;
-            if sessions_to_cancel.is_empty() {
-                run.status = QuestRunStatus::Paused;
-                run.updated_at = now;
+            let all_tasks = list_tasks_tx(tx, &run.id)?;
+            let eval = evaluate_dag_schedule(&all_tasks);
+            for (blocked_id, block_reason) in &eval.block_due_to_deps {
                 tx.execute(
-                    "UPDATE quest_runs SET status = 'paused', updated_at = ?2 WHERE id = ?1",
-                    params![run.id, now_str],
+                    "UPDATE quest_tasks
+                 SET status = 'blocked', blocker_reason = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                    params![blocked_id, block_reason, now_str],
                 )?;
-                tx.execute(
-                    "UPDATE quests SET status = 'paused', updated_at = ?2 WHERE id = ?1",
-                    params![run.quest_id, now_str],
-                )?;
-            } else {
-                run.status = QuestRunStatus::Pausing;
-                run.updated_at = now;
-                tx.execute(
-                    "UPDATE quest_runs SET status = 'pausing', updated_at = ?2 WHERE id = ?1",
-                    params![run.id, now_str],
+                insert_leader_event_tx(
+                    tx,
+                    &run.id,
+                    &run.quest_id,
+                    LeaderEventKind::TaskBlocked,
+                    Some(blocked_id),
+                    block_reason,
+                    now,
                 )?;
             }
-        }
 
-        tx.commit()?;
-        Ok((run, task, sessions_to_cancel))
+            let mut sessions_to_cancel = Vec::new();
+            if pause_run {
+                sessions_to_cancel = list_in_flight_session_ids_tx(tx, &run.id)?;
+                if sessions_to_cancel.is_empty() {
+                    run.status = QuestRunStatus::Paused;
+                    run.updated_at = now;
+                    tx.execute(
+                        "UPDATE quest_runs SET status = 'paused', updated_at = ?2 WHERE id = ?1",
+                        params![run.id, now_str],
+                    )?;
+                    tx.execute(
+                        "UPDATE quests SET status = 'paused', updated_at = ?2 WHERE id = ?1",
+                        params![run.quest_id, now_str],
+                    )?;
+                } else {
+                    run.status = QuestRunStatus::Pausing;
+                    run.updated_at = now;
+                    tx.execute(
+                        "UPDATE quest_runs SET status = 'pausing', updated_at = ?2 WHERE id = ?1",
+                        params![run.id, now_str],
+                    )?;
+                }
+            }
+
+            Ok((run, task, sessions_to_cancel))
+        })
     }
 
-    /// Recovers a task that failed with [`TaskFailureKind::QuotaExhausted`]:
-    /// - Optionally reassigns it to another already-approved member in the run
-    /// - Optionally overrides the target member's `provider_id`/`model` (without expanding permissions)
-    /// - Restores the quota-failed attempt from the retry cap so recovery is not blocked by `max_retries`
-    /// - Resets scheduler-blocked downstream tasks and re-evaluates the DAG
-    /// - Optionally resumes the run if it was `Paused` (after re-verifying approved plan validity)
-    pub fn recover_quota_exceeded_task(
+    fn recover_quota_exceeded_task(
         &self,
         task_id: &str,
         expected_project_id: &str,
@@ -2107,15 +2357,14 @@ impl Storage {
         model_override: Option<PartyMemberModelOverride>,
         resume_run_if_paused: bool,
     ) -> Result<(QuestRun, QuestTaskRuntime, PartyMemberRuntime)> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
 
-        let mut task = get_task_conn(&tx, task_id)?
+        let mut task = get_task_conn(tx, task_id)?
             .ok_or_else(|| anyhow::anyhow!("Task '{task_id}' not found"))?;
-        let mut run = get_quest_run_conn(&tx, &task.run_id)?
+        let mut run = get_quest_run_conn(tx, &task.run_id)?
             .ok_or_else(|| anyhow::anyhow!("Quest run '{}' not found", task.run_id))?;
         verify_quest_scope_and_leader_tx(
-            &tx,
+            tx,
             &run.quest_id,
             expected_project_id,
             acting_leader_session_id,
@@ -2142,19 +2391,19 @@ impl Storage {
 
         let now = Utc::now();
         let now_str = now.to_rfc3339();
-        let all_tasks_before = list_tasks_tx(&tx, &run.id)?;
+        let all_tasks_before = list_tasks_tx(tx, &run.id)?;
         let old_member_id = task.assigned_party_member_id.clone();
 
         let mut target_member = if let Some(mid) = new_member_id {
-            let resolved = resolve_approved_member_tx(&tx, &run.id, mid)?;
+            let resolved = resolve_approved_member_tx(tx, &run.id, mid)?;
             task.assigned_party_member_id = resolved.id.clone();
             resolved
         } else {
-            resolve_approved_member_tx(&tx, &run.id, &task.assigned_party_member_id)?
+            resolve_approved_member_tx(tx, &run.id, &task.assigned_party_member_id)?
         };
 
         if let Some(ov) = model_override {
-            target_member = apply_member_model_override_tx(&tx, target_member, ov, now)?;
+            target_member = apply_member_model_override_tx(tx, target_member, ov, now)?;
         }
 
         // Refund the quota-failed attempt against retry budget so recovery after model/member switch succeeds.
@@ -2210,9 +2459,9 @@ impl Storage {
             target_member.updated_at = now;
         }
 
-        reset_scheduler_blocked_dependents_tx(&tx, &all_tasks_before, Some(&task.id), &now_str)?;
+        reset_scheduler_blocked_dependents_tx(tx, &all_tasks_before, Some(&task.id), &now_str)?;
 
-        let all_tasks = list_tasks_tx(&tx, &run.id)?;
+        let all_tasks = list_tasks_tx(tx, &run.id)?;
         let eval = evaluate_dag_schedule(&all_tasks);
         for ready_id in &eval.promote_to_ready {
             tx.execute(
@@ -2230,7 +2479,7 @@ impl Storage {
         }
 
         if resume_run_if_paused && run.status == QuestRunStatus::Paused {
-            verify_approved_plan_active_tx(&tx, &run)?;
+            verify_approved_plan_active_tx(tx, &run)?;
             run.status = QuestRunStatus::Running;
             run.updated_at = now;
             tx.execute(
@@ -2255,7 +2504,7 @@ impl Storage {
 
         if acting_leader_session_id.is_none() {
             insert_leader_event_tx(
-                &tx,
+                tx,
                 &run.id,
                 &run.quest_id,
                 LeaderEventKind::RunRecovered,
@@ -2268,380 +2517,346 @@ impl Storage {
             )?;
         }
 
-        let updated_task = get_task_conn(&tx, &task.id)?
+        let updated_task = get_task_conn(tx, &task.id)?
             .ok_or_else(|| anyhow::anyhow!("Task missing after quota recovery"))?;
-        tx.commit()?;
         Ok((run, updated_task, target_member))
+        })
     }
 
-    /// Resumes a `Paused` Quest run after re-verifying the approved plan is still valid and
-    /// no pending replacement proposal awaits approval.
-    pub fn resume_quest_run(&self, run_id: &str, expected_project_id: &str) -> Result<QuestRun> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    fn resume_quest_run(&self, run_id: &str, expected_project_id: &str) -> Result<QuestRun> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let mut run = get_quest_run_conn(tx, run_id)?
+                .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
 
-        let mut run = get_quest_run_conn(&tx, run_id)?
-            .ok_or_else(|| anyhow::anyhow!("Quest run '{run_id}' not found"))?;
+            verify_quest_scope_and_leader_tx(tx, &run.quest_id, expected_project_id, None)?;
+            if run.status != QuestRunStatus::Paused {
+                bail!(
+                    "Quest run '{run_id}' cannot be resumed from status '{}'",
+                    run.status.as_str()
+                );
+            }
+            verify_approved_plan_active_tx(tx, &run)?;
 
-        verify_quest_scope_and_leader_tx(&tx, &run.quest_id, expected_project_id, None)?;
-        if run.status != QuestRunStatus::Paused {
-            bail!(
-                "Quest run '{run_id}' cannot be resumed from status '{}'",
-                run.status.as_str()
-            );
-        }
-        verify_approved_plan_active_tx(&tx, &run)?;
-
-        let now = Utc::now();
-        run.status = QuestRunStatus::Running;
-        run.updated_at = now;
-        tx.execute(
-            "UPDATE quest_runs SET status = 'running', updated_at = ?2 WHERE id = ?1",
-            params![run.id, now.to_rfc3339()],
-        )?;
-        tx.execute(
-            "UPDATE quests SET status = 'running', updated_at = ?2 WHERE id = ?1",
-            params![run.quest_id, now.to_rfc3339()],
-        )?;
-        tx.execute(
-            "UPDATE party_members SET status = 'idle', updated_at = ?2
-             WHERE run_id = ?1 AND status = 'paused'",
-            params![run.id, now.to_rfc3339()],
-        )?;
-        // Return Interrupted tasks to Pending and re-evaluate DAG prerequisites on explicit
-        // user resume so only dependency-satisfied tasks are promoted to Ready (without
-        // auto-relaunching user-stopped tasks while Running or bypassing newly added deps).
-        let now_str = now.to_rfc3339();
-        tx.execute(
-            "UPDATE quest_tasks SET status = 'pending', updated_at = ?2
-             WHERE run_id = ?1 AND status = 'interrupted'",
-            params![run.id, now_str],
-        )?;
-        let all_tasks = list_tasks_tx(&tx, &run.id)?;
-        let eval = evaluate_dag_schedule(&all_tasks);
-        for ready_id in &eval.promote_to_ready {
+            let now = Utc::now();
+            run.status = QuestRunStatus::Running;
+            run.updated_at = now;
             tx.execute(
-                "UPDATE quest_tasks SET status = 'ready', updated_at = ?2 WHERE id = ?1",
-                params![ready_id, now_str],
+                "UPDATE quest_runs SET status = 'running', updated_at = ?2 WHERE id = ?1",
+                params![run.id, now.to_rfc3339()],
             )?;
-        }
-        tx.commit()?;
-        Ok(run)
+            tx.execute(
+                "UPDATE quests SET status = 'running', updated_at = ?2 WHERE id = ?1",
+                params![run.quest_id, now.to_rfc3339()],
+            )?;
+            tx.execute(
+                "UPDATE party_members SET status = 'idle', updated_at = ?2
+             WHERE run_id = ?1 AND status = 'paused'",
+                params![run.id, now.to_rfc3339()],
+            )?;
+            // Return Interrupted tasks to Pending and re-evaluate DAG prerequisites on explicit
+            // user resume so only dependency-satisfied tasks are promoted to Ready (without
+            // auto-relaunching user-stopped tasks while Running or bypassing newly added deps).
+            let now_str = now.to_rfc3339();
+            tx.execute(
+                "UPDATE quest_tasks SET status = 'pending', updated_at = ?2
+             WHERE run_id = ?1 AND status = 'interrupted'",
+                params![run.id, now_str],
+            )?;
+            let all_tasks = list_tasks_tx(tx, &run.id)?;
+            let eval = evaluate_dag_schedule(&all_tasks);
+            for ready_id in &eval.promote_to_ready {
+                tx.execute(
+                    "UPDATE quest_tasks SET status = 'ready', updated_at = ?2 WHERE id = ?1",
+                    params![ready_id, now_str],
+                )?;
+            }
+            Ok(run)
+        })
     }
 
-    /// Explicitly completes an `AwaitingCompletion` Quest and its latest Run on user approval.
-    pub fn complete_quest_run(
-        &self,
-        quest_id: &str,
-        expected_project_id: &str,
-    ) -> Result<QuestRun> {
+    fn complete_quest_run(&self, quest_id: &str, expected_project_id: &str) -> Result<QuestRun> {
         self.complete_quest_run_with_report(quest_id, expected_project_id, None)
     }
 
-    /// Explicitly completes an `AwaitingCompletion` Quest and its latest Run on user approval,
-    /// optionally recording or updating the structured [`QuestCompletionReport`].
-    pub fn complete_quest_run_with_report(
+    fn complete_quest_run_with_report(
         &self,
         quest_id: &str,
         expected_project_id: &str,
         final_report: Option<QuestCompletionReportInput>,
     ) -> Result<QuestRun> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (proj_id, status_str): (String, String) = tx
-            .query_row(
-                "SELECT project_id, status FROM quests WHERE id = ?1",
-                params![quest_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
-        if proj_id != expected_project_id {
-            bail!("Quest '{quest_id}' does not belong to the active project");
-        }
-        if QuestStatus::from_str(&status_str) != QuestStatus::AwaitingCompletion {
-            bail!(
-                "Quest '{quest_id}' cannot be completed from status '{}' (must be 'awaiting_completion')",
-                status_str
-            );
-        }
-        let mut run = get_latest_quest_run_conn(&tx, quest_id)?
-            .ok_or_else(|| anyhow::anyhow!("No run found for quest '{quest_id}'"))?;
-        if run.status != QuestRunStatus::AwaitingCompletion {
-            bail!(
-                "Quest run '{}' is not awaiting completion (status='{}')",
-                run.id,
-                run.status.as_str()
-            );
-        }
-        let now = Utc::now();
-        if let Some(mut input) = final_report {
-            input.ready_for_completion = true;
-            let report = input.into_report(now);
-            if !report.summary.is_empty() {
-                run.leader_summary = Some(report.summary.clone());
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let (proj_id, status_str): (String, String) = tx
+                .query_row(
+                    "SELECT project_id, status FROM quests WHERE id = ?1",
+                    params![quest_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("Quest '{quest_id}' not found"))?;
+            if proj_id != expected_project_id {
+                bail!("Quest '{quest_id}' does not belong to the active project");
             }
-            run.completion_report = Some(report);
-        }
-        let report_json = run
-            .completion_report
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+            if QuestStatus::from_str(&status_str) != QuestStatus::AwaitingCompletion {
+                bail!(
+                    "Quest '{quest_id}' cannot be completed from status '{}' (must be 'awaiting_completion')",
+                    status_str
+                );
+            }
+            let mut run = get_latest_quest_run_conn(tx, quest_id)?
+                .ok_or_else(|| anyhow::anyhow!("No run found for quest '{quest_id}'"))?;
+            if run.status != QuestRunStatus::AwaitingCompletion {
+                bail!(
+                    "Quest run '{}' is not awaiting completion (status='{}')",
+                    run.id,
+                    run.status.as_str()
+                );
+            }
+            let now = Utc::now();
+            if let Some(mut input) = final_report {
+                input.ready_for_completion = true;
+                let report = input.into_report(now);
+                if !report.summary.is_empty() {
+                    run.leader_summary = Some(report.summary.clone());
+                }
+                run.completion_report = Some(report);
+            }
+            let report_json = run
+                .completion_report
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
 
-        run.status = QuestRunStatus::Completed;
-        run.finished_at = Some(now);
-        run.updated_at = now;
-        tx.execute(
-            "UPDATE quest_runs
-             SET status = 'completed', leader_summary = ?2, completion_report_json = ?3,
-                 finished_at = ?4, updated_at = ?4
-             WHERE id = ?1",
-            params![run.id, run.leader_summary, report_json, now.to_rfc3339()],
-        )?;
-        tx.execute(
-            "UPDATE quests SET status = 'completed', updated_at = ?2 WHERE id = ?1",
-            params![quest_id, now.to_rfc3339()],
-        )?;
-        tx.commit()?;
-        Ok(run)
+            run.status = QuestRunStatus::Completed;
+            run.finished_at = Some(now);
+            run.updated_at = now;
+            tx.execute(
+                "UPDATE quest_runs
+                 SET status = 'completed', leader_summary = ?2, completion_report_json = ?3,
+                     finished_at = ?4, updated_at = ?4
+                 WHERE id = ?1",
+                params![run.id, run.leader_summary, report_json, now.to_rfc3339()],
+            )?;
+            tx.execute(
+                "UPDATE quests SET status = 'completed', updated_at = ?2 WHERE id = ?1",
+                params![quest_id, now.to_rfc3339()],
+            )?;
+            Ok(run)
+        })
     }
 
-    /// Resolves the `(quest_id, project_id)` currently led by `leader_session_id` directly from SQLite,
-    /// independent of which project is currently selected in the UI.
-    pub fn get_quest_by_leader_session(
+    fn get_quest_by_leader_session(
         &self,
         leader_session_id: &str,
     ) -> Result<Option<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT id, project_id FROM quests WHERE leader_session_id = ?1 LIMIT 1",
-            params![leader_session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, project_id FROM quests WHERE leader_session_id = ?1 LIMIT 1",
+                params![leader_session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
-    /// Called once on application startup to safely recover any runs/tasks that were still
-    /// in flight when the app exited. Returns the count of recovered runs.
-    pub fn recover_interrupted_runs_on_startup(&self) -> Result<usize> {
+    fn recover_interrupted_runs_on_startup(&self) -> Result<usize> {
         let report = self.recover_interrupted_runs_detailed()?;
         Ok(report.recovered_runs.len())
     }
 
-    /// Called once on application startup to safely recover any runs/tasks that were still
-    /// in flight when the app exited, returning a structured [`StartupRecoveryReport`].
-    /// Never auto-restarts or auto-retries tasks:
-    /// - `Running` / `Pausing` runs -> `Paused` (and parent Quest -> `Paused`)
-    /// - `Running` / `CompletionReported` tasks & attempts -> `Interrupted` (without burning retries)
-    /// - `Working` / `WaitingApproval` party members -> `Paused`
-    /// - Enqueues a [`LeaderEventKind::RunInterrupted`] event per recovered run
-    pub fn recover_interrupted_runs_detailed(&self) -> Result<StartupRecoveryReport> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
+    fn recover_interrupted_runs_detailed(&self) -> Result<StartupRecoveryReport> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
 
-        let out = pause_active_quest_runs_tx(&tx, &now_str)?;
+            let out = pause_active_quest_runs_tx(tx, &now_str)?;
 
-        let mut tasks_by_run: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for (tid, rid, ptid) in out.interrupted_tasks {
-            tasks_by_run.entry(rid).or_default().push((tid, ptid));
-        }
+            let mut tasks_by_run: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            for (tid, rid, ptid) in out.interrupted_tasks {
+                tasks_by_run.entry(rid).or_default().push((tid, ptid));
+            }
 
-        let mut recovered_runs = Vec::with_capacity(out.interrupted_runs.len());
-        for (rid, qid) in out.interrupted_runs {
-            let pairs = tasks_by_run.remove(&rid).unwrap_or_default();
-            let interrupted_task_ids: Vec<String> =
-                pairs.iter().map(|(id, _)| id.clone()).collect();
-            let interrupted_planned_task_ids: Vec<String> =
-                pairs.iter().map(|(_, pid)| pid.clone()).collect();
-            let summary = if interrupted_planned_task_ids.is_empty() {
-                "Application restarted while Quest run was active; run was paused safely for manual resume."
-                    .to_string()
-            } else {
-                format!(
-                    "Application restarted while Quest run was active; interrupted task(s) [{}] were marked interrupted and run was paused for manual resume.",
-                    interrupted_planned_task_ids.join(", ")
-                )
-            };
-            insert_leader_event_tx(
-                &tx,
-                &rid,
-                &qid,
-                LeaderEventKind::RunInterrupted,
-                None,
-                &summary,
-                now,
-            )?;
-            recovered_runs.push(RecoveredRunSummary {
-                run_id: rid,
-                quest_id: qid,
-                interrupted_task_ids,
-                interrupted_planned_task_ids,
-            });
-        }
+            let mut recovered_runs = Vec::with_capacity(out.interrupted_runs.len());
+            for (rid, qid) in out.interrupted_runs {
+                let pairs = tasks_by_run.remove(&rid).unwrap_or_default();
+                let interrupted_task_ids: Vec<String> =
+                    pairs.iter().map(|(id, _)| id.clone()).collect();
+                let interrupted_planned_task_ids: Vec<String> =
+                    pairs.iter().map(|(_, pid)| pid.clone()).collect();
+                let summary = if interrupted_planned_task_ids.is_empty() {
+                    "Application restarted while Quest run was active; run was paused safely for manual resume."
+                        .to_string()
+                } else {
+                    format!(
+                        "Application restarted while Quest run was active; interrupted task(s) [{}] were marked interrupted and run was paused for manual resume.",
+                        interrupted_planned_task_ids.join(", ")
+                    )
+                };
+                insert_leader_event_tx(
+                    tx,
+                    &rid,
+                    &qid,
+                    LeaderEventKind::RunInterrupted,
+                    None,
+                    &summary,
+                    now,
+                )?;
+                recovered_runs.push(RecoveredRunSummary {
+                    run_id: rid,
+                    quest_id: qid,
+                    interrupted_task_ids,
+                    interrupted_planned_task_ids,
+                });
+            }
 
-        tx.commit()?;
-        Ok(StartupRecoveryReport {
-            recovered_runs,
-            interrupted_tasks_count: out.interrupted_tasks_count,
-            interrupted_attempts_count: out.interrupted_attempts_count,
+            Ok(StartupRecoveryReport {
+                recovered_runs,
+                interrupted_tasks_count: out.interrupted_tasks_count,
+                interrupted_attempts_count: out.interrupted_attempts_count,
+        })
         })
     }
 
-    /// Counts active (`Running` or `Pausing`) Quest runs and in-flight Party Member tasks across
-    /// all workspaces and projects, matching the exact scope of
-    /// [`Self::pause_all_active_quest_runs_for_disable`].
-    pub fn count_active_quest_runs_and_tasks(&self) -> Result<(usize, usize)> {
-        let conn = self.conn.lock().unwrap();
-        let active_runs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM quest_runs WHERE status IN ('running', 'pausing')",
-            [],
-            |r| r.get(0),
-        )?;
-        let active_tasks: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM quest_tasks
+    fn count_active_quest_runs_and_tasks(&self) -> Result<(usize, usize)> {
+        self.with_conn(|conn| {
+            let active_runs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM quest_runs WHERE status IN ('running', 'pausing')",
+                [],
+                |r| r.get(0),
+            )?;
+            let active_tasks: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM quest_tasks
              WHERE status IN ('running', 'completion_reported') OR active_attempt_id IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok((active_runs.max(0) as usize, active_tasks.max(0) as usize))
-    }
-
-    /// Atomically pauses all active Quest runs across all projects when disabling the `same.quest`
-    /// extension, reusing the exact transition semantics of [`Self::recover_interrupted_runs_detailed`].
-    /// Never leaves any run stranded in `Pausing` and never deletes Quest data or worktrees.
-    /// Returns all active Party Member and Party Leader session IDs that should be cancelled.
-    pub fn pause_all_active_quest_runs_for_disable(&self) -> Result<DisableQuestRunsReport> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-
-        let out = pause_active_quest_runs_tx(&tx, &now_str)?;
-
-        let mut tasks_by_run: HashMap<String, Vec<String>> = HashMap::new();
-        for (_tid, rid, ptid) in out.interrupted_tasks {
-            tasks_by_run.entry(rid).or_default().push(ptid);
-        }
-
-        let paused_runs_count = out.interrupted_runs.len();
-        for (rid, qid) in out.interrupted_runs {
-            let interrupted_planned_task_ids = tasks_by_run.remove(&rid).unwrap_or_default();
-            let summary = if interrupted_planned_task_ids.is_empty() {
-                "Quest extension was disabled while Quest run was active; run was paused safely for manual resume."
-                    .to_string()
-            } else {
-                format!(
-                    "Quest extension was disabled while Quest run was active; interrupted task(s) [{}] were marked interrupted and run was paused for manual resume.",
-                    interrupted_planned_task_ids.join(", ")
-                )
-            };
-            insert_leader_event_tx(
-                &tx,
-                &rid,
-                &qid,
-                LeaderEventKind::RunInterrupted,
-                None,
-                &summary,
-                now,
+                [],
+                |r| r.get(0),
             )?;
-        }
-
-        tx.commit()?;
-        Ok(DisableQuestRunsReport {
-            paused_runs_count,
-            interrupted_tasks_count: out.interrupted_tasks_count,
-            interrupted_attempts_count: out.interrupted_attempts_count,
-            session_ids_to_cancel: out.active_session_ids,
+            Ok((active_runs.max(0) as usize, active_tasks.max(0) as usize))
         })
     }
 
-    /// Lists paused runs (optionally filtered to `project_id`) that still have interrupted,
-    /// quota-failed, or pending/ready work available for user recovery/resume.
-    pub fn list_recoverable_runs(&self, project_id: Option<&str>) -> Result<Vec<QuestRun>> {
-        let conn = self.conn.lock().unwrap();
-        let cols_prefixed = QUEST_RUN_COLS
-            .split(", ")
-            .map(|c| format!("r.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if let Some(pid) = project_id {
-            let sql = format!(
-                "SELECT {cols_prefixed}
+    fn pause_all_active_quest_runs_for_disable(&self) -> Result<DisableQuestRunsReport> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+
+            let out = pause_active_quest_runs_tx(tx, &now_str)?;
+
+            let mut tasks_by_run: HashMap<String, Vec<String>> = HashMap::new();
+            for (_tid, rid, ptid) in out.interrupted_tasks {
+                tasks_by_run.entry(rid).or_default().push(ptid);
+            }
+
+            let paused_runs_count = out.interrupted_runs.len();
+            for (rid, qid) in out.interrupted_runs {
+                let interrupted_planned_task_ids = tasks_by_run.remove(&rid).unwrap_or_default();
+                let summary = if interrupted_planned_task_ids.is_empty() {
+                    "Quest extension was disabled while Quest run was active; run was paused safely for manual resume."
+                        .to_string()
+                } else {
+                    format!(
+                        "Quest extension was disabled while Quest run was active; interrupted task(s) [{}] were marked interrupted and run was paused for manual resume.",
+                        interrupted_planned_task_ids.join(", ")
+                    )
+                };
+                insert_leader_event_tx(
+                    tx,
+                    &rid,
+                    &qid,
+                    LeaderEventKind::RunInterrupted,
+                    None,
+                    &summary,
+                    now,
+                )?;
+            }
+
+            Ok(DisableQuestRunsReport {
+                paused_runs_count,
+                interrupted_tasks_count: out.interrupted_tasks_count,
+                interrupted_attempts_count: out.interrupted_attempts_count,
+                session_ids_to_cancel: out.active_session_ids,
+        })
+        })
+    }
+
+    fn list_recoverable_runs(&self, project_id: Option<&str>) -> Result<Vec<QuestRun>> {
+        self.with_conn(|conn| {
+            let cols_prefixed = QUEST_RUN_COLS
+                .split(", ")
+                .map(|c| format!("r.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Some(pid) = project_id {
+                let sql = format!(
+                    "SELECT {cols_prefixed}
                  FROM quest_runs r
                  JOIN quests q ON q.id = r.quest_id
                  WHERE q.project_id = ?1 AND r.status = 'paused'
                  ORDER BY r.updated_at DESC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![pid], row_to_quest_run)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into)
-        } else {
-            let sql = format!(
-                "SELECT {cols_prefixed}
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![pid], row_to_quest_run)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
+            } else {
+                let sql = format!(
+                    "SELECT {cols_prefixed}
                  FROM quest_runs r
                  WHERE r.status = 'paused'
                  ORDER BY r.updated_at DESC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], row_to_quest_run)?;
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map([], row_to_quest_run)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
+            }
+        })
+    }
+
+    fn list_pending_leader_events(&self, run_id: &str) -> Result<Vec<LeaderEvent>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, run_id, quest_id, kind, task_id, summary, delivered, created_at, delivered_at
+                 FROM quest_leader_events
+                 WHERE run_id = ?1 AND delivered = 0
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![run_id], row_to_leader_event)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into)
-        }
+        })
     }
 
-    pub fn list_pending_leader_events(&self, run_id: &str) -> Result<Vec<LeaderEvent>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, run_id, quest_id, kind, task_id, summary, delivered, created_at, delivered_at
-             FROM quest_leader_events
-             WHERE run_id = ?1 AND delivered = 0
-             ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], row_to_leader_event)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+    fn list_leader_events(&self, run_id: &str) -> Result<Vec<LeaderEvent>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, run_id, quest_id, kind, task_id, summary, delivered, created_at, delivered_at
+                 FROM quest_leader_events
+                 WHERE run_id = ?1
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![run_id], row_to_leader_event)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
     }
 
-    /// Lists all [`LeaderEvent`] records (both delivered and pending) for a [`QuestRun`],
-    /// ordered chronologically so the Quest Board timeline preserves full audit history.
-    pub fn list_leader_events(&self, run_id: &str) -> Result<Vec<LeaderEvent>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, run_id, quest_id, kind, task_id, summary, delivered, created_at, delivered_at
-             FROM quest_leader_events
-             WHERE run_id = ?1
-             ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], row_to_leader_event)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
-    }
-
-    pub fn mark_leader_events_delivered(&self, event_ids: &[String]) -> Result<()> {
+    fn mark_leader_events_delivered(&self, event_ids: &[String]) -> Result<()> {
         if event_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now().to_rfc3339();
-        for eid in event_ids {
-            tx.execute(
-                "UPDATE quest_leader_events SET delivered = 1, delivered_at = ?2 WHERE id = ?1",
-                params![eid, now],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let now = Utc::now().to_rfc3339();
+            for eid in event_ids {
+                tx.execute(
+                    "UPDATE quest_leader_events SET delivered = 1, delivered_at = ?2 WHERE id = ?1",
+                    params![eid, now],
+                )?;
+            }
+            Ok(())
+        })
     }
 
-    /// Records the Party Leader's evaluation after verifying results against success criteria.
-    /// Delegates to [`Self::record_leader_completion_report`] with a summary-only report.
-    pub fn record_leader_evaluation(
+    fn record_leader_evaluation(
         &self,
         quest_id: &str,
         expected_project_id: &str,
@@ -2661,15 +2876,7 @@ impl Storage {
         )
     }
 
-    /// Records the Party Leader's structured final report / evaluation after verifying results
-    /// against Quest success criteria.
-    /// - Only the currently authorized Party Leader session may call this.
-    /// - Persists both `completion_report_json` (structured outcomes, artifacts, decisions,
-    ///   lessons learned, unresolved items) and `leader_summary` (for backward compatibility).
-    /// - If `ready_for_completion` is true, verifies every active task in the run is `Completed`
-    ///   and transitions both the Run and Quest to `AwaitingCompletion` (NEVER directly to
-    ///   `Completed`; only the user may explicitly complete a Quest).
-    pub fn record_leader_completion_report(
+    fn record_leader_completion_report(
         &self,
         quest_id: &str,
         expected_project_id: &str,
@@ -2682,8 +2889,7 @@ impl Storage {
         if report.summary.is_empty() {
             bail!("Evaluation summary must be non-empty");
         }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
 
         let (proj_id, quest_status_str, leader_sid, approved_plan_id): (
             String,
@@ -2714,7 +2920,7 @@ impl Storage {
             );
         }
 
-        let mut run = get_latest_quest_run_conn(&tx, quest_id)?
+        let mut run = get_latest_quest_run_conn(tx, quest_id)?
             .ok_or_else(|| anyhow::anyhow!("No execution run found for quest '{quest_id}'"))?;
 
         if matches!(
@@ -2765,7 +2971,7 @@ impl Storage {
                     "Cannot mark quest '{quest_id}' ready for completion while a replacement plan awaits approval"
                 );
             }
-            let all_tasks = list_tasks_tx(&tx, &run.id)?;
+            let all_tasks = list_tasks_tx(tx, &run.id)?;
             let eval = evaluate_dag_schedule(&all_tasks);
             if !eval.all_tasks_completed {
                 bail!(
@@ -2807,8 +3013,8 @@ impl Storage {
             )?;
         }
 
-        tx.commit()?;
         Ok(run)
+        })
     }
 }
 

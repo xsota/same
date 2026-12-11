@@ -1,6 +1,8 @@
+use same_ext_quest::{QuestCrud, QuestRuntimeStore};
 mod approvals;
 mod chat_ui;
 mod command_palette;
+mod ext;
 mod extensions;
 mod global_inbox;
 mod mcp;
@@ -8,13 +10,9 @@ mod memory;
 mod model_picker;
 mod nav;
 mod parallel;
-mod plan_review;
 mod provider_updates;
-mod quest;
-mod quest_board;
 mod responsive;
 mod retention;
-mod runtime;
 mod skills;
 mod token_stats;
 mod usage;
@@ -59,13 +57,15 @@ use same_agent::{
 use same_core::paths::simplify_path;
 use same_core::{
     format_env_pairs, parse_env_pairs, AgentRun, AgentRunStatus, AppConfig, AppPaths, ApprovalMode,
-    ColorTheme, ContextEnvironment, ContextManager, EventBus, ExecMode, HandoffMode,
-    HandoffRequest, Language, Message, MessageRole, ModelInfo, PermissionRequest, Project,
-    ProviderConfig, ProviderEnvScope, ProviderKind, ProviderSession, ProviderSessionStatus, Quest,
-    SameEvent, Session, SessionStatus, SessionWorkdir, SlashCommandInfo, Storage, SubmitKey,
-    ThemeMode, ToolCallRecord, ToolCallStatus, WorkdirMode, Workspace, MAX_CONCURRENT_SESSIONS,
-    MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
+    ColorTheme, ContextEnvironment, ContextManager, EventBus, ExecMode,
+    HandoffMode, HandoffRequest, Language, Message, MessageRole, ModelInfo, PermissionRequest,
+    Project, ProviderConfig, ProviderEnvScope, ProviderKind, ProviderSession,
+    ProviderSessionStatus, SameEvent, Session, SessionStatus, SessionWorkdir, SlashCommandInfo,
+    Storage, SubmitKey, ThemeMode, ToolCallRecord, ToolCallStatus, WorkdirMode, Workspace,
+    MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
 };
+use same_ext_quest::Quest;
+use same_ext_quest::QuestStore;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -549,16 +549,8 @@ enum UiAsyncMsg {
         request_id: u64,
         result: Result<same_agent::ConsolidationOutcome, String>,
     },
-    QuestMemoryConsolidationCompleted {
-        quest_id: String,
-        quest_title: String,
-        project_id: String,
-        result: Result<same_agent::ConsolidationOutcome, String>,
-    },
-    LeaderPermissionTriaged {
-        request_id: String,
-        result: same_agent::LeaderPermissionTriageResult,
-    },
+    /// A background-task result of an extension (dispatched ungated to its owner).
+    Extension(ext::ExtAsyncMsg),
     WorkspaceFilesLoaded {
         generation: u64,
         root: PathBuf,
@@ -590,11 +582,12 @@ enum UpdateState {
 /// so the picker is complete right after launch.
 const MODELS_CACHE_FILE: &str = "models_cache.json";
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum MainView {
     Chat,
-    QuestBoard,
     Settings,
+    /// A view contributed by an extension (registration table in `ext`).
+    Extension(ext::ExtViewId),
 }
 
 /// A page of the settings screen.
@@ -732,7 +725,7 @@ pub struct SameAppView {
     /// Whether the "Done" group of the Board rail / sidebar Quest list is expanded.
     quest_done_group_open: bool,
     /// Per-Quest summaries of every project (sidebar rows, Board rail, global inbox).
-    quest_digests: HashMap<String, global_inbox::QuestDigest>,
+    quest_digests: HashMap<String, ext::quest::inbox::QuestDigest>,
     global_inbox: global_inbox::GlobalInboxState,
     command_palette: command_palette::CommandPaletteState,
     /// Quest whose deletion awaits the confirmation dialog.
@@ -942,9 +935,9 @@ pub struct SameAppView {
     // Project / Personal Memory Manager
     memory_ui: memory::MemoryUiState,
     // Quest Foundation & Plan Approval UI
-    quest_ui: quest::QuestUiState,
+    quest_ui: ext::quest::chat_strip::QuestUiState,
     // Dedicated Quest Board workspace view
-    quest_board_ui: quest_board::QuestBoardUiState,
+    quest_board_ui: ext::quest::board::QuestBoardUiState,
     /// Virtualized rows of the font dropdown, one per `font_rows` entry.
     /// Shared by both pickers (only one is open at a time).
     font_list: ListState,
@@ -989,6 +982,19 @@ impl Drop for SameAppView {
     }
 }
 
+fn load_prompt_quest(
+    storage: &Storage,
+    session: &Session,
+    project_id: &str,
+    quest_enabled: bool,
+) -> Option<Quest> {
+    let group_id = session.group_id.as_deref().filter(|_| quest_enabled)?;
+    storage
+        .get_quest_scoped(group_id, project_id)
+        .ok()
+        .flatten()
+}
+
 impl SameAppView {
     pub fn new(
         initial_dir: Option<PathBuf>,
@@ -998,7 +1004,10 @@ impl SameAppView {
         let paths = AppPaths::resolve()?;
         let agent_models = load_models_cache(&paths.data_dir);
         let config = AppConfig::load_or_default(&paths)?;
-        let storage = Arc::new(Storage::open(&paths.db_file)?);
+        let storage = Arc::new(Storage::open_with(
+            &paths.db_file,
+            same_ext_quest::storage_extensions(),
+        )?);
         // No agent process survives a restart: sessions persisted as running
         // would otherwise show a Stop button that can never do anything.
         let _ = storage.reset_active_sessions();
@@ -1012,7 +1021,11 @@ impl SameAppView {
 
         let rt = Arc::new(tokio::runtime::Runtime::new()?);
         let events = EventBus::new(1024);
-        let agent_manager = AgentManager::new(events.clone(), rt.handle().clone());
+        let agent_manager = AgentManager::with_native_tools(
+            events.clone(),
+            rt.handle().clone(),
+            same_ext_quest::mcp::native_tools(),
+        );
 
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
 
@@ -1077,7 +1090,7 @@ impl SameAppView {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let abandoned = same_core::scratch::abandoned_promotion_dirs(&scratch_dir, now_secs);
+        let abandoned = same_ext_quest::scratch::abandoned_promotion_dirs(&scratch_dir, now_secs);
         if !abandoned.is_empty() {
             std::thread::spawn(move || {
                 for dir in abandoned {
@@ -1460,8 +1473,12 @@ impl SameAppView {
             extensions_ui,
             mcp_ui,
             memory_ui,
-            quest_ui: quest::QuestUiState::new(window, cx),
-            quest_board_ui: quest_board::QuestBoardUiState::new(initial_submit_key, window, cx),
+            quest_ui: ext::quest::chat_strip::QuestUiState::new(window, cx),
+            quest_board_ui: ext::quest::board::QuestBoardUiState::new(
+                initial_submit_key,
+                window,
+                cx,
+            ),
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
             archived_items: Vec::new(),
@@ -2239,7 +2256,7 @@ impl SameAppView {
         if let Some(cur) = self.current_session() {
             if cur.title == DEFAULT_SESSION_TITLE
                 && self.messages.is_empty()
-                && cur.quest_id.as_deref() == self.selected_quest_filter.as_deref()
+                && cur.group_id.as_deref() == self.selected_quest_filter.as_deref()
             {
                 self.active_view = MainView::Chat;
                 self.prompt_input.update(cx, |s, cx| s.focus(window, cx));
@@ -2271,7 +2288,7 @@ impl SameAppView {
                 }
                 let id = sess.id.clone();
                 if let Some(project) = self.current_project().cloned() {
-                    self.apply_default_workdir_mode(&id, &project, sess.quest_id.as_deref());
+                    self.apply_default_workdir_mode(&id, &project, sess.group_id.as_deref());
                 }
                 self.sessions.insert(0, sess);
                 self.select_session_inner(id, true, window, cx);
@@ -2556,7 +2573,7 @@ impl SameAppView {
     fn model_label(&self, session: &Session) -> String {
         let lang = self.config.language;
         let scope = self.session_provider_scope(session);
-        let target = self.session_model_target(&session);
+        let target = self.session_model_target(session);
         let provider = self.config.provider_for_scope(&session.provider_id, scope);
         // With "Default" picked, show what Default means (ACP agents are
         // switched back to it on the next prompt).
@@ -2832,7 +2849,7 @@ impl SameAppView {
         };
         let (efforts, model_default) = self.model_efforts(
             &provider,
-            self.session_model_target(&session).as_deref(),
+            self.session_model_target(session).as_deref(),
             session.model.as_deref(),
             Some(&session.id),
         );
@@ -2897,7 +2914,7 @@ impl SameAppView {
         };
         let title = self.session_title(s);
         // The rename box lives in the sidebar row; make sure it is listed.
-        if self.selected_quest_filter.is_some() && s.quest_id != self.selected_quest_filter {
+        if self.selected_quest_filter.is_some() && s.group_id != self.selected_quest_filter {
             self.selected_quest_filter = None;
         }
         self.renaming_session_id = Some(session_id.to_string());
@@ -4099,28 +4116,7 @@ impl SameAppView {
                     }
                 }
             }
-            UiAsyncMsg::QuestMemoryConsolidationCompleted {
-                quest_id,
-                quest_title,
-                project_id,
-                result,
-            } => {
-                self.on_quest_memory_consolidation_completed(
-                    quest_id,
-                    quest_title,
-                    project_id,
-                    result,
-                );
-            }
-            UiAsyncMsg::LeaderPermissionTriaged { request_id, result } => {
-                if !self.is_quest_enabled() {
-                    let mgr = self.agent_manager.clone();
-                    self.rt
-                        .spawn(async move { mgr.respond_permission(&request_id, None).await });
-                } else {
-                    self.on_leader_permission_triaged(request_id, result, cx);
-                }
-            }
+            UiAsyncMsg::Extension(msg) => self.dispatch_extension_async_msg(msg, cx),
             UiAsyncMsg::SkillsSynced { result, manual } => {
                 let lang = self.config.language;
                 self.skills_ui.syncing = false;
@@ -4649,14 +4645,8 @@ impl SameAppView {
                 let incoming_completed_memory_tool = tool_call.status == ToolCallStatus::Completed
                     && (tool_call.title.contains("memory_propose")
                         || tool_call.title.contains("memory_update_propose"));
-                let quest_enabled = self.is_quest_enabled();
-                let incoming_completed_quest_tool = quest_enabled
-                    && tool_call.status == ToolCallStatus::Completed
-                    && runtime::is_quest_live_refresh_tool(&tool_call.title);
-                let incoming_dynamic_dispatch_title = (quest_enabled
-                    && tool_call.status == ToolCallStatus::Completed
-                    && runtime::is_dynamic_runtime_dispatch_tool(&tool_call.title))
-                .then(|| tool_call.title.clone());
+                let incoming_completed = tool_call.status == ToolCallStatus::Completed;
+                let incoming_title = tool_call.title.clone();
                 let Some(draft) = self.live_drafts.get_mut(&session_id) else {
                     let mut changed = false;
                     if incoming_completed_memory_tool
@@ -4665,65 +4655,49 @@ impl SameAppView {
                         self.refresh_memory_state(cx);
                         changed = true;
                     }
-                    if let Some(title) = incoming_dynamic_dispatch_title {
-                        self.on_leader_dynamic_runtime_tool_completed(&session_id, &title, cx);
-                        changed = true;
-                    } else if incoming_completed_quest_tool {
-                        self.refresh_quest_state_for_session(&session_id);
-                        changed = true;
+                    if incoming_completed {
+                        changed |=
+                            self.dispatch_tool_call_completed(&session_id, &incoming_title, cx);
                     }
                     return (changed, false);
                 };
-                let (completed_memory_tool, completed_quest_tool, dynamic_dispatch_title) =
-                    if let Some(existing) =
-                        draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
-                    {
-                        let was_already_completed = existing.status == ToolCallStatus::Completed;
-                        if !tool_call.title.is_empty() {
-                            existing.title = tool_call.title;
-                        }
-                        if tool_call.kind.is_some() {
-                            existing.kind = tool_call.kind;
-                        }
-                        existing.status = tool_call.status;
-                        if tool_call.input.is_some() {
-                            existing.input = tool_call.input;
-                        }
-                        if tool_call.output.is_some() {
-                            existing.output = tool_call.output;
-                        }
-                        let newly_completed =
-                            !was_already_completed && existing.status == ToolCallStatus::Completed;
-                        let mem = newly_completed
-                            && (existing.title.contains("memory_propose")
-                                || existing.title.contains("memory_update_propose"));
-                        let qst = quest_enabled
-                            && newly_completed
-                            && runtime::is_quest_live_refresh_tool(&existing.title);
-                        let dyn_title = (quest_enabled
-                            && newly_completed
-                            && runtime::is_dynamic_runtime_dispatch_tool(&existing.title))
-                        .then(|| existing.title.clone());
-                        (mem, qst, dyn_title)
-                    } else {
-                        draft.tool_calls.push(tool_call);
-                        (
-                            incoming_completed_memory_tool,
-                            incoming_completed_quest_tool,
-                            incoming_dynamic_dispatch_title,
-                        )
-                    };
+                let (completed_memory_tool, completed_title) = if let Some(existing) =
+                    draft.tool_calls.iter_mut().find(|t| t.id == tool_call.id)
+                {
+                    let was_already_completed = existing.status == ToolCallStatus::Completed;
+                    if !tool_call.title.is_empty() {
+                        existing.title = tool_call.title;
+                    }
+                    if tool_call.kind.is_some() {
+                        existing.kind = tool_call.kind;
+                    }
+                    existing.status = tool_call.status;
+                    if tool_call.input.is_some() {
+                        existing.input = tool_call.input;
+                    }
+                    if tool_call.output.is_some() {
+                        existing.output = tool_call.output;
+                    }
+                    let newly_completed =
+                        !was_already_completed && existing.status == ToolCallStatus::Completed;
+                    let mem = newly_completed
+                        && (existing.title.contains("memory_propose")
+                            || existing.title.contains("memory_update_propose"));
+                    (mem, newly_completed.then(|| existing.title.clone()))
+                } else {
+                    draft.tool_calls.push(tool_call);
+                    (
+                        incoming_completed_memory_tool,
+                        incoming_completed.then_some(incoming_title),
+                    )
+                };
                 let mut changed = false;
                 if completed_memory_tool && self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
                     changed = true;
                 }
-                if let Some(title) = dynamic_dispatch_title {
-                    self.on_leader_dynamic_runtime_tool_completed(&session_id, &title, cx);
-                    changed = true;
-                } else if completed_quest_tool {
-                    self.refresh_quest_state_for_session(&session_id);
-                    changed = true;
+                if let Some(title) = completed_title {
+                    changed |= self.dispatch_tool_call_completed(&session_id, &title, cx);
                 }
                 if self.is_selected_session(&session_id) {
                     self.mark_feed_tail_dirty();
@@ -4741,8 +4715,7 @@ impl SameAppView {
                         .spawn(async move { mgr.respond_permission(&rid, None).await });
                     return (false, false);
                 }
-                if self.is_quest_enabled() && self.try_handle_quest_member_permission(&request, cx)
-                {
+                if self.dispatch_approval_requested(&request, cx) {
                     return (false, false);
                 }
                 if !self.is_selected_session(&request.session_id) {
@@ -4807,9 +4780,11 @@ impl SameAppView {
                 request_id,
                 remaining,
             } => {
-                self.quest_ui.triaging_permissions.remove(&request_id);
-                self.quest_ui.triaging_permission_keys.remove(&request_id);
-                self.quest_ui.escalated_permission_keys.remove(&request_id);
+                // Ungated: extensions drop their in-memory state about the request even
+                // while disabled.
+                for ext in ext::NATIVE_UI_EXTENSIONS {
+                    ext.on_approval_withdrawn(self, &request_id);
+                }
                 self.pending_permissions
                     .retain(|p| p.request_id != request_id);
                 if self.is_selected_session(&session_id) {
@@ -4897,29 +4872,11 @@ impl SameAppView {
                 if self.is_viewing_section(SettingsSection::Memory) {
                     self.refresh_memory_state(cx);
                 }
-                if self.is_quest_enabled() {
-                    self.on_quest_runtime_session_finished(
-                        &session_id,
-                        same_core::TurnFinishOutcome::Succeeded,
-                        cx,
-                    );
-                    if let Some(qid) = self.session_quest_id(&session_id) {
-                        self.refresh_quest_state_for_quest(&qid);
-                    }
-                }
+                self.dispatch_session_finished(&session_id, ext::SessionFinish::Succeeded, cx);
             }
             SameEvent::SessionCancelled { session_id } => {
                 self.finalize_live_draft(&session_id, SessionStatus::Cancelled, None, cx);
-                if self.is_quest_enabled() {
-                    self.on_quest_runtime_session_finished(
-                        &session_id,
-                        same_core::TurnFinishOutcome::Cancelled,
-                        cx,
-                    );
-                    if let Some(qid) = self.session_quest_id(&session_id) {
-                        self.refresh_quest_state_for_quest(&qid);
-                    }
-                }
+                self.dispatch_session_finished(&session_id, ext::SessionFinish::Cancelled, cx);
             }
             SameEvent::SessionFailed { session_id, error } => {
                 let err_for_runtime = error.clone();
@@ -4943,20 +4900,13 @@ impl SameAppView {
                     }
                 }
                 self.finalize_live_draft(&session_id, SessionStatus::Failed, Some(error), cx);
-                if self.is_quest_enabled() {
-                    let failure_kind = same_agent::classify_provider_error(&err_for_runtime);
-                    self.on_quest_runtime_session_finished(
-                        &session_id,
-                        same_core::TurnFinishOutcome::Failed {
-                            kind: failure_kind,
-                            error: err_for_runtime,
-                        },
-                        cx,
-                    );
-                    if let Some(qid) = self.session_quest_id(&session_id) {
-                        self.refresh_quest_state_for_quest(&qid);
-                    }
-                }
+                self.dispatch_session_finished(
+                    &session_id,
+                    ext::SessionFinish::Failed {
+                        error: err_for_runtime,
+                    },
+                    cx,
+                );
             }
             SameEvent::AgentLog {
                 provider_id, line, ..
@@ -5014,17 +4964,6 @@ impl SameAppView {
             | SameEvent::MemoryDeleted { .. }
             | SameEvent::MemoryProposalCreated { .. } => {
                 self.refresh_memory_state(cx);
-            }
-            SameEvent::QuestUpdated { quest_id, .. }
-            | SameEvent::QuestPlanProposed { quest_id, .. }
-            | SameEvent::QuestPlanApproved { quest_id, .. }
-            | SameEvent::QuestQuestionAdded { quest_id, .. }
-            | SameEvent::QuestRunUpdated { quest_id, .. }
-            | SameEvent::QuestTaskUpdated { quest_id, .. } => {
-                if !self.is_quest_enabled() {
-                    return (false, false);
-                }
-                self.refresh_quest_state_for_quest(&quest_id);
             }
             SameEvent::ExtensionStateChanged { .. } => {
                 self.refresh_extensions_state();
@@ -5369,7 +5308,7 @@ impl SameAppView {
     fn agent_slash_commands(&self, session: &Session) -> Vec<SlashCommandInfo> {
         // Quest sessions do not run commands (see `agent_command_for_prompt`);
         // keep what an ACP agent announced, as before.
-        if session.quest_id.is_some() {
+        if session.group_id.is_some() {
             return self
                 .slash_commands
                 .get(&session.id)
@@ -5403,7 +5342,7 @@ impl SameAppView {
         self.slash_commands
             .get(&session.id)
             .filter(|c| !c.is_empty())
-            .or_else(|| self.discovered_commands_for_session(&session))
+            .or_else(|| self.discovered_commands_for_session(session))
             .map(|cmds| {
                 cmds.iter()
                     .filter(|c| !UNSUPPORTED_AGENT_COMMANDS.contains(&c.name.as_str()))
@@ -5422,7 +5361,7 @@ impl SameAppView {
         provider: &ProviderConfig,
         text: &str,
     ) -> Option<AgentCommandTurn> {
-        if session.quest_id.is_some() || text.contains('\n') {
+        if session.group_id.is_some() || text.contains('\n') {
             return None;
         }
         let name = slash_command_name(text).filter(|n| !SAME_COMMANDS.contains(n))?;
@@ -5499,7 +5438,7 @@ impl SameAppView {
         // Commands that would put the agent out of step with SAME are not sent.
         if let Some(name) = slash_command_name(&text).filter(|n| {
             UNSUPPORTED_AGENT_COMMANDS.contains(n)
-                && session.quest_id.is_none()
+                && session.group_id.is_none()
                 && self
                     .slash_commands
                     .get(&session.id)
@@ -5562,14 +5501,7 @@ impl SameAppView {
         // Load the Quest attached to this session (if any) directly from SQLite so handover
         // and MCP updates are always authoritative. When `same.quest` is disabled, omit
         // Quest context and Quest MCP tools while letting the session continue normally.
-        let session_quest = match session.quest_id.as_deref() {
-            Some(qid) if quest_enabled => self
-                .storage
-                .get_quest_scoped(qid, &project.id)
-                .ok()
-                .flatten(),
-            _ => None,
-        };
+        let session_quest = load_prompt_quest(&self.storage, &session, &project.id, quest_enabled);
         let active_leader_quest = session_quest
             .as_ref()
             .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
@@ -5703,7 +5635,7 @@ impl SameAppView {
         }
 
         let cwd = self.ensure_session_workdir(&session.id).unwrap_or_else(|| {
-            Self::session_base_workdir(&project, &session.id, session.quest_id.as_deref())
+            Self::session_base_workdir(&project, &session.id, session.group_id.as_deref())
         });
         let norm_workdir = simplify_path(&cwd.to_string_lossy());
         let exec_key = self.exec_mode_key();
@@ -5731,7 +5663,7 @@ impl SameAppView {
         let is_default_project_workdir = workdir_mode == WorkdirMode::Shared
             && norm_workdir
                 == simplify_path(
-                    &Self::session_base_workdir(&project, &session.id, session.quest_id.as_deref())
+                    &Self::session_base_workdir(&project, &session.id, session.group_id.as_deref())
                         .to_string_lossy(),
                 );
         let has_any_provider_sessions = !self
@@ -5754,16 +5686,12 @@ impl SameAppView {
             });
 
         let mut base_prompt = text.clone();
-        if quest_enabled && external_session_id.is_none() && prior_messages.is_empty() {
-            if let Some(qid) = session.quest_id.as_deref() {
-                if let Some(quest) = self.quests.iter().find(|q| q.id == qid) {
-                    if !quest.goal.trim().is_empty() {
-                        base_prompt = format!(
-                            "[Quest: {}]\nGoal: {}\n\n{}",
-                            quest.title, quest.goal, base_prompt
-                        );
-                    }
-                }
+        if external_session_id.is_none() && prior_messages.is_empty() {
+            if let Some(quest) = session_quest.as_ref().filter(|q| !q.goal.trim().is_empty()) {
+                base_prompt = format!(
+                    "[Quest: {}]\nGoal: {}\n\n{}",
+                    quest.title, quest.goal, base_prompt
+                );
             }
         }
 
@@ -5822,7 +5750,7 @@ impl SameAppView {
                 .storage
                 .list_quest_questions(&q.id, &q.project_id)
                 .unwrap_or_default();
-            same_core::QuestContextBuilder::build_leader_context(
+            same_ext_quest::QuestContextBuilder::build_leader_context(
                 q,
                 latest_plan.as_ref(),
                 &questions,
@@ -5832,11 +5760,14 @@ impl SameAppView {
             if consume_fresh {
                 // On Fresh handoff, keep only the role skill and omit prior conversation-derived
                 // Quest snapshot data so sensitive history is not silently disclosed.
-                format!("{}\n\n", same_core::same_party_leader_system_skill_md())
+                format!(
+                    "{}\n\n",
+                    same_ext_quest::same_party_leader_system_skill_md()
+                )
             } else {
                 format!(
                     "{}\n\n{}\n\n",
-                    same_core::same_party_leader_system_skill_md(),
+                    same_ext_quest::same_party_leader_system_skill_md(),
                     state
                 )
             }
@@ -6121,24 +6052,24 @@ impl SameAppView {
                 db_path: self.paths.db_file.clone(),
                 workspace_id: self.current_project().map(|p| p.workspace_id.clone()),
                 project_id: self.selected_project_id.clone(),
-                quest_id: if quest_enabled {
-                    session.quest_id.clone()
-                } else {
-                    None
-                },
+                extension: Some(same_ext_quest::mcp::quest_mcp_context(
+                    if quest_enabled && is_party_leader {
+                        same_ext_quest::mcp::PARTY_LEADER
+                    } else {
+                        same_mcp::NativeMcpRole::StandardSession
+                    },
+                    session_quest.as_ref().map(|quest| quest.id.clone()),
+                    None,
+                    None,
+                    false,
+                    false,
+                    quest_enabled,
+                )),
                 native_mcp_enabled: proj_mem_enabled
                     || global_mem_enabled
                     || (quest_enabled && is_party_leader),
-                native_role: if quest_enabled && is_party_leader {
-                    same_mcp::NativeMcpRole::PartyLeader
-                } else {
-                    same_mcp::NativeMcpRole::StandardSession
-                },
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                task_id: None,
-                attempt_id: None,
-                quest_extension_enabled: quest_enabled,
             }),
         });
         if let Err(err) = start_res {
@@ -7248,7 +7179,7 @@ impl SameAppView {
                                         let qid =
                                             this.selected_quest_filter.clone().or_else(|| {
                                                 this.current_session()
-                                                    .and_then(|s| s.quest_id.clone())
+                                                    .and_then(|s| s.group_id.clone())
                                             });
                                         this.open_quest_board(qid, None);
                                         cx.notify();
@@ -7338,7 +7269,7 @@ impl SameAppView {
                             })),
                     )
                     .children(self.render_grouped_quest_rows(
-                        nav::QuestRowSurface::Sidebar,
+                        ext::quest::nav::QuestRowSurface::Sidebar,
                         &self.project_digests(self.selected_project_id.as_deref()),
                         self.selected_quest_filter.as_deref(),
                         false,
@@ -7358,7 +7289,7 @@ impl SameAppView {
                     || self
                         .selected_quest_filter
                         .as_deref()
-                        .is_none_or(|qf| s.quest_id.as_deref() == Some(qf))
+                        .is_none_or(|qf| s.group_id.as_deref() == Some(qf))
             })
             .collect();
 
@@ -10207,7 +10138,7 @@ impl SameAppView {
         let lang = self.config.language;
         let sid_title = session.id.clone();
         // Auxiliary header actions in priority order; those that do not fit fold into ⋯.
-        let can_promote = self.is_quest_enabled() && session.quest_id.is_none();
+        let can_promote = self.is_quest_enabled() && session.group_id.is_none();
         let can_extract =
             !self.messages.is_empty() && self.is_project_memory_enabled(&session.project_id);
         let aux_count = usize::from(can_promote) + usize::from(can_extract);
@@ -10605,11 +10536,13 @@ impl SameAppView {
                     || !self.attachments.is_empty()
                     || !self.selected_prompt_skills.is_empty()
             }
-            chat_ui::ComposerTarget::BoardLeader { .. } => !self.quest_board_ui.leader_prompt_empty,
+            chat_ui::ComposerTarget::Extension(c) => {
+                ext::registered(c.extension_id).is_some_and(|e| e.composer_can_send(self, c))
+            }
         };
         let submit_hint = self.submit_key_hint();
         let id_prefix = target.id_prefix();
-        let is_board_leader = matches!(target, chat_ui::ComposerTarget::BoardLeader { .. });
+        let queues_while_busy = matches!(target, chat_ui::ComposerTarget::Extension(_));
         let stop_button = running.then(|| {
             let stop_sid = session.id.clone();
             Button::new(SharedString::from(format!("{id_prefix}btn-cancel-prompt")))
@@ -10624,7 +10557,7 @@ impl SameAppView {
         });
         // Keep Send available alongside Stop on the Board Leader composer so mouse users can
         // queue mid-run instructions while the Leader is responding.
-        let send_button = (!running || is_board_leader).then(|| {
+        let send_button = (!running || queues_while_busy).then(|| {
             let send_target = target.clone();
             Button::new(SharedString::from(format!("{id_prefix}btn-send-prompt")))
                 .small()
@@ -10652,7 +10585,7 @@ impl SameAppView {
                     self.provider_status_dot(
                         &session.provider_id,
                         session_scope,
-                        self.session_model_target(&session).as_deref(),
+                        self.session_model_target(session).as_deref(),
                     ),
                 ))
                 .child(div().min_w_0().truncate().child(format!(
@@ -10725,8 +10658,10 @@ impl SameAppView {
     ) {
         match target {
             chat_ui::ComposerTarget::Main => self.send_current_prompt(window, cx),
-            chat_ui::ComposerTarget::BoardLeader { quest_id } => {
-                self.send_board_leader_chat(quest_id, window, cx)
+            chat_ui::ComposerTarget::Extension(c) => {
+                if let Some(e) = self.enabled_ui_extension(c.extension_id) {
+                    e.submit_composer(self, c, window, cx);
+                }
             }
         }
     }
@@ -10923,11 +10858,11 @@ impl SameAppView {
         } else if let Some(arg) = text.strip_prefix("/model ") {
             let q = arg.trim().to_lowercase();
             let current = session.model.clone();
-            let scope = self.session_provider_scope(&session);
+            let scope = self.session_provider_scope(session);
             let choices = self
                 .config
                 .provider_for_scope(&session.provider_id, scope)
-                .map(|p| self.model_choices(&p, self.session_model_target(&session).as_deref()))
+                .map(|p| self.model_choices(&p, self.session_model_target(session).as_deref()))
                 .unwrap_or_default();
             if q.is_empty() || "default".starts_with(&q) {
                 rows.push(CommandRow::same((
@@ -12937,7 +12872,7 @@ fn reveal_in_file_manager_label(lang: Language, is_dir: bool) -> &'static str {
 
 /// A borderless, icon-only button for the title bar.
 fn title_icon_button(
-    id: &'static str,
+    id: impl Into<ElementId>,
     icon: IconName,
     active: bool,
     theme: &Theme,
@@ -12985,15 +12920,12 @@ impl SameAppView {
                     crumbs.push(self.project_label(p));
                 }
             }
-            MainView::QuestBoard => {
-                if let Some(pid) = self.quest_board_viewing_project_id() {
-                    if let Some(p) = self.projects.iter().find(|p| p.id == pid) {
-                        crumbs.push(self.project_label(p));
-                    }
-                }
-                crumbs.push(t(lang, "クエストボード", "Quest Board").into());
-                if let Some(q) = self.quest_board_selected_quest() {
-                    crumbs.push(q.title.clone());
+            MainView::Extension(view) => {
+                if let Some((ext, view)) = self
+                    .active_extension_view()
+                    .filter(|(_, active)| *active == view)
+                {
+                    crumbs.extend(ext.view_breadcrumbs(self, view, lang));
                 }
             }
             MainView::Settings => {
@@ -13040,11 +12972,7 @@ impl SameAppView {
                                         .build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.active_view == MainView::QuestBoard {
-                                            this.close_quest_board(window, cx);
-                                        } else {
-                                            this.close_settings(window, cx);
-                                        }
+                                        this.close_main_view(window, cx);
                                         cx.notify();
                                     }))
                             })
@@ -13134,25 +13062,24 @@ impl SameAppView {
                             })),
                         )
                     })
-                    .when(self.active_view == MainView::QuestBoard, |el| {
+                    .when_some(self.active_extension_view(), |el, (ext, view)| {
+                        let close_label = ext.view_close_label(view, lang);
                         el.child(
                             title_icon_button(
-                                "tb-quest-board-close",
+                                SharedString::from(format!(
+                                    "tb-ext-close-{}-{}",
+                                    view.extension_id, view.view
+                                )),
                                 IconName::Close,
                                 false,
                                 &theme,
                             )
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(t(
-                                    lang,
-                                    "クエストボードを閉じる (Esc)",
-                                    "Close Quest Board (Esc)",
-                                ))
-                                .build(window, cx)
+                                gpui_component::tooltip::Tooltip::new(close_label).build(window, cx)
                             })
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
-                                    this.close_quest_board(window, cx);
+                                    this.close_main_view(window, cx);
                                     cx.notify();
                                 },
                             )),
@@ -13208,7 +13135,9 @@ impl Render for SameAppView {
                 window.focus(&self.focus_handle, cx);
             }
         }
-        if std::mem::take(&mut self.focus_board_root) && self.active_view == MainView::QuestBoard {
+        if std::mem::take(&mut self.focus_board_root)
+            && matches!(self.active_view, MainView::Extension(_))
+        {
             self.commit_rename(cx);
             window.focus(&self.focus_handle, cx);
         }
@@ -13272,8 +13201,9 @@ impl Render for SameAppView {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusPrompt, window, cx| {
-                if this.active_view == MainView::QuestBoard {
-                    this.close_quest_board(window, cx);
+                // On Chat and Settings this (re)focuses the prompt via `close_settings`.
+                if matches!(this.active_view, MainView::Extension(_)) {
+                    this.close_main_view(window, cx);
                 } else {
                     this.close_settings(window, cx);
                 }
@@ -13285,21 +13215,18 @@ impl Render for SameAppView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
-                let board_focused = this.active_view == MainView::QuestBoard
-                    && this
-                        .quest_board_ui
-                        .leader_chat_input
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window);
                 if this.config.submit_key == SubmitKey::ModEnter && focused {
                     this.send_current_prompt(window, cx);
                     cx.notify();
-                } else if this.config.submit_key == SubmitKey::ModEnter && board_focused {
-                    if let Some(qid) = this.quest_board_ui.selected_quest_id.clone() {
-                        this.send_board_leader_chat(&qid, window, cx);
+                } else if let Some((ext, view)) = this
+                    .active_extension_view()
+                    .filter(|_| this.config.submit_key == SubmitKey::ModEnter)
+                {
+                    if ext.on_view_send_prompt(this, view, window, cx) {
+                        cx.notify();
+                    } else {
+                        cx.propagate();
                     }
-                    cx.notify();
                 } else {
                     cx.propagate();
                 }
@@ -13355,22 +13282,8 @@ impl Render for SameAppView {
                         // destructive-action confirmation before anything else.
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
-                    } else if this.active_view == MainView::QuestBoard {
-                        if this.quest_board_ui.dismiss_active_overlay() {
-                            window.focus(&this.focus_handle, cx);
-                        } else if this.quest_board_ui.right_pane_open
-                            && this.quest_board_selected_quest().is_some()
-                            && this.board_right_pane_layout().1
-                        {
-                            // Compact/narrow Board: dismiss the floating Inspector/Leader drawer
-                            // before clearing selection or leaving the Board.
-                            this.quest_board_ui.right_pane_open = false;
-                            window.focus(&this.focus_handle, cx);
-                        } else if this.quest_board_ui.selected_task_id.take().is_some() {
-                            window.focus(&this.focus_handle, cx);
-                        } else {
-                            this.close_quest_board(window, cx);
-                        }
+                    } else if let Some((ext, view)) = this.active_extension_view() {
+                        ext.on_view_escape(this, view, window, cx);
                         cx.notify();
                     } else if this.active_view == MainView::Chat
                         && this.show_right_panel
@@ -13415,7 +13328,7 @@ impl Render for SameAppView {
             .text_color(theme.foreground)
             .child(self.render_title_bar(&inbox_items, cx))
             .when(
-                self.active_view == MainView::QuestBoard
+                matches!(self.active_view, MainView::Extension(_))
                     || (self.active_view == MainView::Chat && self.current_session().is_none()),
                 |el| {
                     el.when_some(self.render_worktree_confirm_banner(cx), |e, banner| {
@@ -13435,10 +13348,11 @@ impl Render for SameAppView {
                     })
                     .child(match self.active_view {
                         MainView::Chat => self.render_chat_view(cx).into_any_element(),
-                        MainView::QuestBoard if self.is_quest_enabled() => {
-                            self.render_quest_board_view(cx).into_any_element()
-                        }
-                        MainView::QuestBoard => self.render_chat_view(cx).into_any_element(),
+                        MainView::Extension(_) => match self.active_extension_view() {
+                            Some((ext, view)) => ext.render_view(self, view, cx),
+                            // Disabled while shown: fall back to Chat (Phase 1 behaviour).
+                            None => self.render_chat_view(cx).into_any_element(),
+                        },
                         MainView::Settings => self.render_settings_view(cx).into_any_element(),
                     })
                     .when(
@@ -13611,6 +13525,36 @@ fn extract_first_url(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_quest_lookup_handles_deleted_quest_and_disabled_extension() -> anyhow::Result<()> {
+        let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions())?;
+        let workspace = storage.create_workspace("Workspace")?;
+        let project = storage.create_project(&workspace.id, "Project", "/tmp/same-t7", "")?;
+        let quest = storage.create_quest(&project.id, "Quest", "Goal")?;
+        let session =
+            storage.create_session(&project.id, Some(&quest.id), "Chat", "codex", None)?;
+
+        assert_eq!(
+            load_prompt_quest(&storage, &session, &project.id, true)
+                .unwrap()
+                .id,
+            quest.id
+        );
+        assert!(load_prompt_quest(&storage, &session, &project.id, false).is_none());
+
+        // Simulate an older client deleting the Quest with the v10 schema.
+        storage.with_conn(|conn| {
+            conn.execute("DELETE FROM quests WHERE id = ?1", [&quest.id])?;
+            Ok(())
+        })?;
+        let visible = storage.list_sessions(&project.id)?;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, session.id);
+        assert_eq!(visible[0].group_id.as_deref(), Some(quest.id.as_str()));
+        assert!(load_prompt_quest(&storage, &visible[0], &project.id, true).is_none());
+        Ok(())
+    }
 
     #[test]
     fn model_cache_separates_host_and_wsl_catalogs() {

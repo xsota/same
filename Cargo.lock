@@ -6049,6 +6049,7 @@ dependencies = [
  "reqwest 0.12.28",
  "same-agent",
  "same-core",
+ "same-ext-quest",
  "same-mcp",
  "self-replace",
  "serde",
@@ -6074,6 +6075,24 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml 0.8.23",
+ "uuid",
+]
+
+[[package]]
+name = "same-ext-quest"
+version = "0.19.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "rmcp",
+ "rusqlite",
+ "same-acp",
+ "same-agent",
+ "same-core",
+ "same-mcp",
+ "serde",
+ "serde_json",
+ "tokio",
  "uuid",
 ]
 

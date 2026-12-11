@@ -282,8 +282,8 @@ pub fn is_claude_subscription_error(message: &str) -> bool {
 /// Keeps provider-specific error patterns encapsulated inside `same-agent`.
 pub fn is_quota_exceeded_error(message: &str) -> bool {
     if is_claude_subscription_error(message)
-        || same_core::TaskFailureKind::classify_error(message)
-            == same_core::TaskFailureKind::QuotaExhausted
+        || same_core::ProviderFailureKind::classify_error(message)
+            == same_core::ProviderFailureKind::QuotaExhausted
     {
         return true;
     }
@@ -304,13 +304,13 @@ pub fn is_quota_exceeded_error(message: &str) -> bool {
         || lower.contains("weekly limit")
 }
 
-/// Classifies a provider turn error into [`same_core::TaskFailureKind`], applying
+/// Classifies a provider turn error into [`same_core::ProviderFailureKind`], applying
 /// provider-aware quota/subscription/availability heuristics inside `same-agent`.
-pub fn classify_provider_error(message: &str) -> same_core::TaskFailureKind {
+pub fn classify_provider_error(message: &str) -> same_core::ProviderFailureKind {
     if is_quota_exceeded_error(message) {
-        return same_core::TaskFailureKind::QuotaExhausted;
+        return same_core::ProviderFailureKind::QuotaExhausted;
     }
-    same_core::TaskFailureKind::classify_error(message)
+    same_core::ProviderFailureKind::classify_error(message)
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +382,7 @@ fn models_event(
 
 #[derive(Clone)]
 pub struct AgentManager {
+    native_tools: same_mcp::NativeToolRegistry,
     events: EventBus,
     /// Runtime used for work spawned from synchronous entry points (e.g. the UI thread),
     /// which do not run inside a Tokio context.
@@ -465,6 +466,18 @@ struct AcpDefaults {
 
 impl AgentManager {
     pub fn new(events: EventBus, runtime: tokio::runtime::Handle) -> Self {
+        Self::with_native_tools(
+            events,
+            runtime,
+            same_mcp::NativeToolRegistry::default(),
+        )
+    }
+
+    pub fn with_native_tools(
+        events: EventBus,
+        runtime: tokio::runtime::Handle,
+        native_tools: same_mcp::NativeToolRegistry,
+    ) -> Self {
         let permission_responders = Arc::new(Mutex::new(HashMap::new()));
         let input_responders = InputResponders::default();
         let modes = ModeStore::default();
@@ -475,6 +488,7 @@ impl AgentManager {
             modes.clone(),
         );
         let manager = Self {
+            native_tools,
             events,
             runtime,
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1768,6 +1782,7 @@ impl AgentManager {
                         &req.session_id,
                         &req.cwd,
                         &target,
+                        &manager.native_tools,
                     )
                     .await
                     {
@@ -3586,27 +3601,27 @@ mod tests {
         // Provider-agnostic quota/error classification
         assert_eq!(
             classify_provider_error("HTTP 429 Too Many Requests: rate_limit_exceeded"),
-            same_core::TaskFailureKind::QuotaExhausted
+            same_core::ProviderFailureKind::QuotaExhausted
         );
         assert_eq!(
             classify_provider_error("RESOURCE_EXHAUSTED: Gemini quota exceeded"),
-            same_core::TaskFailureKind::QuotaExhausted
+            same_core::ProviderFailureKind::QuotaExhausted
         );
         assert_eq!(
             classify_provider_error("You've hit your limit for the 5-hour window"),
-            same_core::TaskFailureKind::QuotaExhausted
+            same_core::ProviderFailureKind::QuotaExhausted
         );
         assert_eq!(
             classify_provider_error("Claude Code can't use your Claude subscription"),
-            same_core::TaskFailureKind::QuotaExhausted
+            same_core::ProviderFailureKind::QuotaExhausted
         );
         assert_eq!(
             classify_provider_error("connection refused to local agent"),
-            same_core::TaskFailureKind::ProviderUnavailable
+            same_core::ProviderFailureKind::ProviderUnavailable
         );
         assert_eq!(
             classify_provider_error("unexpected JSON decode failure"),
-            same_core::TaskFailureKind::SessionError
+            same_core::ProviderFailureKind::SessionError
         );
         // Credential-overriding Claude args skip auth-status rejection
         assert!(has_claude_credential_arg_override(&[

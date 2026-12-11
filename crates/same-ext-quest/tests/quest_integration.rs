@@ -1,6 +1,8 @@
-use same_core::{
-    validate_quest_plan, ApprovalMode, PlannedPartyMember, PlannedTask, QuestContextBuilder,
-    QuestDefinitionUpdate, QuestPlanStatus, QuestQuestionStatus, QuestStatus, Storage,
+use same_core::{ApprovalMode, Storage};
+use same_ext_quest::QuestCrud;
+use same_ext_quest::{
+    validate_quest_plan, PlannedPartyMember, PlannedTask, QuestContextBuilder,
+    QuestDefinitionUpdate, QuestPlanStatus, QuestQuestionStatus, QuestStatus,
 };
 
 fn sample_members() -> Vec<PlannedPartyMember> {
@@ -124,7 +126,7 @@ fn quest_plan_dag_validation_and_multi_member_same_role() {
 
 #[test]
 fn quest_plan_immutability_and_revision_conflict_prevention() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, leader_sid) = setup_project_and_session(&storage);
 
     let quest = storage
@@ -202,7 +204,7 @@ fn quest_plan_immutability_and_revision_conflict_prevention() {
 
 #[test]
 fn quest_approval_invalidated_on_premise_change_but_preserved_on_context_note() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, leader_sid) = setup_project_and_session(&storage);
 
     let quest = storage
@@ -302,7 +304,7 @@ fn quest_approval_invalidated_on_premise_change_but_preserved_on_context_note() 
 
 #[test]
 fn quest_invalid_status_transitions_are_rejected() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, leader_sid) = setup_project_and_session(&storage);
 
     let quest = storage
@@ -386,7 +388,7 @@ fn quest_invalid_status_transitions_are_rejected() {
 
 #[test]
 fn quest_leader_handover_blocks_old_session_and_builds_full_context() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, leader1) = setup_project_and_session(&storage);
     let leader2 = storage
         .create_session(&pid, None, "Leader 2", "codex", None)
@@ -531,7 +533,7 @@ fn legacy_active_quest_compatibility_and_restart_persistence() {
 
     let (pid, legacy_qid, phase3_qid, plan_id);
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         let (p, leader_sid) = setup_project_and_session(&storage);
         pid = p;
 
@@ -579,7 +581,7 @@ fn legacy_active_quest_compatibility_and_restart_persistence() {
     }
 
     // Reopen SQLite database (simulating app restart)
-    let reopened = Storage::open(&db_path).unwrap();
+    let reopened = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
     let legacy = reopened
         .get_quest_scoped(&legacy_qid, &pid)
         .unwrap()

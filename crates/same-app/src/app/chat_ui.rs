@@ -4,7 +4,7 @@
 //! same functions; [`ChatDensity`] only changes spacing, widths and control
 //! sizes, never behaviour or appearance of the cards themselves.
 
-use super::{MainView, SameAppView};
+use super::SameAppView;
 use crate::i18n::t;
 use chrono::Utc;
 use gpui::{
@@ -58,16 +58,16 @@ impl ChatDensity {
 pub(super) enum ComposerTarget {
     /// The main chat prompt of the selected session.
     Main,
-    /// The Quest Board side chat: an instruction to this Quest's Party Leader
-    /// (sanitised, and queued while the Leader is busy).
-    BoardLeader { quest_id: String },
+    /// A compact side composer of an extension view (e.g. the Quest Board's Leader chat).
+    /// Sending is delegated to the owner; it may queue while the session is busy.
+    Extension(super::ext::ExtComposer),
 }
 
 impl ComposerTarget {
     pub(super) fn density(&self) -> ChatDensity {
         match self {
             ComposerTarget::Main => ChatDensity::Full,
-            ComposerTarget::BoardLeader { .. } => ChatDensity::Compact,
+            ComposerTarget::Extension(_) => ChatDensity::Compact,
         }
     }
 
@@ -75,7 +75,7 @@ impl ComposerTarget {
     pub(super) fn id_prefix(&self) -> &'static str {
         match self {
             ComposerTarget::Main => "",
-            ComposerTarget::BoardLeader { .. } => "qb-leader-",
+            ComposerTarget::Extension(c) => c.id_prefix,
         }
     }
 }
@@ -232,8 +232,8 @@ impl SameAppView {
             return;
         };
         let project_id = session.project_id.clone();
-        if self.active_view == MainView::QuestBoard {
-            if let Some(qid) = session.quest_id.clone() {
+        if self.on_quest_board() {
+            if let Some(qid) = session.group_id.clone() {
                 self.open_quest_session_from_board(
                     &project_id,
                     &qid,

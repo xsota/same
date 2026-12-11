@@ -319,7 +319,9 @@ impl super::SameAppView {
             return false;
         };
         let right_pane_open = match self.active_view {
-            super::MainView::QuestBoard => self.quest_board_ui.right_pane_open,
+            super::MainView::Extension(_) => self
+                .active_extension_view()
+                .is_some_and(|(ext, view)| ext.view_right_pane_open(self, view)),
             super::MainView::Chat => self.show_right_panel,
             super::MainView::Settings => false,
         };

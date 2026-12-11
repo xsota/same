@@ -3,6 +3,9 @@
 //! where the archive period is set and archived items are restored or deleted
 //! manually (never deleted automatically).
 
+use same_ext_quest::QuestCrud;
+
+use same_ext_quest::QuestStore;
 use super::{settings_card, settings_header, settings_row, NoteKind, SameAppView, SettingsSection};
 use crate::i18n::t;
 use chrono::{Local, Utc};
@@ -127,7 +130,7 @@ impl SameAppView {
             // Fail-Closed: on DB read error, treat Quest as disabled so retention never sweeps
             // Quest data while extension state is unknown.
             let include_quests = storage
-                .is_extension_enabled(same_core::QUEST_EXTENSION_ID)
+                .is_extension_enabled(same_ext_quest::QUEST_EXTENSION_ID)
                 .unwrap_or(false);
             storage.apply_retention(Utc::now(), Some(archive_after), &protected, include_quests)
         });
@@ -150,14 +153,14 @@ impl SameAppView {
                             if !now_protected.contains(sid) && !unarchived_by_pin {
                                 continue;
                             }
-                            match sess.and_then(|s| s.quest_id) {
+                            match sess.and_then(|s| s.group_id) {
                                 Some(qid) => {
                                     if restored_quests.insert(qid.clone()) {
                                         if unarchived_by_pin
                                             || view.storage.restore_quest(&qid, now).is_ok()
                                         {
-                                            report.archived_quests =
-                                                report.archived_quests.saturating_sub(1);
+                                            report.archived_groups =
+                                                report.archived_groups.saturating_sub(1);
                                         }
                                     }
                                 }
@@ -186,7 +189,7 @@ impl SameAppView {
                                     .get_session(sid)
                                     .ok()
                                     .flatten()
-                                    .and_then(|s| s.quest_id)
+                                    .and_then(|s| s.group_id)
                                     .is_some_and(|qid| restored_quests.contains(&qid))
                             {
                                 continue;
@@ -247,7 +250,7 @@ impl SameAppView {
             Ok(items) => {
                 self.archived_items = items
                     .into_iter()
-                    .filter(|item| quest_enabled || item.kind != ArchivedKind::Quest)
+                    .filter(|item| quest_enabled || item.kind != ArchivedKind::Group)
                     .collect();
             }
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
@@ -262,7 +265,7 @@ impl SameAppView {
     ) {
         let result = match item.kind {
             ArchivedKind::Session => self.storage.restore_session(&item.id, Utc::now()),
-            ArchivedKind::Quest => self.storage.restore_quest(&item.id, Utc::now()),
+            ArchivedKind::Group => self.storage.restore_quest(&item.id, Utc::now()),
         };
         if let Err(e) = result {
             self.note(NoteKind::Error, format!("{e:#}"));
@@ -456,7 +459,7 @@ impl SameAppView {
         // "No project" folders go with the item, once its rows are gone.
         let scratch_root = self.scratch_root_of_project(&item.project_id);
         let quest_session_ids: Vec<String> = match (&scratch_root, item.kind) {
-            (Some(_), ArchivedKind::Quest) => {
+            (Some(_), ArchivedKind::Group) => {
                 self.storage.quest_session_ids(&item.id).unwrap_or_default()
             }
             _ => Vec::new(),
@@ -475,7 +478,7 @@ impl SameAppView {
                 self.agent_manager.release_session(&item.id);
                 self.storage.delete_archived_session(&item.id)
             }
-            ArchivedKind::Quest => self.storage.delete_archived_quest(&item.id),
+            ArchivedKind::Group => self.storage.delete_archived_quest(&item.id),
         };
         match result {
             Ok(true) => {
@@ -486,7 +489,7 @@ impl SameAppView {
                             &item.id,
                             recorded_workdir.as_deref(),
                         ),
-                        ArchivedKind::Quest => {
+                        ArchivedKind::Group => {
                             for sid in &quest_session_ids {
                                 self.remove_scratch_session_dir(root, sid);
                             }
@@ -746,7 +749,7 @@ impl SameAppView {
         let lang = self.config.language;
         let kind = match item.kind {
             ArchivedKind::Session => t(lang, "セッション", "Session"),
-            ArchivedKind::Quest => t(lang, "クエスト", "Quest"),
+            ArchivedKind::Group => t(lang, "クエスト", "Quest"),
         };
         let title = if item.title == super::DEFAULT_SESSION_TITLE {
             t(lang, "新しいセッション", "New Session").to_string()
@@ -775,7 +778,7 @@ impl SameAppView {
         let delete_item = item.clone();
         let key = match item.kind {
             ArchivedKind::Session => format!("archived-sess:{}", item.id),
-            ArchivedKind::Quest => format!("archived-quest:{}", item.id),
+            ArchivedKind::Group => format!("archived-quest:{}", item.id),
         };
         let armed = self.confirm_delete.as_deref() == Some(key.as_str());
 
@@ -843,7 +846,7 @@ impl SameAppView {
 }
 
 fn retention_report_text(r: &RetentionReport, lang: Language) -> String {
-    let body = match (r.archived_sessions, r.archived_quests) {
+    let body = match (r.archived_sessions, r.archived_groups) {
         (s, 0) => match lang {
             Language::Ja => format!("{s} 件のセッションをアーカイブしました"),
             Language::En if s == 1 => "Archived 1 session".to_string(),

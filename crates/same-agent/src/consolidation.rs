@@ -9,10 +9,10 @@ use chrono::Utc;
 use same_acp::exec::{build_command, ExecTarget};
 use same_acp::{AcpClient, AcpEvent, SessionUpdate};
 use same_core::{
-    apply_consolidation_plan, apply_quest_consolidation_plan, build_project_consolidation_prompt,
-    build_quest_consolidation_prompt, build_session_consolidation_prompt,
-    parse_consolidation_output, ConsolidationApplyReport, ConsolidationRunRecord, ContextManager,
-    Language, MemoryScope, ProviderConfig, ProviderKind, Storage,
+    apply_consolidation_plan, apply_consolidation_plan_as, build_project_consolidation_prompt,
+    build_session_consolidation_prompt, parse_consolidation_output, ConsolidationApplyReport,
+    ConsolidationRunRecord, ContextManager, Language, MemoryItem, MemoryScope, MemorySourceKind,
+    ProviderConfig, ProviderKind, Storage,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,7 +27,7 @@ const CONSOLIDATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct ConsolidationOutcome {
     pub project_id: String,
     pub session_id: Option<String>,
-    pub quest_id: Option<String>,
+    pub group_id: Option<String>,
     pub provider_id: String,
     pub model: Option<String>,
     pub proposals_created: usize,
@@ -96,7 +96,7 @@ pub async fn consolidate_session(
         return Ok(ConsolidationOutcome {
             project_id: pid,
             session_id: Some(sid),
-            quest_id: None,
+            group_id: None,
             provider_id: provider.id.clone(),
             model,
             proposals_created: 0,
@@ -173,7 +173,7 @@ pub async fn consolidate_session(
     Ok(ConsolidationOutcome {
         project_id: pid,
         session_id: Some(sid),
-        quest_id: None,
+        group_id: None,
         provider_id: provider.id.clone(),
         model,
         proposals_created: report.created_ids.len(),
@@ -210,7 +210,7 @@ pub async fn consolidate_project_memories(
         return Ok(ConsolidationOutcome {
             project_id: pid,
             session_id: None,
-            quest_id: None,
+            group_id: None,
             provider_id: provider.id.clone(),
             model,
             proposals_created: 0,
@@ -286,7 +286,7 @@ pub async fn consolidate_project_memories(
     Ok(ConsolidationOutcome {
         project_id: pid,
         session_id: None,
-        quest_id: None,
+        group_id: None,
         provider_id: provider.id.clone(),
         model,
         proposals_created: report.created_ids.len(),
@@ -297,45 +297,45 @@ pub async fn consolidate_project_memories(
     })
 }
 
-/// Extracts durable Project Memory proposals (`MemorySourceKind::QuestExtracted`) from a
-/// completed Quest's structured completion report, decisions, lessons learned, artifacts,
-/// and completed task results.
-///
-/// Always persists proposals as **Pending / Proposed** for explicit user approval — never
-/// auto-activates Project Memory. Uses the same isolated, tool-free, read-only runner as
-/// session/project consolidation.
-pub async fn consolidate_quest(
+/// Source and scope for consolidation of an extension-owned session group.
+pub struct GroupConsolidation<'a> {
+    pub project_id: &'a str,
+    pub group_id: &'a str,
+    pub source_kind: MemorySourceKind,
+    pub origin: String,
+}
+
+/// Runs extension-provided input through the isolated consolidation worker.
+/// Proposals go through the standard pending-memory review flow.
+pub async fn consolidate_group(
     storage: Arc<Storage>,
     provider: &ProviderConfig,
     model_override: Option<&str>,
     target: &ExecTarget,
-    project_id: &str,
-    quest_id: &str,
-    language: Language,
+    group: GroupConsolidation<'_>,
+    build_prompt: impl FnOnce(&Storage, &[MemoryItem]) -> Result<Option<String>> + Send + 'static,
+    validate_scope: impl FnOnce(&Storage) -> Result<()> + Send + 'static,
 ) -> Result<ConsolidationOutcome> {
     let model = resolve_model_override(provider, model_override);
-    let pid = project_id.to_string();
-    let qid = quest_id.to_string();
-
-    let (quest_input, existing_memories) = {
+    let pid = group.project_id.to_string();
+    let gid = group.group_id.to_string();
+    let origin = group.origin;
+    let prompt = {
         let storage = storage.clone();
         let pid = pid.clone();
-        let qid = qid.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let input = storage.load_quest_consolidation_input(&qid, &pid)?;
             let existing =
                 storage.list_memories_for_injection(MemoryScope::Project, Some(&pid), 100)?;
-            Ok((input, existing))
+            build_prompt(&storage, &existing)
         })
         .await??
     };
 
-    let Some(prompt) = build_quest_consolidation_prompt(&quest_input, &existing_memories, language)
-    else {
+    let Some(prompt) = prompt else {
         return Ok(ConsolidationOutcome {
             project_id: pid,
             session_id: None,
-            quest_id: Some(qid),
+            group_id: Some(gid),
             provider_id: provider.id.clone(),
             model,
             proposals_created: 0,
@@ -361,7 +361,7 @@ pub async fn consolidate_quest(
                     model,
                     last_message_id: None,
                     proposals_created: 0,
-                    summary: format!("quest:{qid}"),
+                    summary: origin,
                     status: "error".to_string(),
                     error: Some(err_str),
                     created_at: Utc::now(),
@@ -386,7 +386,7 @@ pub async fn consolidate_quest(
                     model,
                     last_message_id: None,
                     proposals_created: 0,
-                    summary: format!("quest:{qid}"),
+                    summary: origin,
                     status: "error".to_string(),
                     error: Some(err_str),
                     created_at: Utc::now(),
@@ -397,20 +397,46 @@ pub async fn consolidate_quest(
         }
     };
 
-    let report = apply_and_record_quest(
-        storage,
-        pid.clone(),
-        qid.clone(),
-        provider.id.clone(),
-        model.clone(),
-        plan,
-    )
-    .await?;
+    let report = {
+        let project_id = pid.clone();
+        let provider_id = provider.id.clone();
+        let model = model.clone();
+        tokio::task::spawn_blocking(move || {
+            validate_scope(&storage)?;
+            let report = apply_consolidation_plan_as(
+                &storage,
+                &project_id,
+                group.source_kind,
+                &origin,
+                &plan,
+            )?;
+            let summary = if report.summary.trim().is_empty() {
+                origin
+            } else {
+                report.summary.clone()
+            };
+            storage.insert_consolidation_run(&ConsolidationRunRecord {
+                id: Uuid::new_v4().to_string(),
+                project_id,
+                session_id: None,
+                provider_id,
+                model,
+                last_message_id: None,
+                proposals_created: report.created_ids.len(),
+                summary,
+                status: "ok".to_string(),
+                error: None,
+                created_at: Utc::now(),
+            })?;
+            Ok::<_, anyhow::Error>(report)
+        })
+        .await??
+    };
 
     Ok(ConsolidationOutcome {
         project_id: pid,
         session_id: None,
-        quest_id: Some(qid),
+        group_id: Some(gid),
         provider_id: provider.id.clone(),
         model,
         proposals_created: report.created_ids.len(),
@@ -419,40 +445,6 @@ pub async fn consolidate_quest(
         summary: report.summary,
         nothing_to_process: false,
     })
-}
-
-async fn apply_and_record_quest(
-    storage: Arc<Storage>,
-    project_id: String,
-    quest_id: String,
-    provider_id: String,
-    model: Option<String>,
-    plan: same_core::ConsolidationPlan,
-) -> Result<ConsolidationApplyReport> {
-    tokio::task::spawn_blocking(move || {
-        let report = apply_quest_consolidation_plan(&storage, &project_id, &quest_id, &plan)?;
-        let summary = if report.summary.trim().is_empty() {
-            format!("quest:{quest_id}")
-        } else {
-            report.summary.clone()
-        };
-        let run = ConsolidationRunRecord {
-            id: Uuid::new_v4().to_string(),
-            project_id,
-            session_id: None,
-            provider_id,
-            model,
-            last_message_id: None,
-            proposals_created: report.created_ids.len(),
-            summary,
-            status: "ok".to_string(),
-            error: None,
-            created_at: Utc::now(),
-        };
-        storage.insert_consolidation_run(&run)?;
-        Ok(report)
-    })
-    .await?
 }
 
 async fn apply_and_record(
@@ -492,7 +484,7 @@ async fn record_run_blocking(storage: Arc<Storage>, run: ConsolidationRunRecord)
     .await;
 }
 
-fn resolve_model_override(
+pub fn resolve_model_override(
     provider: &ProviderConfig,
     model_override: Option<&str>,
 ) -> Option<String> {
@@ -536,7 +528,7 @@ impl Drop for IsolatedTempDir {
     }
 }
 
-async fn run_isolated_oneshot(
+pub async fn run_isolated_oneshot(
     provider: &ProviderConfig,
     model: Option<&str>,
     target: &ExecTarget,
@@ -772,317 +764,5 @@ async fn run_acp_oneshot(
                 CONSOLIDATION_TIMEOUT.as_secs()
             );
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaderPermissionTriageDecision {
-    /// Routine operation safely within the approved Quest goal, plan, and member constraints.
-    Approve,
-    /// Requires genuine human judgment (destructive/external side-effects, scope/goal change,
-    /// or ambiguous product decision).
-    Escalate,
-    /// Explicitly violates Quest or member constraints.
-    Deny,
-}
-
-#[derive(Debug, Clone)]
-pub struct LeaderPermissionTriageInput {
-    pub quest_title: String,
-    pub quest_goal: String,
-    pub quest_constraints: Vec<String>,
-    pub member_name: String,
-    pub member_role: String,
-    pub member_constraints: Vec<String>,
-    pub task_title: Option<String>,
-    pub request_title: String,
-    pub request_description: String,
-    pub language: Language,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeaderPermissionTriageResult {
-    pub decision: LeaderPermissionTriageDecision,
-    pub reason: String,
-}
-
-pub fn build_leader_permission_triage_prompt(input: &LeaderPermissionTriageInput) -> String {
-    let lang_hint = match input.language {
-        Language::Ja => "Write `reason` concisely in Japanese (1 short sentence).",
-        Language::En => "Write `reason` concisely in English (1 short sentence).",
-    };
-    let q_constraints = if input.quest_constraints.is_empty() {
-        "(none)".to_string()
-    } else {
-        input.quest_constraints.join("; ")
-    };
-    let m_constraints = if input.member_constraints.is_empty() {
-        "(none)".to_string()
-    } else {
-        input.member_constraints.join("; ")
-    };
-    let task_line = input
-        .task_title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!("Active Task: {}\n", ContextManager::sanitize_text(s)))
-        .unwrap_or_default();
-
-    format!(
-        "You are the Party Leader of a SAME Quest triaging a tool/command permission request from a Party Member BEFORE bothering the human user.\n\
-         Your job is to protect the user from unnecessary routine approval prompts while escalating anything that truly requires human judgment.\n\n\
-         Quest: {}\n\
-         Goal: {}\n\
-         Quest Constraints: {}\n\
-         Member: {} ({})\n\
-         Member Constraints: {}\n\
-         {}\n\
-         Permission Request Title: {}\n\
-         Permission Request Detail:\n{}\n\n\
-         Decision policy:\n\
-         - \"approve\": Any operation within the approved Quest plan, goal, member role, and constraints (local development, research, commands, builds, tests, lints, workspace file edits, git status/diff/commit on a worktree). Prefer approving when it is clearly safe and in scope so the user is not interrupted unnecessarily.\n\
-         - \"escalate\": Only when genuine human judgment is required—destructive or irreversible actions (deleting user data, resetting main branch), external side-effects (git push, deploying, publishing, writing to external APIs/production), or changes to core objectives/constraints.\n\
-         - \"deny\": Clearly violates an explicit Quest or Member constraint (e.g. pushing when constraints forbid push).\n\n\
-         Return ONLY a single JSON object with no markdown prose outside it:\n\
-         {{\"decision\": \"approve\" | \"escalate\" | \"deny\", \"reason\": \"...\"}}\n\
-         {}",
-        ContextManager::sanitize_text(&input.quest_title),
-        ContextManager::sanitize_text(&input.quest_goal),
-        ContextManager::sanitize_text(&q_constraints),
-        ContextManager::sanitize_text(&input.member_name),
-        ContextManager::sanitize_text(&input.member_role),
-        ContextManager::sanitize_text(&m_constraints),
-        task_line,
-        ContextManager::sanitize_text(&input.request_title),
-        ContextManager::sanitize_text(&input.request_description),
-        lang_hint,
-    )
-}
-
-pub fn parse_leader_triage_output(raw: &str) -> Result<LeaderPermissionTriageResult> {
-    let trimmed = raw.trim();
-    let json_slice = if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        &trimmed[start..=end]
-    } else {
-        bail!("Leader triage response did not contain a JSON object");
-    };
-    let val: serde_json::Value =
-        serde_json::from_str(json_slice).context("Failed to parse Leader triage JSON")?;
-    let decision_str = val
-        .get("decision")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("Missing 'decision' field in Leader triage JSON"))?;
-    let decision = match decision_str.as_str() {
-        "approve" | "allow" => LeaderPermissionTriageDecision::Approve,
-        "escalate" | "ask_user" | "ask" => LeaderPermissionTriageDecision::Escalate,
-        "deny" | "reject" => LeaderPermissionTriageDecision::Deny,
-        other => bail!("Unknown Leader triage decision '{other}'"),
-    };
-    let reason = val
-        .get("reason")
-        .and_then(|v| v.as_str())
-        .map(|s| ContextManager::sanitize_text(s.trim()))
-        .unwrap_or_default();
-    Ok(LeaderPermissionTriageResult { decision, reason })
-}
-
-/// Runs an isolated, read-only, tool-free oneshot triage using the Party Leader's provider/model
-/// to decide whether a Party Member's permission request can be approved within the Quest scope
-/// or must be escalated to the human user. Fails closed (`Escalate`) on timeout or parse error.
-pub async fn triage_member_permission(
-    provider: &ProviderConfig,
-    model_override: Option<&str>,
-    target: &ExecTarget,
-    input: &LeaderPermissionTriageInput,
-) -> LeaderPermissionTriageResult {
-    let model = resolve_model_override(provider, model_override);
-    let prompt = build_leader_permission_triage_prompt(input);
-    let raw_res = tokio::time::timeout(
-        Duration::from_secs(45),
-        run_isolated_oneshot(provider, model.as_deref(), target, &prompt),
-    )
-    .await;
-
-    match raw_res {
-        Ok(Ok(raw)) => match parse_leader_triage_output(&raw) {
-            Ok(parsed) => parsed,
-            Err(_) => LeaderPermissionTriageResult {
-                decision: LeaderPermissionTriageDecision::Escalate,
-                reason: match input.language {
-                    Language::Ja => {
-                        "Party Leader の一次判定結果を解析できなかったため確認をお願いします。"
-                            .to_string()
-                    }
-                    Language::En => {
-                        "Escalated because Party Leader triage output could not be parsed."
-                            .to_string()
-                    }
-                },
-            },
-        },
-        Ok(Err(_)) | Err(_) => LeaderPermissionTriageResult {
-            decision: LeaderPermissionTriageDecision::Escalate,
-            reason: match input.language {
-                Language::Ja => {
-                    "Party Leader の一次判定がタイムアウトまたは失敗したため確認をお願いします。"
-                        .to_string()
-                }
-                Language::En => {
-                    "Escalated because Party Leader triage timed out or failed.".to_string()
-                }
-            },
-        },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_leader_triage_output_handles_fenced_json_and_all_decisions() {
-        let approve = parse_leader_triage_output(
-            "```json\n{\"decision\": \"approve\", \"reason\": \"Routine cargo test\"}\n```",
-        )
-        .unwrap();
-        assert_eq!(approve.decision, LeaderPermissionTriageDecision::Approve);
-        assert_eq!(approve.reason, "Routine cargo test");
-
-        let escalate = parse_leader_triage_output(
-            "{\"decision\": \"escalate\", \"reason\": \"Needs user decision before git push\"}",
-        )
-        .unwrap();
-        assert_eq!(escalate.decision, LeaderPermissionTriageDecision::Escalate);
-
-        let deny = parse_leader_triage_output(
-            "{\"decision\": \"deny\", \"reason\": \"Violates no-push constraint\"}",
-        )
-        .unwrap();
-        assert_eq!(deny.decision, LeaderPermissionTriageDecision::Deny);
-
-        assert!(parse_leader_triage_output("not json").is_err());
-    }
-    use same_core::{
-        ConsolidationKind, ConsolidationPlan, ConsolidationProposalDraft, MemoryApprovalStatus,
-        MemoryCategory, MemorySourceKind, MemoryStatus,
-    };
-
-    fn test_storage() -> Arc<Storage> {
-        let dir = std::env::temp_dir().join(format!("same-agent-cons-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("same.db");
-        Arc::new(Storage::open(&db).unwrap())
-    }
-
-    #[tokio::test]
-    async fn consolidate_quest_empty_returns_nothing_to_process_and_enforces_project_scope() {
-        let storage = test_storage();
-        let ws = storage.ensure_default_workspace().unwrap();
-        let p1 = storage.create_project(&ws.id, "P1", "/tmp/p1", "").unwrap();
-        let p2 = storage.create_project(&ws.id, "P2", "/tmp/p2", "").unwrap();
-        let quest = storage.create_quest(&p1.id, "Empty Quest", "").unwrap();
-
-        let provider = same_core::config::default_providers()
-            .into_iter()
-            .next()
-            .unwrap();
-        let target = ExecTarget::Host;
-
-        // Cross-project quest consolidation must fail closed
-        let err = consolidate_quest(
-            storage.clone(),
-            &provider,
-            None,
-            &target,
-            &p2.id,
-            &quest.id,
-            Language::En,
-        )
-        .await;
-        assert!(err.is_err());
-
-        // Empty quest with no goal/report/tasks returns nothing_to_process without invoking provider
-        let outcome = consolidate_quest(
-            storage.clone(),
-            &provider,
-            None,
-            &target,
-            &p1.id,
-            &quest.id,
-            Language::En,
-        )
-        .await
-        .unwrap();
-        assert!(outcome.nothing_to_process);
-        assert_eq!(outcome.quest_id.as_deref(), Some(quest.id.as_str()));
-        assert_eq!(outcome.proposals_created, 0);
-    }
-
-    #[tokio::test]
-    async fn apply_and_record_quest_creates_pending_quest_extracted_proposals_only() {
-        let storage = test_storage();
-        let ws = storage.ensure_default_workspace().unwrap();
-        let p1 = storage.create_project(&ws.id, "P1", "/tmp/p1", "").unwrap();
-        let quest = storage
-            .create_quest(&p1.id, "Runtime Quest", "Build dynamic runtime")
-            .unwrap();
-
-        let plan = ConsolidationPlan {
-            summary: "Extracted runtime architecture decision".to_string(),
-            proposals: vec![ConsolidationProposalDraft {
-                kind: ConsolidationKind::New,
-                category: MemoryCategory::Decision,
-                title: "Event-driven dynamic re-dispatch".to_string(),
-                content: "Leader MCP mutations trigger immediate DAG dispatch without waiting for turn end.".to_string(),
-                tags: vec!["runtime".to_string()],
-                pinned: false,
-                target_memory_id: None,
-                expected_revision: None,
-                duplicate_memory_ids: Vec::new(),
-                rationale: "Reduces latency during multi-member quest execution.".to_string(),
-            }],
-        };
-
-        let report = apply_and_record_quest(
-            storage.clone(),
-            p1.id.clone(),
-            quest.id.clone(),
-            "claude".to_string(),
-            Some("sonnet".to_string()),
-            plan,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(report.created_ids.len(), 1);
-
-        // Must be Proposed / Pending Approval + QuestExtracted (NEVER auto-activated!)
-        let active = storage
-            .list_memories(
-                MemoryScope::Project,
-                Some(&p1.id),
-                Some(MemoryStatus::Active),
-                None,
-                false,
-                50,
-            )
-            .unwrap();
-        assert!(active.is_empty());
-
-        let proposed = storage
-            .list_memories(
-                MemoryScope::Project,
-                Some(&p1.id),
-                Some(MemoryStatus::Proposed),
-                None,
-                false,
-                50,
-            )
-            .unwrap();
-        assert_eq!(proposed.len(), 1);
-        assert_eq!(proposed[0].source_kind, MemorySourceKind::QuestExtracted);
-        assert_eq!(proposed[0].approval_status, MemoryApprovalStatus::Pending);
-        assert_eq!(proposed[0].status, MemoryStatus::Proposed);
     }
 }

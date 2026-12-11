@@ -11,12 +11,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// Context identifying the active scope chain for MCP resolution.
+/// Extension-owned scope and native policy fields for the current session.
 #[derive(Debug, Clone)]
+pub struct ExtensionMcpContext {
+    pub extension_id: String,
+    pub role: NativeMcpRole,
+    pub scope_tier: Option<(McpScope, String)>,
+    pub allow_memory_propose: bool,
+    pub policy_fields: BTreeMap<String, serde_json::Value>,
+}
+
+
+#[derive(Debug, Clone, Default)]
 pub struct McpScopeContext {
+    pub extension: Option<ExtensionMcpContext>,
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
-    pub quest_id: Option<String>,
     pub session_id: Option<String>,
     pub read_only: bool,
     /// Enable SAME Native MCP built-in tools (`memory_*`, etc.).
@@ -26,42 +36,6 @@ pub struct McpScopeContext {
     pub disable_project_memory: bool,
     /// Explicitly permit Personal/Global Memory reads via Native MCP tools.
     pub allow_personal_memory_read: bool,
-    /// Session role for server-side Native MCP authorization.
-    pub native_role: NativeMcpRole,
-    /// Permits Party Leader planning mutations (`quest_*`) even when `read_only`
-    /// is enabled to lock down workspace writes and external MCP mutations before plan approval.
-    pub allow_quest_planning_mutations: bool,
-    /// Server-bound active task ID for `PartyMember` sessions (never AI-supplied).
-    pub task_id: Option<String>,
-    /// Server-bound active attempt ID for `PartyMember` sessions (blocks stale reports).
-    pub attempt_id: Option<String>,
-    /// Permits Read Only `PartyMember` sessions to report progress/completion/blockers
-    /// strictly on their own active task while workspace and external tools stay Read Only.
-    pub allow_task_reporting_in_read_only: bool,
-    /// Whether the `same.quest` Native Extension is enabled.
-    /// When false, `McpScope::Quest` is skipped and all Quest/Party/Task native tools are disabled.
-    pub quest_extension_enabled: bool,
-}
-
-impl Default for McpScopeContext {
-    fn default() -> Self {
-        Self {
-            workspace_id: None,
-            project_id: None,
-            quest_id: None,
-            session_id: None,
-            read_only: false,
-            native_mcp_enabled: false,
-            disable_project_memory: false,
-            allow_personal_memory_read: false,
-            native_role: NativeMcpRole::StandardSession,
-            allow_quest_planning_mutations: false,
-            task_id: None,
-            attempt_id: None,
-            allow_task_reporting_in_read_only: false,
-            quest_extension_enabled: true,
-        }
-    }
 }
 
 /// Complete, immutable policy snapshot stored inside an `McpProfile`.
@@ -133,7 +107,22 @@ pub fn decode_exec_target(raw: Option<&str>) -> same_acp::exec::ExecTarget {
 /// Resolves which MCP servers are active and what permissions apply for `ctx`.
 pub fn resolve_mcp_policy(storage: &Storage, ctx: &McpScopeContext) -> Result<ResolvedMcpPolicy> {
     let (servers, assignments, all_rules) = storage.snapshot_mcp_policy_inputs()?;
-    Ok(resolve_from_parts(&servers, &assignments, &all_rules, ctx))
+    let mut ctx = ctx.clone();
+    if let Some(extension) = &mut ctx.extension {
+        let id = &extension.extension_id;
+        match storage.is_extension_enabled(id) {
+            Ok(true) => {}
+            state => {
+                if let Err(err) = state {
+                    tracing::warn!(extension_id = %id, "Failed to resolve extension state: {err:#}");
+                }
+                extension.scope_tier = None;
+                extension.role = NativeMcpRole::StandardSession;
+                extension.policy_fields.clear();
+            }
+        }
+    }
+    Ok(resolve_from_parts(&servers, &assignments, &all_rules, &ctx))
 }
 
 pub fn resolve_from_parts(
@@ -142,16 +131,15 @@ pub fn resolve_from_parts(
     all_rules: &[McpToolRule],
     ctx: &McpScopeContext,
 ) -> ResolvedMcpPolicy {
+    let extension = ctx.extension.as_ref();
     let scope_chain: Vec<(McpScope, &str)> = [
         ctx.workspace_id
             .as_deref()
             .map(|id| (McpScope::Workspace, id)),
         ctx.project_id.as_deref().map(|id| (McpScope::Project, id)),
-        if ctx.quest_extension_enabled {
-            ctx.quest_id.as_deref().map(|id| (McpScope::Quest, id))
-        } else {
-            None
-        },
+        extension
+            .and_then(|ext| ext.scope_tier.as_ref())
+            .map(|(scope, id)| (*scope, id.as_str())),
         ctx.session_id.as_deref().map(|id| (McpScope::Session, id)),
     ]
     .into_iter()
@@ -162,24 +150,10 @@ pub fn resolve_from_parts(
 
     for server in servers {
         // Check if this server's defining scope applies to `ctx`.
-        let in_scope = match server.scope {
-            McpScope::Global => true,
-            McpScope::Workspace => {
-                server.scope_id.as_deref() == ctx.workspace_id.as_deref()
-                    && ctx.workspace_id.is_some()
-            }
-            McpScope::Project => {
-                server.scope_id.as_deref() == ctx.project_id.as_deref() && ctx.project_id.is_some()
-            }
-            McpScope::Quest => {
-                ctx.quest_extension_enabled
-                    && server.scope_id.as_deref() == ctx.quest_id.as_deref()
-                    && ctx.quest_id.is_some()
-            }
-            McpScope::Session => {
-                server.scope_id.as_deref() == ctx.session_id.as_deref() && ctx.session_id.is_some()
-            }
-        };
+        let in_scope = server.scope == McpScope::Global
+            || scope_chain.iter().any(|(scope, id)| {
+                *scope == server.scope && server.scope_id.as_deref() == Some(*id)
+            });
         if !in_scope {
             continue;
         }
@@ -252,27 +226,11 @@ pub fn resolve_from_parts(
     let native = NativeMcpPolicy {
         enabled: ctx.native_mcp_enabled,
         project_id: ctx.project_id.clone(),
-        quest_id: if ctx.quest_extension_enabled {
-            ctx.quest_id.clone()
-        } else {
-            None
-        },
         session_id: ctx.session_id.clone(),
-        task_id: if ctx.quest_extension_enabled {
-            ctx.task_id.clone()
-        } else {
-            None
-        },
-        attempt_id: if ctx.quest_extension_enabled {
-            ctx.attempt_id.clone()
-        } else {
-            None
-        },
-        role: if ctx.quest_extension_enabled {
-            ctx.native_role
-        } else {
-            NativeMcpRole::StandardSession
-        },
+        role: extension.map(|ext| ext.role.clone()).unwrap_or_default(),
+        extension: extension
+            .map(|ext| ext.policy_fields.clone())
+            .unwrap_or_default(),
         allow_personal_read: ctx.allow_personal_memory_read,
         allow_memory_read: ctx.native_mcp_enabled
             && ((!ctx.disable_project_memory && ctx.project_id.is_some())
@@ -281,15 +239,8 @@ pub fn resolve_from_parts(
             && !ctx.read_only
             && !ctx.disable_project_memory
             && ctx.project_id.is_some()
-            && ctx.native_role != NativeMcpRole::PartyMember,
+            && extension.is_none_or(|ext| ext.allow_memory_propose),
         allow_project_memory: !ctx.disable_project_memory,
-        allow_quest_mutations_in_read_only: ctx.quest_extension_enabled
-            && ctx.allow_quest_planning_mutations
-            && ctx.native_role == NativeMcpRole::PartyLeader,
-        allow_task_reporting_in_read_only: ctx.quest_extension_enabled
-            && ctx.allow_task_reporting_in_read_only
-            && ctx.native_role == NativeMcpRole::PartyMember,
-        quest_extension_enabled: ctx.quest_extension_enabled,
     };
 
     ResolvedMcpPolicy {
@@ -347,72 +298,5 @@ mod tests {
             .is_empty());
     }
 
-    #[test]
-    fn quest_scope_skipped_and_fingerprint_changes_when_quest_extension_disabled() {
-        let global_srv = McpServerConfig::new_stdio("global-gh", "npx", vec!["gh".into()]);
-        let mut quest_srv = McpServerConfig::new_stdio("quest-only", "npx", vec!["q".into()]);
-        quest_srv.scope = McpScope::Quest;
-        quest_srv.scope_id = Some("q1".into());
 
-        // Quest-level override disabling the global server.
-        let quest_disable_global = McpServerAssignment {
-            server_id: global_srv.id.clone(),
-            scope: McpScope::Quest,
-            scope_id: "q1".into(),
-            enabled: Some(false),
-            permission_override: None,
-        };
-
-        let enabled_ctx = McpScopeContext {
-            project_id: Some("p1".into()),
-            quest_id: Some("q1".into()),
-            session_id: Some("s1".into()),
-            native_mcp_enabled: true,
-            native_role: NativeMcpRole::PartyLeader,
-            allow_quest_planning_mutations: true,
-            quest_extension_enabled: true,
-            ..Default::default()
-        };
-        let disabled_ctx = McpScopeContext {
-            quest_extension_enabled: false,
-            ..enabled_ctx.clone()
-        };
-
-        let pol_enabled = resolve_from_parts(
-            &[global_srv.clone(), quest_srv.clone()],
-            std::slice::from_ref(&quest_disable_global),
-            &[],
-            &enabled_ctx,
-        );
-        let pol_disabled = resolve_from_parts(
-            &[global_srv.clone(), quest_srv.clone()],
-            &[quest_disable_global],
-            &[],
-            &disabled_ctx,
-        );
-
-        // When enabled: quest_srv is in scope, and quest override disables global_srv.
-        assert_eq!(pol_enabled.servers.len(), 1);
-        assert_eq!(pol_enabled.servers[0].config.id, quest_srv.id);
-        assert!(pol_enabled.native.quest_extension_enabled);
-        assert!(pol_enabled.native.has_quest_tools());
-
-        // When disabled: McpScope::Quest is skipped (quest_srv excluded, quest override ignored so global_srv stays enabled).
-        assert_eq!(pol_disabled.servers.len(), 1);
-        assert_eq!(pol_disabled.servers[0].config.id, global_srv.id);
-        assert!(!pol_disabled.native.quest_extension_enabled);
-        assert!(!pol_disabled.native.has_quest_tools());
-        assert!(!pol_disabled.native.has_task_tools());
-        // Kernel memory_* permissions remain intact.
-        assert!(pol_disabled.native.allow_memory_read);
-        assert!(pol_disabled.native.allow_memory_propose);
-
-        // Fingerprint must differ even with identical server lists.
-        let only_native_enabled = resolve_from_parts(&[], &[], &[], &enabled_ctx);
-        let only_native_disabled = resolve_from_parts(&[], &[], &[], &disabled_ctx);
-        assert_ne!(
-            only_native_enabled.fingerprint(),
-            only_native_disabled.fingerprint()
-        );
-    }
 }

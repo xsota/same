@@ -1,8 +1,10 @@
-use same_core::{
-    select_dispatchable_tasks, ApprovalMode, LeaderEventKind, PlannedPartyMember, PlannedTask,
-    QuestRunStatus, QuestStatus, QuestTaskStatus, Storage, TaskArtifact, TaskArtifactKind,
-    TaskContextBuilder, TaskFailureKind, TurnFinishOutcome,
+use same_core::{ApprovalMode, Storage};
+use same_ext_quest::{select_dispatchable_tasks, TaskContextBuilder};
+use same_ext_quest::{
+    LeaderEventKind, PlannedPartyMember, PlannedTask, QuestRunStatus, QuestStatus, QuestTaskStatus,
+    TaskArtifact, TaskArtifactKind, TaskFailureKind, TurnFinishOutcome,
 };
+use same_ext_quest::{QuestCrud, QuestRuntimeStore};
 
 fn make_approved_quest(storage: &Storage) -> (String, String, String, String, i64) {
     let ws = storage.create_workspace("WS").unwrap();
@@ -101,7 +103,7 @@ fn make_approved_quest(storage: &Storage) -> (String, String, String, String, i6
 
 #[test]
 fn approved_plan_run_integrity_and_single_active_run() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, _leader, qid, plan_id, rev) = make_approved_quest(&storage);
 
     // Wrong revision rejected
@@ -131,7 +133,7 @@ fn approved_plan_run_integrity_and_single_active_run() {
 
 #[test]
 fn session_finish_without_task_complete_is_blocked_and_failure_after_report_is_failed() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, _leader, qid, plan_id, rev) = make_approved_quest(&storage);
     let (run, _members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, Some("abc1234".into()), 3, 2)
@@ -204,7 +206,7 @@ fn session_finish_without_task_complete_is_blocked_and_failure_after_report_is_f
 
 #[test]
 fn duplicate_claim_and_stale_attempt_reports_are_rejected() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, _leader, qid, plan_id, rev) = make_approved_quest(&storage);
     let (run, _members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, None, 3, 2)
@@ -263,7 +265,7 @@ fn duplicate_claim_and_stale_attempt_reports_are_rejected() {
 
 #[test]
 fn pause_race_with_completion_report_and_resume_flow() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, _leader, qid, plan_id, rev) = make_approved_quest(&storage);
     let (run, _members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, None, 3, 2)
@@ -318,7 +320,7 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
 
     let (pid, leader_id, qid, run_id);
     {
-        let storage = Storage::open(&db_path).unwrap();
+        let storage = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
         let (p, l, q, plan_id, rev) = make_approved_quest(&storage);
         pid = p;
         leader_id = l;
@@ -451,7 +453,7 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
         // Simulate abrupt app exit while t3 is in flight -> reopen and recover!
     }
 
-    let reopened = Storage::open(&db_path).unwrap();
+    let reopened = Storage::open_with(&db_path, same_ext_quest::storage_extensions()).unwrap();
     let recovered = reopened.recover_interrupted_runs_on_startup().unwrap();
     assert_eq!(recovered, 1);
 
@@ -524,7 +526,7 @@ fn worktree_artifact_handoff_reviewer_context_leader_evaluation_and_restart_reco
 
 #[test]
 fn retry_failed_task_respects_budget_and_unblocks_dependents() {
-    let storage = Storage::open_in_memory().unwrap();
+    let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions()).unwrap();
     let (pid, _leader_id, qid, plan_id, rev) = make_approved_quest(&storage);
     let (run, _members, tasks) = storage
         .start_quest_run(&qid, &pid, &plan_id, rev, None, 2, 1)

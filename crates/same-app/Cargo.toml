@@ -31,6 +31,7 @@ gpui-component.workspace = true
 gpui-kit-assets.workspace = true
 notify-rust.workspace = true
 same-core.workspace = true
+same-ext-quest.workspace = true
 same-agent.workspace = true
 same-mcp.workspace = true
 

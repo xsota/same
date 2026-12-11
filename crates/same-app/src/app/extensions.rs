@@ -1,9 +1,10 @@
-//! Settings → Extensions screen, extension disable confirmation dialog, and
-//! `same.quest` enable/disable lifecycle in `same-app`.
+//! Settings → Extensions screen, the extension disable confirmation dialog, and the
+//! generic enable / disable sequence. Extension-specific steps run through the
+//! registration table hooks (`disable_impact` / `prepare_disable` / `after_disable` /
+//! `after_enable`; `same.quest`'s are in `ext::quest::lifecycle`).
 
 use super::{
-    accent_text, settings_card, settings_header, status_amber, status_green, MainView, NoteKind,
-    SameAppView, SettingsSection,
+    accent_text, settings_card, settings_header, status_amber, status_green, NoteKind, SameAppView,
 };
 use crate::i18n::t;
 use gpui::{
@@ -12,33 +13,34 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
-use same_core::{
-    ExtensionEntry, ExtensionKind, ExtensionRegistry, Language, Storage, QUEST_EXTENSION_ID,
-};
+use same_core::{ExtensionEntry, ExtensionKind, ExtensionRegistry, Language, Storage};
+use std::collections::HashMap;
+
+use super::ext;
 
 pub(super) struct ExtensionsUiState {
     pub registry: ExtensionRegistry,
     pub entries: Vec<ExtensionEntry>,
-    pub quest_enabled: bool,
+    /// Cached enabled flag per registered UI extension (see
+    /// [`SameAppView::is_extension_enabled_cached`]).
+    pub enabled: HashMap<String, bool>,
     /// Extension ID awaiting explicit confirmation before disabling.
     pub pending_disable_id: Option<String>,
-    /// Active Quest runs (`Running` / `Pausing`) snapshot for the disable confirmation dialog.
+    /// Active runs snapshot (from the extension's `disable_impact`) for the dialog.
     pub pending_disable_active_runs: usize,
-    /// Active Party Member tasks snapshot for the disable confirmation dialog.
+    /// Active tasks snapshot (from the extension's `disable_impact`) for the dialog.
     pub pending_disable_active_tasks: usize,
 }
 
 impl ExtensionsUiState {
     pub(super) fn new(storage: &Storage) -> Self {
-        let registry = ExtensionRegistry::builtin();
+        let registry = same_ext_quest::extension_registry();
         let entries = registry.list(storage).unwrap_or_default();
-        let quest_enabled = registry
-            .is_enabled(storage, QUEST_EXTENSION_ID)
-            .unwrap_or(true);
+        let enabled = cached_enabled_flags(&registry, storage);
         Self {
             registry,
             entries,
-            quest_enabled,
+            enabled,
             pending_disable_id: None,
             pending_disable_active_runs: 0,
             pending_disable_active_tasks: 0,
@@ -46,13 +48,19 @@ impl ExtensionsUiState {
     }
 }
 
-/// Counts active (`Running` or `Pausing`) Quest runs and in-flight Party Member tasks across all
-/// workspaces and projects so the disable confirmation dialog matches the scope of
-/// [`Storage::pause_all_active_quest_runs_for_disable`].
-pub(super) fn count_active_quest_runs_and_tasks_in_storage(storage: &Storage) -> (usize, usize) {
-    storage
-        .count_active_quest_runs_and_tasks()
-        .unwrap_or((0, 0))
+/// Enabled flag of every registered UI extension. Phase 1 semantics: a read error keeps
+/// the UI shown (`true`); dispatch paths re-check SQLite Fail-Closed.
+fn cached_enabled_flags(registry: &ExtensionRegistry, storage: &Storage) -> HashMap<String, bool> {
+    ext::NATIVE_UI_EXTENSIONS
+        .iter()
+        .map(|e| {
+            let id = e.extension_id();
+            (
+                id.to_string(),
+                registry.is_enabled(storage, id).unwrap_or(true),
+            )
+        })
+        .collect()
 }
 
 fn extension_kind_label(kind: ExtensionKind, lang: Language) -> &'static str {
@@ -62,30 +70,13 @@ fn extension_kind_label(kind: ExtensionKind, lang: Language) -> &'static str {
 }
 
 impl SameAppView {
-    /// Cached fast-path check for whether `same.quest` is currently enabled.
-    pub(super) fn is_quest_enabled(&self) -> bool {
-        self.extensions_ui.quest_enabled
-    }
-
-    /// Authoritative SQLite check for whether `same.quest` is enabled for prompt/MCP dispatch.
-    /// Fail-Closed: returns `false` on storage error so Quest tools/dispatch are never exposed
-    /// when extension state cannot be confirmed.
-    pub(super) fn quest_extension_enabled_from_storage(&self) -> bool {
-        self.storage
-            .is_extension_enabled(QUEST_EXTENSION_ID)
-            .unwrap_or(false)
-    }
-
     /// Reloads extension entries and cached enabled flags from SQLite.
     pub(super) fn refresh_extensions_state(&mut self) {
         if let Ok(entries) = self.extensions_ui.registry.list(&self.storage) {
             self.extensions_ui.entries = entries;
         }
-        self.extensions_ui.quest_enabled = self
-            .extensions_ui
-            .registry
-            .is_enabled(&self.storage, QUEST_EXTENSION_ID)
-            .unwrap_or(true);
+        self.extensions_ui.enabled =
+            cached_enabled_flags(&self.extensions_ui.registry, &self.storage);
     }
 
     /// Initiates enabling or disabling an extension. Disabling ALWAYS opens an explicit
@@ -102,11 +93,9 @@ impl SameAppView {
             return;
         }
 
-        let (active_runs, active_tasks) = if extension_id == QUEST_EXTENSION_ID {
-            count_active_quest_runs_and_tasks_in_storage(&self.storage)
-        } else {
-            (0, 0)
-        };
+        let (active_runs, active_tasks) = ext::registered(extension_id)
+            .map(|e| e.disable_impact(self))
+            .unwrap_or((0, 0));
         self.extensions_ui.pending_disable_id = Some(extension_id.to_string());
         self.extensions_ui.pending_disable_active_runs = active_runs;
         self.extensions_ui.pending_disable_active_tasks = active_tasks;
@@ -134,101 +123,30 @@ impl SameAppView {
         };
         self.extensions_ui.pending_disable_active_runs = 0;
         self.extensions_ui.pending_disable_active_tasks = 0;
-        let lang = self.config.language;
 
-        if extension_id == QUEST_EXTENSION_ID {
-            let pause_report = match self.storage.pause_all_active_quest_runs_for_disable() {
-                Ok(report) => report,
-                Err(err) => {
-                    self.note(
-                        NoteKind::Error,
-                        match lang {
-                            Language::Ja => format!(
-                                "実行中のクエストを一時停止できなかったため無効化を中止しました: {err:#}"
-                            ),
-                            Language::En => format!(
-                                "Aborted disabling Quest because active runs could not be paused: {err:#}"
-                            ),
-                        },
-                    );
-                    return;
-                }
-            };
-
-            if !pause_report.session_ids_to_cancel.is_empty() {
-                self.cancel_sessions_with_retry(pause_report.session_ids_to_cancel.clone(), cx);
-            }
-
-            // Clear in-memory Quest queues BEFORE persisting `enabled = false`.
-            self.quest_ui.triaging_permissions.clear();
-            self.quest_ui.triaging_permission_keys.clear();
-            self.quest_ui.escalated_permission_keys.clear();
-            self.quest_ui.cached_member_permissions.clear();
-            self.quest_ui.deferred_dispatch_runs.clear();
-            self.quest_ui.deferred_retry_scheduled = false;
-            self.quest_ui.in_flight_leader_events.clear();
-            self.quest_ui.in_flight_member_instructions.clear();
-            self.quest_ui.paused_instruction_members.clear();
-            self.quest_ui.pending_leader_instructions.clear();
-            self.quest_ui.quota_pause_guidance.clear();
-            self.quest_ui.startup_recovery_report = None;
-            self.quest_ui.pending_confirm = None;
-            self.quest_ui.answering_question_id = None;
-            self.quest_ui.inbox_open = false;
-            self.pending_quest_delete = None;
-            self.show_new_quest_form = false;
-
-            if let Err(err) = self.extensions_ui.registry.set_enabled(
-                &self.storage,
-                Some(&self.events),
-                &extension_id,
-                false,
-            ) {
-                self.note(NoteKind::Error, format!("{err:#}"));
-                return;
-            }
-            self.refresh_extensions_state();
-
-            // UI Shell fallback: leave QuestBoard, dismiss overlays, clear filters and digests.
-            self.quest_board_ui.dismiss_active_overlay();
-            if self.active_view == MainView::QuestBoard {
-                self.close_quest_board(window, cx);
-            }
-            self.selected_quest_filter = None;
-            self.quest_digests.clear();
-            self.reload_archived_items();
-
-            let msg = if pause_report.paused_runs_count > 0 {
-                match lang {
-                    Language::Ja => format!(
-                        "クエスト拡張を無効化しました（実行中 {} 件を安全に一時停止しました。データや worktree は保持されています）",
-                        pause_report.paused_runs_count
-                    ),
-                    Language::En => format!(
-                        "Quest extension disabled ({} active run(s) safely paused; all data and worktrees are preserved)",
-                        pause_report.paused_runs_count
-                    ),
-                }
-            } else {
-                t(
-                    lang,
-                    "クエスト拡張を無効化しました（既存データ・履歴・worktree は保持されています）",
-                    "Quest extension disabled (existing data, history, and worktrees are preserved)",
-                )
-                .to_string()
-            };
-            self.note(NoteKind::Info, msg);
-        } else {
-            if let Err(err) = self.extensions_ui.registry.set_enabled(
-                &self.storage,
-                Some(&self.events),
-                &extension_id,
-                false,
-            ) {
-                self.note(NoteKind::Error, format!("{err:#}"));
-                return;
-            }
-            self.refresh_extensions_state();
+        let owner = ext::registered(&extension_id);
+        let prepared = match owner {
+            Some(e) => match e.prepare_disable(self, cx) {
+                Some(prepared) => Some(prepared),
+                None => return,
+            },
+            None => None,
+        };
+        if let Err(err) = self.extensions_ui.registry.set_enabled(
+            &self.storage,
+            Some(&self.events),
+            &extension_id,
+            false,
+        ) {
+            self.note(NoteKind::Error, format!("{err:#}"));
+            return;
+        }
+        self.refresh_extensions_state();
+        if let Some(e) = owner {
+            e.after_disable(self, window, cx);
+        }
+        if let Some(prepared) = prepared {
+            self.note(NoteKind::Info, prepared.note);
         }
     }
 
@@ -240,7 +158,6 @@ impl SameAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        let lang = self.config.language;
         if let Err(err) = self.extensions_ui.registry.set_enabled(
             &self.storage,
             Some(&self.events),
@@ -252,38 +169,8 @@ impl SameAppView {
         }
         self.refresh_extensions_state();
 
-        if extension_id == QUEST_EXTENSION_ID {
-            self.refresh_quest_digests();
-            self.refresh_active_quest_state();
-            self.reload_archived_items();
-
-            let paused_count = self
-                .storage
-                .list_recoverable_runs(None)
-                .map(|runs| runs.len())
-                .unwrap_or(0);
-            if paused_count > 0 {
-                self.note(
-                    NoteKind::Info,
-                    match lang {
-                        Language::Ja => format!(
-                            "クエスト拡張を有効化しました。一時停止中のクエスト実行が {paused_count} 件あります（自動再開はされません）。"
-                        ),
-                        Language::En => format!(
-                            "Quest extension enabled. {paused_count} paused Quest run(s) are available for manual resume."
-                        ),
-                    },
-                );
-            } else {
-                self.note(
-                    NoteKind::Success,
-                    t(
-                        lang,
-                        "クエスト拡張を有効化しました",
-                        "Quest extension enabled",
-                    ),
-                );
-            }
+        if let Some(e) = ext::registered(extension_id) {
+            e.after_enable(self);
         }
     }
 
@@ -625,246 +512,5 @@ impl SameAppView {
                 )
                 .into_any_element(),
         )
-    }
-
-    /// Non-blocking notice banner shown in Chat when `same.quest` is disabled and the
-    /// user views a session linked to a Quest (`sessions.quest_id IS NOT NULL`).
-    pub(super) fn render_disabled_quest_session_banner(
-        &self,
-        session: &same_core::Session,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.is_quest_enabled() || session.quest_id.is_none() {
-            return None;
-        }
-        let theme = cx.theme().clone();
-        let lang = self.config.language;
-        Some(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_4()
-                .py_1p5()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.muted.opacity(0.6))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(t(
-                            lang,
-                            "このセッションは無効化中の same.quest に紐付いています（Quest ツール・連携は無効ですが通常チャットとして継続できます）",
-                            "This session is linked to disabled extension same.quest (Quest tools and orchestration are disabled; normal chat continues)",
-                        )),
-                )
-                .child(
-                    Button::new("open-ext-settings-from-banner")
-                        .xsmall()
-                        .ghost()
-                        .label(t(lang, "拡張機能設定", "Extensions"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings(SettingsSection::Extensions);
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use same_core::{ApprovalMode, PlannedPartyMember, PlannedTask};
-
-    #[test]
-    fn count_active_quest_runs_and_tasks_counts_running_and_pausing_only() {
-        let storage = Storage::open_in_memory().unwrap();
-        let ws = storage.create_workspace("WS").unwrap();
-        let proj = storage
-            .create_project(&ws.id, "Proj", "/tmp/p1", "")
-            .unwrap();
-        let leader = storage
-            .create_session(&proj.id, None, "Leader", "claude", None)
-            .unwrap();
-        let quest = storage
-            .create_quest_clarifying(&proj.id, "Q1", "G1", "")
-            .unwrap();
-        storage
-            .set_quest_leader_session(&quest.id, &proj.id, &leader.id)
-            .unwrap();
-
-        let members = vec![PlannedPartyMember {
-            id: "dev".into(),
-            name: "Dev".into(),
-            role: "developer".into(),
-            description: "Dev".into(),
-            provider_id: Some("claude".into()),
-            model: None,
-            skills: vec![],
-            approval_mode: Some(ApprovalMode::Ask),
-            constraints: vec![],
-        }];
-        let tasks = vec![
-            PlannedTask {
-                id: "pt1".into(),
-                title: "Task 1".into(),
-                description: "desc".into(),
-                assigned_member_id: "dev".into(),
-                depends_on: vec![],
-                can_run_parallel: false,
-                acceptance_criteria: vec![],
-            },
-            PlannedTask {
-                id: "pt2".into(),
-                title: "Task 2".into(),
-                description: "desc".into(),
-                assigned_member_id: "dev".into(),
-                depends_on: vec!["pt1".into()],
-                can_run_parallel: false,
-                acceptance_criteria: vec![],
-            },
-        ];
-        let plan = storage
-            .propose_quest_plan(
-                &quest.id,
-                &proj.id,
-                Some(&leader.id),
-                "Plan".into(),
-                members,
-                tasks,
-            )
-            .unwrap();
-        storage
-            .approve_quest_plan(&quest.id, &proj.id, &plan.id, plan.revision, None)
-            .unwrap();
-
-        let (run, _members, run_tasks) = storage
-            .start_quest_run(&quest.id, &proj.id, &plan.id, plan.revision, None, 2, 2)
-            .unwrap();
-        let member_session = storage
-            .create_session(&proj.id, Some(&quest.id), "Dev Session", "claude", None)
-            .unwrap();
-        storage
-            .claim_task_attempt(
-                &run.id,
-                &run_tasks[0].id,
-                &member_session.id,
-                None,
-                None,
-                false,
-            )
-            .unwrap();
-
-        assert_eq!(
-            count_active_quest_runs_and_tasks_in_storage(&storage),
-            (1, 1)
-        );
-
-        let report = storage.pause_all_active_quest_runs_for_disable().unwrap();
-        assert_eq!(report.paused_runs_count, 1);
-        assert_eq!(
-            count_active_quest_runs_and_tasks_in_storage(&storage),
-            (0, 0)
-        );
-    }
-
-    #[test]
-    fn count_active_quest_runs_and_tasks_spans_all_workspaces() {
-        let storage = Storage::open_in_memory().unwrap();
-        let ws1 = storage.create_workspace("WS-1").unwrap();
-        let ws2 = storage.create_workspace("WS-2").unwrap();
-        let proj1 = storage
-            .create_project(&ws1.id, "Proj-1", "/tmp/ws1-p1", "")
-            .unwrap();
-        let proj2 = storage
-            .create_project(&ws2.id, "Proj-2", "/tmp/ws2-p2", "")
-            .unwrap();
-
-        let make_active_run = |proj_id: &str, quest_title: &str| {
-            let leader = storage
-                .create_session(proj_id, None, "Leader", "claude", None)
-                .unwrap();
-            let quest = storage
-                .create_quest_clarifying(proj_id, quest_title, "Goal", "")
-                .unwrap();
-            storage
-                .set_quest_leader_session(&quest.id, proj_id, &leader.id)
-                .unwrap();
-            let members = vec![PlannedPartyMember {
-                id: "dev".into(),
-                name: "Dev".into(),
-                role: "developer".into(),
-                description: "Dev".into(),
-                provider_id: Some("claude".into()),
-                model: None,
-                skills: vec![],
-                approval_mode: Some(ApprovalMode::Ask),
-                constraints: vec![],
-            }];
-            let tasks = vec![PlannedTask {
-                id: "pt1".into(),
-                title: "Task 1".into(),
-                description: "desc".into(),
-                assigned_member_id: "dev".into(),
-                depends_on: vec![],
-                can_run_parallel: false,
-                acceptance_criteria: vec![],
-            }];
-            let plan = storage
-                .propose_quest_plan(
-                    &quest.id,
-                    proj_id,
-                    Some(&leader.id),
-                    "Plan".into(),
-                    members,
-                    tasks,
-                )
-                .unwrap();
-            storage
-                .approve_quest_plan(&quest.id, proj_id, &plan.id, plan.revision, None)
-                .unwrap();
-            let (run, _members, run_tasks) = storage
-                .start_quest_run(&quest.id, proj_id, &plan.id, plan.revision, None, 2, 2)
-                .unwrap();
-            let member_session = storage
-                .create_session(proj_id, Some(&quest.id), "Dev Session", "claude", None)
-                .unwrap();
-            storage
-                .claim_task_attempt(
-                    &run.id,
-                    &run_tasks[0].id,
-                    &member_session.id,
-                    None,
-                    None,
-                    false,
-                )
-                .unwrap();
-            run
-        };
-
-        let _run1 = make_active_run(&proj1.id, "Q-WS1");
-        let run2 = make_active_run(&proj2.id, "Q-WS2");
-        let (pausing_run2, _) = storage
-            .request_pause_quest_run(&run2.id, &proj2.id)
-            .unwrap();
-        assert_eq!(pausing_run2.status, same_core::QuestRunStatus::Pausing);
-
-        assert_eq!(
-            count_active_quest_runs_and_tasks_in_storage(&storage),
-            (2, 2)
-        );
-
-        let report = storage.pause_all_active_quest_runs_for_disable().unwrap();
-        assert_eq!(report.paused_runs_count, 2);
-        assert_eq!(report.interrupted_tasks_count, 2);
-        assert_eq!(
-            count_active_quest_runs_and_tasks_in_storage(&storage),
-            (0, 0)
-        );
     }
 }

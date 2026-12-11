@@ -184,33 +184,6 @@ pub enum SameEvent {
         memory_id: String,
         project_id: Option<String>,
     },
-    QuestUpdated {
-        quest_id: String,
-        project_id: String,
-    },
-    QuestPlanProposed {
-        quest_id: String,
-        plan_id: String,
-        revision: i64,
-    },
-    QuestPlanApproved {
-        quest_id: String,
-        plan_id: String,
-        revision: i64,
-    },
-    QuestQuestionAdded {
-        quest_id: String,
-        question_id: String,
-    },
-    QuestRunUpdated {
-        quest_id: String,
-        run_id: String,
-    },
-    QuestTaskUpdated {
-        quest_id: String,
-        run_id: String,
-        task_id: String,
-    },
     ExtensionStateChanged {
         extension_id: String,
         enabled: bool,

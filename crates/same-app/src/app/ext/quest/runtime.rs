@@ -1,4 +1,5 @@
-use super::{parallel, LiveDraft, NoteKind, SameAppView, UiAsyncMsg};
+use super::QuestAsyncMsg;
+use crate::app::{parallel, LiveDraft, MainView, NoteKind, SameAppView};
 use crate::i18n::t;
 use chrono::Utc;
 use gpui::Context;
@@ -6,11 +7,15 @@ use same_agent::PromptRequest;
 use same_core::{
     create_worktree, current_branch, current_head_commit, default_worktree_path,
     has_uncommitted_changes, is_git_repo, list_worktrees, paths::simplify_path, repo_root,
-    select_dispatchable_tasks, unique_worktree_branch, AgentRun, AgentRunStatus, ApprovalMode,
-    Language, LeaderEventPromptBuilder, MemberInstruction, Message, MessageRole,
-    PartyMemberModelOverride, PartyMemberRuntime, QuestCompletionReportInput, QuestRun,
-    QuestRunStatus, QuestTaskStatus, SessionWorkdir, StartupRecoveryReport, TaskContextBuilder,
-    TaskFailureKind, TurnFinishOutcome, WorkdirMode,
+    unique_worktree_branch, AgentRun, AgentRunStatus, ApprovalMode, Language, Message, MessageRole,
+    SessionWorkdir, WorkdirMode,
+};
+use same_ext_quest::{agent::consolidate_quest, QuestCrud, QuestRuntimeStore};
+use same_ext_quest::{select_dispatchable_tasks, LeaderEventPromptBuilder, TaskContextBuilder};
+use same_ext_quest::{
+    MemberInstruction, PartyMemberModelOverride, PartyMemberRuntime, QuestCompletionReportInput,
+    QuestRun, QuestRunStatus, QuestTaskStatus, StartupRecoveryReport, TaskFailureKind,
+    TurnFinishOutcome,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +24,7 @@ use uuid::Uuid;
 
 /// Summary of a Party Member's isolated Git worktree changes for user review prior to merge.
 #[derive(Debug, Clone)]
-pub(super) struct MemberWorktreeSummary {
+pub(in crate::app) struct MemberWorktreeSummary {
     pub path: PathBuf,
     pub branch: String,
     pub is_dirty: bool,
@@ -29,7 +34,7 @@ pub(super) struct MemberWorktreeSummary {
 
 /// Returns `true` if a completed MCP tool call mutates Quest/Plan/Task/Party state and
 /// should immediately refresh active Quest & Quest Board UI caches.
-pub(super) fn is_quest_live_refresh_tool(title: &str) -> bool {
+pub(in crate::app) fn is_quest_live_refresh_tool(title: &str) -> bool {
     title.contains("quest_update_objective")
         || title.contains("quest_propose_plan")
         || title.contains("quest_request_input")
@@ -46,7 +51,7 @@ pub(super) fn is_quest_live_refresh_tool(title: &str) -> bool {
 
 /// Returns `true` if a completed Party Leader MCP tool call can introduce newly dispatchable
 /// tasks or queued member instructions that should be re-dispatched in real time.
-pub(super) fn is_dynamic_runtime_dispatch_tool(title: &str) -> bool {
+pub(in crate::app) fn is_dynamic_runtime_dispatch_tool(title: &str) -> bool {
     title.contains("task_create")
         || title.contains("task_update")
         || title.contains("task_cancel")
@@ -54,7 +59,7 @@ pub(super) fn is_dynamic_runtime_dispatch_tool(title: &str) -> bool {
 }
 
 /// Formats localized recovery guidance when a provider quota/rate-limit failure pauses a Quest run.
-pub(super) fn format_quota_recovery_guidance(
+pub(in crate::app) fn format_quota_recovery_guidance(
     lang: Language,
     planned_task_id: &str,
     member_name: &str,
@@ -78,7 +83,7 @@ pub(super) fn format_quota_recovery_guidance(
 
 /// Inspects a Party Member's isolated Git worktree (dirty status, commits ahead of `base_ref`,
 /// and concise `git diff --stat`) for user review before explicit merge confirmation.
-pub(super) fn inspect_member_worktree_summary(
+pub(in crate::app) fn inspect_member_worktree_summary(
     member: &PartyMemberRuntime,
     base_ref: Option<&str>,
 ) -> Option<MemberWorktreeSummary> {
@@ -135,9 +140,9 @@ pub(super) fn inspect_member_worktree_summary(
 
 impl SameAppView {
     /// Resolves the project scope currently viewed by the user (honoring Quest Board's
-    /// independent project selector when in `MainView::QuestBoard`).
-    pub(super) fn active_quest_scope_project_id(&self) -> Option<String> {
-        if self.active_view == super::MainView::QuestBoard {
+    /// independent project selector when in `MainView::Extension(super::BOARD_VIEW)`).
+    pub(in crate::app) fn active_quest_scope_project_id(&self) -> Option<String> {
+        if self.active_view == MainView::Extension(super::BOARD_VIEW) {
             self.quest_board_ui
                 .viewing_project_id
                 .clone()
@@ -149,7 +154,10 @@ impl SameAppView {
 
     /// Applies the startup crash-recovery report returned by `recover_interrupted_runs_detailed()`,
     /// logging details and surfacing a clear localized recovery notice without auto-restarting tasks.
-    pub(super) fn apply_startup_recovery_report(&mut self, report: Option<StartupRecoveryReport>) {
+    pub(in crate::app) fn apply_startup_recovery_report(
+        &mut self,
+        report: Option<StartupRecoveryReport>,
+    ) {
         let Some(report) = report else {
             return;
         };
@@ -189,13 +197,13 @@ impl SameAppView {
         self.quest_ui.startup_recovery_report = Some(report);
     }
 
-    pub(super) fn dismiss_startup_recovery_report(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn dismiss_startup_recovery_report(&mut self, cx: &mut Context<Self>) {
         self.quest_ui.startup_recovery_report = None;
         cx.notify();
     }
 
     #[allow(dead_code)]
-    pub(super) fn list_recoverable_runs_for_active_project(&self) -> Vec<QuestRun> {
+    pub(in crate::app) fn list_recoverable_runs_for_active_project(&self) -> Vec<QuestRun> {
         let pid = self.active_quest_scope_project_id();
         self.storage
             .list_recoverable_runs(pid.as_deref())
@@ -203,7 +211,7 @@ impl SameAppView {
     }
 
     /// Explicitly starts execution of an `Approved` Quest from its approved immutable plan.
-    pub(super) fn start_quest_execution(&mut self, quest_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn start_quest_execution(&mut self, quest_id: &str, cx: &mut Context<Self>) {
         let lang = self.config.language;
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
@@ -287,7 +295,7 @@ impl SameAppView {
     /// Requests pausing an active `Running` Quest run. Enters `Pausing` immediately to stop
     /// new task dispatches and cancels any in-flight member turns; `Paused` is finalized once
     /// all member turns confirm termination.
-    pub(super) fn pause_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn pause_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let lang = self.config.language;
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
@@ -327,7 +335,7 @@ impl SameAppView {
     /// Explicitly cancels an active/paused/awaiting Quest run (`Running`, `Pausing`, `Paused`,
     /// or `AwaitingCompletion`), cancelling all in-flight member sessions and stopping future
     /// dispatches. Never auto-restarts or destroys worktrees.
-    pub(super) fn cancel_quest_run_execution(
+    pub(in crate::app) fn cancel_quest_run_execution(
         &mut self,
         run_id: &str,
         reason: Option<&str>,
@@ -425,7 +433,7 @@ impl SameAppView {
 
     /// Resumes a `Paused` Quest run on its approved plan, carrying over existing workdirs
     /// and member sessions.
-    pub(super) fn resume_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn resume_quest_execution(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let lang = self.config.language;
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
@@ -469,14 +477,18 @@ impl SameAppView {
     /// upon user confirmation, then asynchronously extracts `QuestExtracted` Project Memory
     /// proposals (strictly Pending / Proposed for explicit user approval).
     #[allow(dead_code)]
-    pub(super) fn complete_quest_execution(&mut self, quest_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn complete_quest_execution(
+        &mut self,
+        quest_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.complete_quest_execution_with_report(quest_id, None, true, cx);
     }
 
     /// Explicitly completes an `AwaitingCompletion` Quest with an optional user-edited
     /// structured [`QuestCompletionReportInput`] and optionally launches async `QuestExtracted`
     /// Project Memory consolidation.
-    pub(super) fn complete_quest_execution_with_report(
+    pub(in crate::app) fn complete_quest_execution_with_report(
         &mut self,
         quest_id: &str,
         final_report: Option<QuestCompletionReportInput>,
@@ -537,7 +549,7 @@ impl SameAppView {
     /// using `same-agent`'s isolated, read-only, tool-free consolidation runner.
     /// All generated candidates are persisted strictly as `Pending` / `Proposed` for explicit
     /// user approval. Returns `true` if the async job was spawned.
-    pub(super) fn start_quest_memory_consolidation(
+    pub(in crate::app) fn start_quest_memory_consolidation(
         &mut self,
         project_id: String,
         quest_id: String,
@@ -591,7 +603,7 @@ impl SameAppView {
 
         self.rt.spawn(async move {
             let target = same_agent::exec::resolve_target(exec, &project_workdir).await;
-            let result = same_agent::consolidate_quest(
+            let result = consolidate_quest(
                 storage,
                 &provider,
                 model.as_deref(),
@@ -602,12 +614,15 @@ impl SameAppView {
             )
             .await
             .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiAsyncMsg::QuestMemoryConsolidationCompleted {
-                quest_id,
-                quest_title,
-                project_id,
-                result,
-            });
+            let _ = tx.send(
+                QuestAsyncMsg::MemoryConsolidationCompleted {
+                    quest_id,
+                    quest_title,
+                    project_id,
+                    result,
+                }
+                .into_ui_msg(),
+            );
         });
 
         if !auto_triggered {
@@ -625,7 +640,7 @@ impl SameAppView {
     }
 
     /// Handles completion of asynchronous `QuestExtracted` Project Memory consolidation.
-    pub(super) fn on_quest_memory_consolidation_completed(
+    pub(in crate::app) fn on_quest_memory_consolidation_completed(
         &mut self,
         quest_id: String,
         quest_title: String,
@@ -690,7 +705,11 @@ impl SameAppView {
     /// re-evaluating downstream dependency blockers and dispatching if the run is `Running`.
     /// For tasks that failed due to `QuotaExhausted`, delegates to quota-recovery so the
     /// quota-failed attempt does not consume retry budget and a paused run can resume cleanly.
-    pub(super) fn retry_quest_task_execution(&mut self, task_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn retry_quest_task_execution(
+        &mut self,
+        task_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.config.language;
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
@@ -737,7 +756,7 @@ impl SameAppView {
     /// Cancels a single non-terminal Quest task in the active/paused run, stopping its
     /// bound member session if currently running, re-evaluating downstream DAG dependencies,
     /// and notifying the Party Leader.
-    pub(super) fn cancel_quest_task_execution(
+    pub(in crate::app) fn cancel_quest_task_execution(
         &mut self,
         task_id: &str,
         reason: Option<&str>,
@@ -789,7 +808,7 @@ impl SameAppView {
     /// Pauses an active `Running` Quest run so a pending `Proposed` plan / member-addition
     /// proposal can be safely approved. If no member turns are currently in flight and the
     /// run pauses immediately, approves the proposed plan in one step.
-    pub(super) fn pause_and_approve_quest_plan(
+    pub(in crate::app) fn pause_and_approve_quest_plan(
         &mut self,
         quest_id: &str,
         run_id: &str,
@@ -840,7 +859,7 @@ impl SameAppView {
 
     /// Explicitly rejects a pending `Proposed` plan revision (including mid-run new member or
     /// permission change proposals), keeping any existing approved plan and party intact.
-    pub(super) fn reject_quest_plan_proposal(
+    pub(in crate::app) fn reject_quest_plan_proposal(
         &mut self,
         quest_id: &str,
         plan_id: &str,
@@ -880,7 +899,7 @@ impl SameAppView {
     /// reassigning it to another already-approved member and/or overriding the target
     /// member's provider/model (strictly preserving approved permissions), and optionally
     /// resuming the run if it was paused on quota exhaustion.
-    pub(super) fn recover_quota_exceeded_task_execution(
+    pub(in crate::app) fn recover_quota_exceeded_task_execution(
         &mut self,
         task_id: &str,
         new_member_id: Option<&str>,
@@ -958,7 +977,7 @@ impl SameAppView {
 
     /// Overrides the provider and/or model of an existing approved [`PartyMemberRuntime`]
     /// without altering its approved role, skills, constraints, or permission mode.
-    pub(super) fn override_quest_member_model(
+    pub(in crate::app) fn override_quest_member_model(
         &mut self,
         run_id: &str,
         member_id: &str,
@@ -1046,7 +1065,7 @@ impl SameAppView {
     /// Queues an additional user instruction for an approved Party Member during a run
     /// (also recording a `LeaderEventKind::AdditionalInstruction` event so the Leader stays
     /// aligned) and immediately dispatches it if the run is `Running` and the member is idle.
-    pub(super) fn send_additional_instruction_to_member(
+    pub(in crate::app) fn send_additional_instruction_to_member(
         &mut self,
         run_id: &str,
         member_id: &str,
@@ -1121,7 +1140,7 @@ impl SameAppView {
     /// Sends an additional user instruction directly to the Quest's Party Leader.
     /// If the Leader is currently busy, durably queues the instruction in memory for automatic
     /// non-overlapping delivery as soon as the Leader's current turn finishes.
-    pub(super) fn send_additional_instruction_to_leader(
+    pub(in crate::app) fn send_additional_instruction_to_leader(
         &mut self,
         quest_id: &str,
         content: &str,
@@ -1209,7 +1228,7 @@ impl SameAppView {
     /// Requests explicit user confirmation to merge a Party Member's isolated Git worktree
     /// branch into the project's main checkout, reusing SAME's safe worktree confirmation flow.
     /// Never auto-merges without explicit user confirmation.
-    pub(super) fn request_merge_member_worktree(
+    pub(in crate::app) fn request_merge_member_worktree(
         &mut self,
         run_id: &str,
         member_id: &str,
@@ -1366,7 +1385,10 @@ impl SameAppView {
     }
 
     /// Reveals a Party Member's worktree directory in the OS file manager for inspection.
-    pub(super) fn open_member_worktree_in_file_manager(&mut self, member: &PartyMemberRuntime) {
+    pub(in crate::app) fn open_member_worktree_in_file_manager(
+        &mut self,
+        member: &PartyMemberRuntime,
+    ) {
         let lang = self.config.language;
         let Some(wd) = member.workdir_path.as_deref() else {
             return;
@@ -1390,7 +1412,7 @@ impl SameAppView {
     /// (`task_create`, `task_update`, `task_cancel`, `party_send_message`), immediately
     /// dispatching newly ready tasks and pending member instructions without waiting for the
     /// Leader's turn to finish.
-    pub(super) fn on_leader_dynamic_runtime_tool_completed(
+    pub(in crate::app) fn on_leader_dynamic_runtime_tool_completed(
         &mut self,
         session_id: &str,
         tool_title: &str,
@@ -1425,7 +1447,11 @@ impl SameAppView {
     /// Evaluates the DAG scheduler for `run_id` and dispatches all eligible `Ready` tasks
     /// up to concurrency and parallelism constraints. Also injects any pending durable
     /// [`MemberInstruction`]s into the dispatched task prompt.
-    pub(super) fn dispatch_ready_quest_tasks(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn dispatch_ready_quest_tasks(
+        &mut self,
+        run_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let quest_enabled = self.quest_extension_enabled_from_storage();
         if !self.is_quest_enabled() || !quest_enabled {
             return;
@@ -1842,18 +1868,22 @@ impl SameAppView {
                     explicit_skills: explicit_skill_pairs,
                 }),
                 mcp_context: Some(same_agent::PromptMcpContext {
+                    extension: Some(same_ext_quest::mcp::quest_mcp_context(
+                        same_ext_quest::mcp::PARTY_MEMBER,
+                        Some(quest.id.clone()),
+                        Some(claimed_task.id.clone()),
+                        Some(attempt.id.clone()),
+                        false,
+                        false,
+                        quest_enabled,
+                    )),
                     storage: self.storage.clone(),
                     db_path: self.paths.db_file.clone(),
                     workspace_id: Some(project.workspace_id.clone()),
                     project_id: Some(project.id.clone()),
-                    quest_id: Some(quest.id.clone()),
                     native_mcp_enabled: true,
-                    native_role: same_mcp::NativeMcpRole::PartyMember,
                     allow_project_memory: proj_mem_enabled,
                     allow_personal_memory_read: global_mem_enabled,
-                    task_id: Some(claimed_task.id.clone()),
-                    attempt_id: Some(attempt.id.clone()),
-                    quest_extension_enabled: quest_enabled,
                 }),
             });
 
@@ -1922,7 +1952,7 @@ impl SameAppView {
     /// Delivers queued [`MemberInstruction`]s to idle Party Members who already have an active
     /// member session and have no `Ready` or in-flight task waiting to absorb the instruction.
     /// Never overlaps turns and strictly preserves each member's approved permission mode.
-    pub(super) fn deliver_pending_member_instructions(
+    pub(in crate::app) fn deliver_pending_member_instructions(
         &mut self,
         run_id: &str,
         cx: &mut Context<Self>,
@@ -2174,18 +2204,22 @@ impl SameAppView {
                     explicit_skills: explicit_skill_pairs,
                 }),
                 mcp_context: Some(same_agent::PromptMcpContext {
+                    extension: Some(same_ext_quest::mcp::quest_mcp_context(
+                        same_ext_quest::mcp::PARTY_MEMBER,
+                        Some(quest.id.clone()),
+                        None,
+                        None,
+                        false,
+                        false,
+                        quest_enabled,
+                    )),
                     storage: self.storage.clone(),
                     db_path: self.paths.db_file.clone(),
                     workspace_id: Some(project.workspace_id.clone()),
                     project_id: Some(project.id.clone()),
-                    quest_id: Some(quest.id.clone()),
                     native_mcp_enabled: true,
-                    native_role: same_mcp::NativeMcpRole::PartyMember,
                     allow_project_memory: proj_mem_enabled,
                     allow_personal_memory_read: global_mem_enabled,
-                    task_id: None,
-                    attempt_id: None,
-                    quest_extension_enabled: quest_enabled,
                 }),
             });
 
@@ -2230,7 +2264,7 @@ impl SameAppView {
     /// - If `session_id` is a Party Leader session, acknowledges delivered events on `Succeeded`,
     ///   drains any queued user Leader instructions or pending runtime events, and dispatches
     ///   any newly ready tasks / member instructions.
-    pub(super) fn on_quest_runtime_session_finished(
+    pub(in crate::app) fn on_quest_runtime_session_finished(
         &mut self,
         session_id: &str,
         outcome: TurnFinishOutcome,
@@ -2529,11 +2563,11 @@ impl SameAppView {
     /// 1. If the member is approved for `FullAccess` (and not ReadOnly), auto-approves
     ///    immediately so the member can work freely like a normal FullAccess session.
     /// 2. Otherwise, routes the request to the Quest's Party Leader for lightweight first-line
-    ///    triage (`same_agent::triage_member_permission`), escalating to the user only when
+    ///    triage (`same_ext_quest::agent::triage_member_permission`), escalating to the user only when
     ///    human judgment is genuinely needed.
     ///
     /// Returns `true` if handled/triaged here (caller should NOT immediately prompt the user).
-    pub(super) fn try_handle_quest_member_permission(
+    pub(in crate::app) fn try_handle_quest_member_permission(
         &mut self,
         request: &same_core::PermissionRequest,
         cx: &mut Context<Self>,
@@ -2614,24 +2648,17 @@ impl SameAppView {
         };
 
         let cache_key = active_turn_scope.as_ref().and_then(|turn_scope| {
-            super::quest::quest_permission_signature(
+            super::chat_strip::quest_permission_signature(
                 &request.title,
                 &detail,
                 request.diff.as_deref(),
             )
-            .map(|sig| {
-                (
-                    run_id.clone(),
-                    sid.clone(),
-                    Some(turn_scope.clone()),
-                    sig,
-                )
-            })
+            .map(|sig| (run_id.clone(), sid.clone(), Some(turn_scope.clone()), sig))
         });
 
         if let Some(ref key) = cache_key {
             if let Some(&cached) = self.quest_ui.cached_member_permissions.get(key) {
-                let allow = cached == super::quest::QuestPermissionCacheDecision::Approve;
+                let allow = cached == super::chat_strip::QuestPermissionCacheDecision::Approve;
                 let opt_id = pick_permission_option_id(&request.options, allow);
                 if allow && opt_id.is_none() {
                     // Fall through to triage/user if no allow option is available.
@@ -2683,7 +2710,7 @@ impl SameAppView {
             return false;
         };
 
-        let triage_input = same_agent::LeaderPermissionTriageInput {
+        let triage_input = same_ext_quest::agent::LeaderPermissionTriageInput {
             quest_title: quest.title.clone(),
             quest_goal: quest.goal.clone(),
             quest_constraints: quest.constraints.clone(),
@@ -2714,27 +2741,30 @@ impl SameAppView {
         ));
         self.rt.spawn(async move {
             let target = same_agent::exec::resolve_target(exec, &project_workdir).await;
-            let result = same_agent::triage_member_permission(
+            let result = same_ext_quest::agent::triage_member_permission(
                 &leader_provider,
                 leader_model.as_deref(),
                 &target,
                 &triage_input,
             )
             .await;
-            let _ = tx.send(UiAsyncMsg::LeaderPermissionTriaged {
-                request_id: rid,
-                result,
-            });
+            let _ = tx.send(
+                QuestAsyncMsg::LeaderPermissionTriaged {
+                    request_id: rid,
+                    result,
+                }
+                .into_ui_msg(),
+            );
         });
         cx.notify();
         true
     }
 
     /// Applies the Party Leader's first-line triage decision for a Party Member `PermissionRequest`.
-    pub(super) fn on_leader_permission_triaged(
+    pub(in crate::app) fn on_leader_permission_triaged(
         &mut self,
         request_id: String,
-        result: same_agent::LeaderPermissionTriageResult,
+        result: same_ext_quest::agent::LeaderPermissionTriageResult,
         cx: &mut Context<Self>,
     ) {
         let Some(mut request) = self.quest_ui.triaging_permissions.remove(&request_id) else {
@@ -2750,12 +2780,12 @@ impl SameAppView {
         }
         let lang = self.config.language;
         match result.decision {
-            same_agent::LeaderPermissionTriageDecision::Approve => {
+            same_ext_quest::agent::LeaderPermissionTriageDecision::Approve => {
                 if let Some(opt_id) = pick_permission_option_id(&request.options, true) {
                     if let Some(key) = cache_key {
                         self.quest_ui.cached_member_permissions.insert(
                             key,
-                            super::quest::QuestPermissionCacheDecision::Approve,
+                            super::chat_strip::QuestPermissionCacheDecision::Approve,
                         );
                     }
                     let mgr = self.agent_manager.clone();
@@ -2771,11 +2801,11 @@ impl SameAppView {
                     return;
                 }
             }
-            same_agent::LeaderPermissionTriageDecision::Deny => {
+            same_ext_quest::agent::LeaderPermissionTriageDecision::Deny => {
                 if let Some(key) = cache_key {
                     self.quest_ui
                         .cached_member_permissions
-                        .insert(key, super::quest::QuestPermissionCacheDecision::Deny);
+                        .insert(key, super::chat_strip::QuestPermissionCacheDecision::Deny);
                 }
                 let opt_id = pick_permission_option_id(&request.options, false);
                 let mgr = self.agent_manager.clone();
@@ -2790,7 +2820,7 @@ impl SameAppView {
                 cx.notify();
                 return;
             }
-            same_agent::LeaderPermissionTriageDecision::Escalate => {}
+            same_ext_quest::agent::LeaderPermissionTriageDecision::Escalate => {}
         }
 
         if let Some(key) = cache_key {
@@ -2898,7 +2928,7 @@ impl SameAppView {
         orphaned
     }
 
-    pub(super) fn cancel_sessions_with_retry(
+    pub(in crate::app) fn cancel_sessions_with_retry(
         &mut self,
         session_ids: Vec<String>,
         cx: &mut Context<Self>,
@@ -3120,7 +3150,7 @@ impl SameAppView {
 
     fn dispatch_leader_user_instruction(
         &mut self,
-        quest: &same_core::Quest,
+        quest: &same_ext_quest::Quest,
         instruction: &str,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -3194,7 +3224,7 @@ impl SameAppView {
         let leader_mode = leader_session
             .approval_mode
             .unwrap_or(self.config.default_approval_mode);
-        let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
+        let quest_ctx = same_ext_quest::QuestContextBuilder::build_leader_context(
             quest,
             latest_plan.as_ref(),
             &questions,
@@ -3222,7 +3252,7 @@ impl SameAppView {
             .map(|ps| ps.external_session_id);
         let full_prompt_with_skill = format!(
             "{}\n\n{instruction_body}",
-            same_core::same_party_leader_system_skill_md()
+            same_ext_quest::same_party_leader_system_skill_md()
         );
         let (full_prompt, fallback_handoff) = if external_session_id.is_some() {
             (instruction_body, Some(full_prompt_with_skill))
@@ -3308,18 +3338,22 @@ impl SameAppView {
                 explicit_skills: Vec::new(),
             }),
             mcp_context: Some(same_agent::PromptMcpContext {
+                extension: Some(same_ext_quest::mcp::quest_mcp_context(
+                    same_ext_quest::mcp::PARTY_LEADER,
+                    Some(quest.id.clone()),
+                    None,
+                    None,
+                    false,
+                    false,
+                    quest_enabled,
+                )),
                 storage: self.storage.clone(),
                 db_path: self.paths.db_file.clone(),
                 workspace_id: Some(project.workspace_id.clone()),
                 project_id: Some(project.id.clone()),
-                quest_id: Some(quest.id.clone()),
                 native_mcp_enabled: true,
-                native_role: same_mcp::NativeMcpRole::PartyLeader,
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                task_id: None,
-                attempt_id: None,
-                quest_extension_enabled: quest_enabled,
             }),
         });
 
@@ -3354,9 +3388,13 @@ impl SameAppView {
         }
     }
 
-    /// Delivers queued [`same_core::LeaderEvent`]s to the Quest's Party Leader session if it is
+    /// Delivers queued [`same_ext_quest::LeaderEvent`]s to the Quest's Party Leader session if it is
     /// currently idle. If the Leader is busy, events remain durably queued until its turn ends.
-    pub(super) fn deliver_pending_leader_events(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn deliver_pending_leader_events(
+        &mut self,
+        run_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let quest_enabled = self.quest_extension_enabled_from_storage();
         if !self.is_quest_enabled() || !quest_enabled {
             return;
@@ -3450,14 +3488,14 @@ impl SameAppView {
         let leader_mode = leader_session
             .approval_mode
             .unwrap_or(self.config.default_approval_mode);
-        let quest_ctx = same_core::QuestContextBuilder::build_leader_context(
+        let quest_ctx = same_ext_quest::QuestContextBuilder::build_leader_context(
             &quest,
             latest_plan.as_ref(),
             &questions,
         );
         let full_prompt = format!(
             "{}\n\n{quest_ctx}\n\n{event_prompt}",
-            same_core::same_party_leader_system_skill_md()
+            same_ext_quest::same_party_leader_system_skill_md()
         );
 
         let cwd = persisted_leader_wd
@@ -3549,18 +3587,22 @@ impl SameAppView {
                 explicit_skills: Vec::new(),
             }),
             mcp_context: Some(same_agent::PromptMcpContext {
+                extension: Some(same_ext_quest::mcp::quest_mcp_context(
+                    same_ext_quest::mcp::PARTY_LEADER,
+                    Some(quest.id.clone()),
+                    None,
+                    None,
+                    false,
+                    false,
+                    quest_enabled,
+                )),
                 storage: self.storage.clone(),
                 db_path: self.paths.db_file.clone(),
                 workspace_id: Some(project.workspace_id.clone()),
                 project_id: Some(project.id.clone()),
-                quest_id: Some(quest.id.clone()),
                 native_mcp_enabled: true,
-                native_role: same_mcp::NativeMcpRole::PartyLeader,
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,
-                task_id: None,
-                attempt_id: None,
-                quest_extension_enabled: quest_enabled,
             }),
         });
 
@@ -3661,7 +3703,7 @@ impl SameAppView {
             .ok_or_else(|| format!("No enabled provider available for member '{}'", member.name))
     }
 
-    pub(super) fn default_member_provider(
+    pub(in crate::app) fn default_member_provider(
         &self,
         scope: same_core::ProviderEnvScope,
     ) -> Option<same_core::ProviderConfig> {
@@ -3706,7 +3748,7 @@ fn sanitize_git_branch_segment(raw: &str, fallback: &str) -> String {
     }
 }
 
-pub(super) fn pick_permission_option_id(
+pub(in crate::app) fn pick_permission_option_id(
     options: &[same_core::PermissionOption],
     allow: bool,
 ) -> Option<String> {
@@ -3874,7 +3916,7 @@ mod tests {
             is_worktree: true,
             current_task_id: None,
             current_attempt_id: None,
-            status: same_core::PartyMemberStatus::Idle,
+            status: same_ext_quest::PartyMemberStatus::Idle,
             updated_at: Utc::now(),
         };
 

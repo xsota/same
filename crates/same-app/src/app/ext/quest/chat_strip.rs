@@ -1,4 +1,4 @@
-use super::{NoteKind, SameAppView};
+use crate::app::{MainView, NoteKind, SameAppView};
 use crate::i18n::t;
 use crate::theme::{
     accent_text, status_amber, status_border, status_green, status_red, status_surface,
@@ -15,23 +15,25 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use gpui_kit_assets::IconName as LucideIcon;
-use same_core::{
-    ApprovalMode, ContextManager, Language, LeaderEvent, MemberInstruction, PartyMemberRuntime,
-    PlannedPartyMember, Quest, QuestPlan, QuestPlanStatus, QuestQuestion, QuestQuestionStatus,
-    QuestRun, QuestRunStatus, QuestStatus, QuestTaskRuntime, QuestTaskStatus, Session,
-    StartupRecoveryReport, TaskAttempt,
+use same_core::{ApprovalMode, ContextManager, Language, Session};
+use same_ext_quest::QuestStore;
+use same_ext_quest::{
+    LeaderEvent, MemberInstruction, PartyMemberRuntime, PlannedPartyMember, Quest, QuestPlan,
+    QuestPlanStatus, QuestQuestion, QuestQuestionStatus, QuestRun, QuestRunStatus, QuestStatus,
+    QuestTaskRuntime, QuestTaskStatus, StartupRecoveryReport, TaskAttempt,
 };
+use same_ext_quest::{QuestCrud, QuestRuntimeStore};
 use std::collections::{HashMap, HashSet};
 
 /// Per-run, per-session, per-attempt cache key for Party Member permission decisions:
 /// `(run_id, session_id, attempt_id_or_none, lossless_operation_signature)`.
-pub(super) type QuestPermissionCacheKey = (String, String, Option<String>, String);
+pub(in crate::app) type QuestPermissionCacheKey = (String, String, Option<String>, String);
 
 /// Cached permission decision within an active Quest run so identical Party Member
 /// permission requests within the same task context are not repeatedly triaged or
 /// escalated to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QuestPermissionCacheDecision {
+pub(in crate::app) enum QuestPermissionCacheDecision {
     Approve,
     Deny,
 }
@@ -41,7 +43,7 @@ pub(super) enum QuestPermissionCacheDecision {
 /// (preserving exact whitespace in detail and diff). Returns `None` when concrete
 /// operation data is missing (e.g. empty detail/diff, or a file-edit request whose
 /// diff payload is unavailable).
-pub(super) fn quest_permission_signature(
+pub(in crate::app) fn quest_permission_signature(
     title: &str,
     detail: &str,
     diff: Option<&str>,
@@ -58,7 +60,7 @@ pub(super) fn quest_permission_signature(
     Some(format!("{t}\0{detail}\0{}", diff.unwrap_or("")))
 }
 
-pub(super) struct QuestUiState {
+pub(in crate::app) struct QuestUiState {
     /// Whether the chat Quest strip's "needs action" inbox is open.
     pub inbox_open: bool,
     pub active_quest_id: Option<String>,
@@ -169,7 +171,7 @@ impl QuestUiState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct QuestPrioritySummary {
+pub(in crate::app) struct QuestPrioritySummary {
     pub needs_completion_confirmation: bool,
     pub open_question_count: usize,
     pub has_pending_plan_approval: bool,
@@ -177,14 +179,14 @@ pub(super) struct QuestPrioritySummary {
 
 impl QuestPrioritySummary {
     #[cfg(test)]
-    pub(super) fn any_priority_action(&self) -> bool {
+    pub(in crate::app) fn any_priority_action(&self) -> bool {
         self.needs_completion_confirmation
             || self.open_question_count > 0
             || self.has_pending_plan_approval
     }
 }
 
-pub(super) fn compute_quest_priority_summary(
+pub(in crate::app) fn compute_quest_priority_summary(
     quest: &Quest,
     questions: &[QuestQuestion],
     latest_plan: Option<&QuestPlan>,
@@ -204,7 +206,7 @@ pub(super) fn compute_quest_priority_summary(
     }
 }
 
-pub(super) fn quest_status_badge_label(
+pub(in crate::app) fn quest_status_badge_label(
     status: QuestStatus,
     lang: same_core::Language,
 ) -> &'static str {
@@ -223,13 +225,16 @@ pub(super) fn quest_status_badge_label(
 }
 
 /// Height of the one-line Quest strip above the chat (and the Board side chat header).
-pub(super) const QUEST_STRIP_HEIGHT: f32 = 32.0;
+pub(in crate::app) const QUEST_STRIP_HEIGHT: f32 = 32.0;
 /// Max height of the "needs action" inbox opened from the Quest strip.
-pub(super) const QUEST_INBOX_MAX_HEIGHT: f32 = 160.0;
+pub(in crate::app) const QUEST_INBOX_MAX_HEIGHT: f32 = 160.0;
 
 /// An inline icon followed by text; the icon inherits the surrounding text
 /// colour and size (replaces emoji/symbol prefixes such as ✓ ⚠ 📎).
-pub(super) fn icon_label(icon: impl Into<Icon>, text: impl Into<gpui::SharedString>) -> gpui::Div {
+pub(in crate::app) fn icon_label(
+    icon: impl Into<Icon>,
+    text: impl Into<gpui::SharedString>,
+) -> gpui::Div {
     div()
         .h_flex()
         .items_center()
@@ -241,60 +246,60 @@ pub(super) fn icon_label(icon: impl Into<Icon>, text: impl Into<gpui::SharedStri
 
 /// Shared action labels so the chat Quest panel and the Quest Board use the
 /// same wording in both languages.
-pub(super) fn label_review_clear(lang: Language) -> &'static str {
+pub(in crate::app) fn label_review_clear(lang: Language) -> &'static str {
     t(lang, "完了確認…", "Review…")
 }
-pub(super) fn label_inherit(lang: Language) -> &'static str {
+pub(in crate::app) fn label_inherit(lang: Language) -> &'static str {
     t(lang, "継承…", "Inherit…")
 }
-pub(super) fn label_instruct(lang: Language) -> &'static str {
+pub(in crate::app) fn label_instruct(lang: Language) -> &'static str {
     t(lang, "指示", "Instruct")
 }
-pub(super) fn label_skip(lang: Language) -> &'static str {
+pub(in crate::app) fn label_skip(lang: Language) -> &'static str {
     t(lang, "スキップ", "Skip")
 }
-pub(super) fn label_close(lang: Language) -> &'static str {
+pub(in crate::app) fn label_close(lang: Language) -> &'static str {
     t(lang, "閉じる", "Close")
 }
-pub(super) fn label_send(lang: Language) -> &'static str {
+pub(in crate::app) fn label_send(lang: Language) -> &'static str {
     t(lang, "送信", "Send")
 }
-pub(super) fn label_start_quest(lang: Language) -> &'static str {
+pub(in crate::app) fn label_start_quest(lang: Language) -> &'static str {
     t(lang, "クエストを実行", "Start Quest")
 }
-pub(super) fn label_pause(lang: Language) -> &'static str {
+pub(in crate::app) fn label_pause(lang: Language) -> &'static str {
     t(lang, "一時停止", "Pause")
 }
-pub(super) fn label_pausing(lang: Language) -> &'static str {
+pub(in crate::app) fn label_pausing(lang: Language) -> &'static str {
     t(lang, "停止中…", "Pausing…")
 }
-pub(super) fn label_resume(lang: Language) -> &'static str {
+pub(in crate::app) fn label_resume(lang: Language) -> &'static str {
     t(lang, "再開", "Resume")
 }
-pub(super) fn label_cancel_run(lang: Language) -> &'static str {
+pub(in crate::app) fn label_cancel_run(lang: Language) -> &'static str {
     t(lang, "実行を中止…", "Cancel Run…")
 }
-pub(super) fn label_extract_memory(lang: Language, extracting: bool) -> &'static str {
+pub(in crate::app) fn label_extract_memory(lang: Language, extracting: bool) -> &'static str {
     if extracting {
         t(lang, "メモリー抽出中…", "Extracting Memory…")
     } else {
         t(lang, "メモリー抽出", "Extract Memory")
     }
 }
-pub(super) fn label_handover_leader(lang: Language) -> &'static str {
+pub(in crate::app) fn label_handover_leader(lang: Language) -> &'static str {
     t(lang, "Leader 交代…", "Hand Over Leader…")
 }
-pub(super) fn label_all_full_access(lang: Language) -> &'static str {
+pub(in crate::app) fn label_all_full_access(lang: Language) -> &'static str {
     t(lang, "全員を Full Access に…", "Set All to Full Access…")
 }
-pub(super) fn label_more_actions(lang: Language) -> &'static str {
+pub(in crate::app) fn label_more_actions(lang: Language) -> &'static str {
     t(lang, "その他の操作", "More actions")
 }
 
 /// The single primary header action for a Quest in its current context.
 /// Secondary operations live in the "⋯" menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QuestPrimaryAction {
+pub(in crate::app) enum QuestPrimaryAction {
     Start,
     Pause,
     /// Pause requested; shown disabled until members stop.
@@ -306,7 +311,7 @@ pub(super) enum QuestPrimaryAction {
 }
 
 impl QuestPrimaryAction {
-    pub(super) fn label(self, lang: Language) -> &'static str {
+    pub(in crate::app) fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Start => label_start_quest(lang),
             Self::Pause => label_pause(lang),
@@ -316,7 +321,7 @@ impl QuestPrimaryAction {
         }
     }
 
-    pub(super) fn icon(self) -> IconName {
+    pub(in crate::app) fn icon(self) -> IconName {
         match self {
             Self::Start | Self::Resume => IconName::Play,
             Self::Pause | Self::Pausing => IconName::Pause,
@@ -326,12 +331,12 @@ impl QuestPrimaryAction {
 
     /// Whether the header renders this action (the completion review is
     /// surfaced by its dedicated banner instead).
-    pub(super) fn shown_in_header(self) -> bool {
+    pub(in crate::app) fn shown_in_header(self) -> bool {
         self != Self::ReviewClear
     }
 }
 
-pub(super) fn primary_action_for(
+pub(in crate::app) fn primary_action_for(
     quest: &Quest,
     run: Option<&QuestRun>,
 ) -> Option<QuestPrimaryAction> {
@@ -350,7 +355,7 @@ pub(super) fn primary_action_for(
 }
 
 /// Whether "Cancel Run…" is offered for `run`.
-pub(super) fn run_is_cancellable(run: Option<&QuestRun>) -> bool {
+pub(in crate::app) fn run_is_cancellable(run: Option<&QuestRun>) -> bool {
     run.is_some_and(|r| {
         matches!(
             r.status,
@@ -364,7 +369,7 @@ pub(super) fn run_is_cancellable(run: Option<&QuestRun>) -> bool {
 
 /// A destructive Quest operation waiting for explicit user confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PendingQuestConfirm {
+pub(in crate::app) enum PendingQuestConfirm {
     CancelRun { quest_id: String, run_id: String },
     AllFullAccess { quest_id: String, plan_id: String },
 }
@@ -372,14 +377,14 @@ pub(super) enum PendingQuestConfirm {
 impl PendingQuestConfirm {
     /// The Quest this confirmation belongs to; it is only shown (and can only be
     /// confirmed) while that Quest is the one on screen.
-    pub(super) fn quest_id(&self) -> &str {
+    pub(in crate::app) fn quest_id(&self) -> &str {
         match self {
             Self::CancelRun { quest_id, .. } | Self::AllFullAccess { quest_id, .. } => quest_id,
         }
     }
 }
 
-pub(super) fn approval_mode_short(mode: Option<ApprovalMode>) -> &'static str {
+pub(in crate::app) fn approval_mode_short(mode: Option<ApprovalMode>) -> &'static str {
     match mode {
         None => "Default",
         Some(ApprovalMode::Plan) => "Plan",
@@ -402,7 +407,7 @@ fn next_approval_mode(mode: Option<ApprovalMode>) -> Option<ApprovalMode> {
 impl SameAppView {
     /// Refreshes project quests, the active quest's state, and affected cached digests from SQLite.
     /// Does a full cross-project digest rebuild only when the cache has not been populated yet.
-    pub(super) fn refresh_active_quest_state(&mut self) {
+    pub(in crate::app) fn refresh_active_quest_state(&mut self) {
         self.refresh_active_quest_state_inner();
         if self.quest_digests.is_empty() && !self.projects.is_empty() {
             self.refresh_quest_digests();
@@ -433,7 +438,7 @@ impl SameAppView {
     /// Refreshes active quest state and updates only the affected Quest's cached digest.
     /// Used for live Quest events and completed Quest MCP tool calls so active runs do not
     /// repeatedly reload unrelated Quest history across other projects.
-    pub(super) fn refresh_quest_state_for_quest(&mut self, quest_id: &str) {
+    pub(in crate::app) fn refresh_quest_state_for_quest(&mut self, quest_id: &str) {
         self.refresh_active_quest_state_inner();
         if self.quest_digests.is_empty() && !self.projects.is_empty() {
             self.refresh_quest_digests();
@@ -443,28 +448,28 @@ impl SameAppView {
     }
 
     /// Resolves the `quest_id` owning `session_id` from in-memory caches or SQLite.
-    pub(super) fn session_quest_id(&self, session_id: &str) -> Option<String> {
+    pub(in crate::app) fn session_quest_id(&self, session_id: &str) -> Option<String> {
         self.sessions
             .iter()
             .find(|s| s.id == session_id)
-            .and_then(|s| s.quest_id.clone())
+            .and_then(|s| s.group_id.clone())
             .or_else(|| {
                 self.active_session_meta
                     .get(session_id)
-                    .and_then(|s| s.quest_id.clone())
+                    .and_then(|s| s.group_id.clone())
             })
             .or_else(|| {
                 self.storage
                     .get_session(session_id)
                     .ok()
                     .flatten()
-                    .and_then(|s| s.quest_id)
+                    .and_then(|s| s.group_id)
             })
     }
 
     /// Refreshes active quest state and updates only the digest of the Quest associated with
     /// `session_id` (falling back to `refresh_active_quest_state` when unknown).
-    pub(super) fn refresh_quest_state_for_session(&mut self, session_id: &str) {
+    pub(in crate::app) fn refresh_quest_state_for_session(&mut self, session_id: &str) {
         if let Some(qid) = self.session_quest_id(session_id) {
             self.refresh_quest_state_for_quest(&qid);
         } else {
@@ -474,7 +479,7 @@ impl SameAppView {
 
     /// Refreshes only the active quest's state without rebuilding cross-project digests.
     /// Used on session switches where Quest history across other projects has not changed.
-    pub(super) fn refresh_active_quest_state_for_selection(&mut self) {
+    pub(in crate::app) fn refresh_active_quest_state_for_selection(&mut self) {
         self.refresh_active_quest_state_inner();
     }
 
@@ -489,7 +494,7 @@ impl SameAppView {
             self.quest_ui.run_attempts.clear();
             self.quest_ui.pending_leader_events.clear();
             self.quest_ui.run_instructions.clear();
-            if self.active_view == super::MainView::QuestBoard {
+            if self.active_view == MainView::Extension(super::BOARD_VIEW) {
                 self.refresh_quest_board_state();
             }
             return;
@@ -499,7 +504,7 @@ impl SameAppView {
         }
         let active_qid = self
             .current_session()
-            .and_then(|s| s.quest_id.clone())
+            .and_then(|s| s.group_id.clone())
             .or_else(|| self.selected_quest_filter.clone());
 
         self.quest_ui.active_quest_id = active_qid.clone();
@@ -512,7 +517,7 @@ impl SameAppView {
             self.quest_ui.run_attempts.clear();
             self.quest_ui.pending_leader_events.clear();
             self.quest_ui.run_instructions.clear();
-            if self.active_view == super::MainView::QuestBoard {
+            if self.active_view == MainView::Extension(super::BOARD_VIEW) {
                 self.refresh_quest_board_state();
             }
             return;
@@ -563,7 +568,7 @@ impl SameAppView {
         self.quest_ui.run_attempts = run_attempts;
         self.quest_ui.pending_leader_events = pending_leader_events;
         self.quest_ui.run_instructions = run_instructions;
-        if self.active_view == super::MainView::QuestBoard {
+        if self.active_view == MainView::Extension(super::BOARD_VIEW) {
             self.refresh_quest_board_state();
         }
     }
@@ -572,7 +577,7 @@ impl SameAppView {
     /// Uses the user's configured default approval mode and a normal working directory
     /// (without taking worktree deletion ownership when `inherited_workdir` is provided)
     /// so the Leader can use tools normally across all enabled providers.
-    pub(super) fn create_quest_leader_session(
+    pub(in crate::app) fn create_quest_leader_session(
         &mut self,
         pid: &str,
         quest: &Quest,
@@ -586,7 +591,10 @@ impl SameAppView {
             .unwrap_or_else(|| (self.config.default_provider_id.clone(), None, None));
         let ws_providers = self.workspace_providers();
         let is_enabled_provider = |id: &str| {
-            ws_providers.iter().find(|p| p.id == id).is_some_and(|p| p.enabled)
+            ws_providers
+                .iter()
+                .find(|p| p.id == id)
+                .is_some_and(|p| p.enabled)
         };
         if !is_enabled_provider(&provider_id) {
             let lang = self.config.language;
@@ -620,8 +628,7 @@ impl SameAppView {
                     .storage
                     .set_session_approval_mode(&sess.id, Some(initial_mode));
                 sess.approval_mode = Some(initial_mode);
-                self.agent_manager
-                    .set_session_mode(&sess.id, initial_mode);
+                self.agent_manager.set_session_mode(&sess.id, initial_mode);
                 if effort.is_some() {
                     let _ = self.storage.set_session_effort(&sess.id, effort.as_deref());
                     sess.effort = effort;
@@ -689,7 +696,7 @@ impl SameAppView {
 
     /// Promotes a normal (non-quest) session into a new `Clarifying` Quest with a dedicated
     /// Party Leader session, carrying over structured context from the conversation.
-    pub(super) fn promote_current_session_to_quest(
+    pub(in crate::app) fn promote_current_session_to_quest(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -698,7 +705,7 @@ impl SameAppView {
         let Some(session) = self.current_session() else {
             return;
         };
-        if session.quest_id.is_some() || self.quest_ui.promoting_session_ids.contains(&session.id) {
+        if session.group_id.is_some() || self.quest_ui.promoting_session_ids.contains(&session.id) {
             return;
         }
         let pid = session.project_id.clone();
@@ -816,7 +823,7 @@ impl SameAppView {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let staging = same_core::scratch::promotion_staging_dir(&root, now_secs);
+        let staging = same_ext_quest::scratch::promotion_staging_dir(&root, now_secs);
         self.quest_ui
             .promoting_session_ids
             .insert(session_id.clone());
@@ -874,7 +881,7 @@ impl SameAppView {
                     cx.notify();
                     return;
                 };
-                let quest_dir = same_core::scratch::scratch_quest_dir(&root, &quest.id);
+                let quest_dir = same_ext_quest::scratch::scratch_quest_dir(&root, &quest.id);
                 let moved = quest_dir
                     .parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
@@ -983,7 +990,7 @@ impl SameAppView {
             if let Some(root) = scratch_root.as_deref() {
                 let _ = same_core::scratch::remove_scratch_dir(
                     root,
-                    same_core::scratch::SCRATCH_QUESTS_DIR,
+                    same_core::scratch::SCRATCH_GROUPS_DIR,
                     &quest.id,
                 );
             }
@@ -993,7 +1000,7 @@ impl SameAppView {
 
     /// Hands over Party Leader authority to a brand-new session for `quest_id`.
     /// Old leader sessions are automatically rejected on mutating MCP calls.
-    pub(super) fn handover_quest_leader(
+    pub(in crate::app) fn handover_quest_leader(
         &mut self,
         quest_id: &str,
         window: &mut Window,
@@ -1009,7 +1016,7 @@ impl SameAppView {
         let any_quest_session_running = self
             .sessions
             .iter()
-            .any(|s| s.quest_id.as_deref() == Some(quest_id) && self.is_session_running(&s.id));
+            .any(|s| s.group_id.as_deref() == Some(quest_id) && self.is_session_running(&s.id));
         if any_quest_session_running {
             self.note(
                 NoteKind::Warning,
@@ -1043,7 +1050,7 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn approve_active_quest_plan(
+    pub(in crate::app) fn approve_active_quest_plan(
         &mut self,
         quest_id: &str,
         plan_id: &str,
@@ -1089,7 +1096,7 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn request_plan_revision(
+    pub(in crate::app) fn request_plan_revision(
         &mut self,
         quest_id: &str,
         window: &mut Window,
@@ -1147,7 +1154,7 @@ impl SameAppView {
         });
     }
 
-    pub(super) fn answer_quest_question_ui(
+    pub(in crate::app) fn answer_quest_question_ui(
         &mut self,
         question_id: &str,
         answer: String,
@@ -1174,7 +1181,11 @@ impl SameAppView {
         }
     }
 
-    pub(super) fn dismiss_quest_question_ui(&mut self, question_id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn dismiss_quest_question_ui(
+        &mut self,
+        question_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pid) = self.active_quest_scope_project_id() else {
             return;
         };
@@ -1194,7 +1205,7 @@ impl SameAppView {
     }
 
     /// Submits the free-text answer typed in the chat Quest panel (Send button or Enter).
-    pub(super) fn submit_panel_question_answer(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn submit_panel_question_answer(&mut self, cx: &mut Context<Self>) {
         let Some(qid) = self.quest_ui.answering_question_id.clone() else {
             return;
         };
@@ -1211,7 +1222,7 @@ impl SameAppView {
     }
 
     /// Submits the free-text answer typed on the Quest Board (Send button or Enter).
-    pub(super) fn submit_board_question_answer(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn submit_board_question_answer(&mut self, cx: &mut Context<Self>) {
         let Some(qid) = self.quest_board_ui.answering_question_id.clone() else {
             return;
         };
@@ -1231,16 +1242,16 @@ impl SameAppView {
 
     /// Escape handling for Quest inline editors: closes a pending confirmation or an
     /// open free-text answer box. Returns `true` when something was closed.
-    pub(super) fn dismiss_quest_inline_editors(&mut self) -> bool {
+    pub(in crate::app) fn dismiss_quest_inline_editors(&mut self) -> bool {
         if self.quest_ui.pending_confirm.take().is_some() {
             return true;
         }
         // Only the surface on screen: a hidden answer box must not swallow Esc.
         match self.active_view {
-            super::MainView::QuestBoard => {
+            MainView::Extension(super::BOARD_VIEW) => {
                 self.quest_board_ui.answering_question_id.take().is_some()
             }
-            super::MainView::Chat => self.quest_ui.answering_question_id.take().is_some(),
+            crate::app::MainView::Chat => self.quest_ui.answering_question_id.take().is_some(),
             _ => false,
         }
     }
@@ -1253,7 +1264,7 @@ impl SameAppView {
         match confirm {
             PendingQuestConfirm::CancelRun { run_id, .. } => {
                 self.cancel_quest_run_execution(&run_id, None, cx);
-                if self.active_view == super::MainView::QuestBoard {
+                if self.active_view == MainView::Extension(super::BOARD_VIEW) {
                     self.refresh_quest_board_state();
                 }
             }
@@ -1266,7 +1277,7 @@ impl SameAppView {
 
     /// Inline confirmation strip for [`PendingQuestConfirm`]; rendered by both the chat
     /// Quest panel and the Quest Board directly beneath their headers.
-    pub(super) fn render_quest_confirm_banner(
+    pub(in crate::app) fn render_quest_confirm_banner(
         &self,
         displayed_quest_id: &str,
         cx: &mut Context<Self>,
@@ -1356,7 +1367,7 @@ impl SameAppView {
 
     /// The single context-dependent primary header button (see [`primary_action_for`]).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_quest_primary_button(
+    pub(in crate::app) fn render_quest_primary_button(
         &self,
         id: &'static str,
         quest: &Quest,
@@ -1413,7 +1424,7 @@ impl SameAppView {
 
     /// "⋯" menu holding secondary Quest operations (cancel run, memory extraction,
     /// inheritance, Leader handover). Cancel only arms a confirmation.
-    pub(super) fn render_quest_more_menu(
+    pub(in crate::app) fn render_quest_more_menu(
         &self,
         id: &'static str,
         quest: &Quest,
@@ -1516,7 +1527,7 @@ impl SameAppView {
 
     /// "⋯" menu on a proposed plan's roster. "All Full Access" widens every
     /// member's permissions, so it only arms a confirmation.
-    pub(super) fn render_plan_more_menu(
+    pub(in crate::app) fn render_plan_more_menu(
         &self,
         id: gpui::SharedString,
         plan: &QuestPlan,
@@ -1555,7 +1566,7 @@ impl SameAppView {
     /// buttons (the first, recommended option is primary), a secondary free-text
     /// reply (Enter sends, Esc closes) and "Skip" as a quiet text link.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_question_row(
+    pub(in crate::app) fn render_question_row(
         &self,
         id_prefix: &'static str,
         idx: usize,
@@ -1712,7 +1723,11 @@ impl SameAppView {
         row.into_any_element()
     }
 
-    pub(super) fn cycle_draft_member_approval_mode(&mut self, plan_id: &str, member_idx: usize) {
+    pub(in crate::app) fn cycle_draft_member_approval_mode(
+        &mut self,
+        plan_id: &str,
+        member_idx: usize,
+    ) {
         let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
             return;
         };
@@ -1724,7 +1739,7 @@ impl SameAppView {
 
     /// Sets every editable draft member in `plan_id` to `ApprovalMode::FullAccess` in one click
     /// so users can let the party work freely without per-command confirmation prompts.
-    pub(super) fn set_all_draft_members_full_access(&mut self, plan_id: &str) {
+    pub(in crate::app) fn set_all_draft_members_full_access(&mut self, plan_id: &str) {
         let Some(members) = self.quest_ui.draft_members_by_plan.get_mut(plan_id) else {
             return;
         };
@@ -1738,7 +1753,7 @@ impl SameAppView {
     /// "needs action" toggle, one primary button, Board, ⋯) plus, when opened, a
     /// bounded "needs action" inbox. Definition, plan details and the run monitor
     /// live on the Quest Board, so the chat never gets a nested scroll area here.
-    pub(super) fn render_quest_panel(
+    pub(in crate::app) fn render_quest_panel(
         &self,
         session: &Session,
         running: bool,
@@ -1747,7 +1762,7 @@ impl SameAppView {
         if !self.is_quest_enabled() {
             return None;
         }
-        let qid = session.quest_id.as_deref()?;
+        let qid = session.group_id.as_deref()?;
         let quest = self.quests.iter().find(|q| q.id == qid)?.clone();
         let theme = cx.theme().clone();
         let lang = self.config.language;
@@ -1798,7 +1813,7 @@ impl SameAppView {
         let any_quest_session_running = self
             .sessions
             .iter()
-            .any(|s| s.quest_id.as_deref() == Some(qid) && self.is_session_running(&s.id));
+            .any(|s| s.group_id.as_deref() == Some(qid) && self.is_session_running(&s.id));
         let busy = running || any_quest_session_running;
 
         let strip = div()
@@ -1931,7 +1946,7 @@ impl SameAppView {
     }
 
     /// Everything on this Quest waiting for the user, in priority order.
-    pub(super) fn quest_inbox_items(
+    pub(in crate::app) fn quest_inbox_items(
         &self,
         quest: &Quest,
         questions: &[QuestQuestion],
@@ -1953,7 +1968,7 @@ impl SameAppView {
         let quest_session = |sid: &str| {
             self.sessions
                 .iter()
-                .find(|s| s.id == sid && s.quest_id.as_deref() == Some(quest.id.as_str()))
+                .find(|s| s.id == sid && s.group_id.as_deref() == Some(quest.id.as_str()))
         };
         for req in &self.pending_permissions {
             if let Some(s) = quest_session(&req.session_id) {
@@ -2166,7 +2181,7 @@ impl SameAppView {
 
 /// One line of the Quest "needs action" inbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum QuestInboxItem {
+pub(in crate::app) enum QuestInboxItem {
     Completion,
     PlanApproval {
         revision: i64,
@@ -2190,7 +2205,9 @@ pub(super) enum QuestInboxItem {
 
 /// `(completed, total, stuck)` over the run's tasks (cancelled ones excluded);
 /// `None` when there is no run yet.
-pub(super) fn quest_task_progress(tasks: &[QuestTaskRuntime]) -> Option<(usize, usize, usize)> {
+pub(in crate::app) fn quest_task_progress(
+    tasks: &[QuestTaskRuntime],
+) -> Option<(usize, usize, usize)> {
     let live: Vec<_> = tasks
         .iter()
         .filter(|t| t.status != QuestTaskStatus::Cancelled)

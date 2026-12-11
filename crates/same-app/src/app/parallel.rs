@@ -1,11 +1,23 @@
 //! Parallel sessions UI state, cross-project background notifications,
 //! Context Handoff confirmation, and Git Worktree / ReadOnly workdir management.
 
+use same_ext_quest::QuestCrud;
+
+use same_ext_quest::QuestStore;
 use super::*;
 use same_core::{
-    create_worktree, current_branch, default_worktree_path, has_uncommitted_changes, is_git_repo,
-    merge_worktree_branch, remove_worktree, repo_root, unique_worktree_branch, HandoffMode,
-    SessionWorkdir, WorkdirMode,
+    create_worktree,
+    current_branch,
+    default_worktree_path,
+    has_uncommitted_changes,
+    is_git_repo,
+    merge_worktree_branch,
+    remove_worktree,
+    repo_root,
+    unique_worktree_branch,
+    HandoffMode,
+    SessionWorkdir,
+    WorkdirMode,
 };
 
 #[derive(Default, Clone)]
@@ -289,13 +301,13 @@ impl SameAppView {
             .iter()
             .find(|s| s.id == sid)
             .or_else(|| self.active_session_meta.get(sid))
-            .map(|s| (s.project_id.clone(), s.quest_id.clone()))
+            .map(|s| (s.project_id.clone(), s.group_id.clone()))
             .or_else(|| {
                 self.storage
                     .get_session(sid)
                     .ok()
                     .flatten()
-                    .map(|s| (s.project_id, s.quest_id))
+                    .map(|s| (s.project_id, s.group_id))
             })
     }
 
@@ -327,7 +339,7 @@ impl SameAppView {
     /// "No project" the Quest's own folder (created if missing).
     pub(super) fn quest_root_dir(project: &Project, quest_id: &str) -> PathBuf {
         if project.scratch {
-            let dir = same_core::scratch::scratch_quest_dir(Path::new(&project.workdir), quest_id);
+            let dir = same_ext_quest::scratch::scratch_quest_dir(Path::new(&project.workdir), quest_id);
             Self::ensure_dir(&dir);
             dir
         } else {
@@ -370,7 +382,7 @@ impl SameAppView {
     /// one, so they keep that folder once they lose their `quest_id`, and
     /// the folder counts as in use.
     pub(super) fn pin_scratch_quest_chats(&mut self, root: &Path, quest_id: &str) {
-        let dir = same_core::scratch::scratch_quest_dir(root, quest_id);
+        let dir = same_ext_quest::scratch::scratch_quest_dir(root, quest_id);
         let path = simplify_path(&dir.to_string_lossy());
         let sids = self.storage.quest_session_ids(quest_id).unwrap_or_default();
         for sid in sids {
@@ -407,7 +419,7 @@ impl SameAppView {
         recorded: Option<&str>,
     ) {
         self.remove_scratch_session_dir(root, sid);
-        let quests_dir = root.join(same_core::scratch::SCRATCH_QUESTS_DIR);
+        let quests_dir = root.join(same_core::scratch::SCRATCH_GROUPS_DIR);
         let quest_id = recorded
             .and_then(|p| Path::new(p).strip_prefix(&quests_dir).ok())
             .and_then(|rel| rel.components().next())
@@ -423,7 +435,7 @@ impl SameAppView {
     /// Removes a deleted "No project" Quest's folder unless some remaining
     /// session still works in it.
     pub(super) fn remove_scratch_quest_dir_if_unused(&mut self, root: &Path, quest_id: &str) {
-        let dir = same_core::scratch::scratch_quest_dir(root, quest_id);
+        let dir = same_ext_quest::scratch::scratch_quest_dir(root, quest_id);
         let Ok(workdirs) = self.storage.list_all_session_workdirs() else {
             return;
         };
@@ -435,7 +447,7 @@ impl SameAppView {
         }
         self.remove_scratch_dir_in_background(
             root,
-            same_core::scratch::SCRATCH_QUESTS_DIR,
+            same_core::scratch::SCRATCH_GROUPS_DIR,
             quest_id,
         );
     }

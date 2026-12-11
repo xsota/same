@@ -7,12 +7,12 @@
 //! Clear opens the confirmation view, a permission request expands its full card (Allow /
 //! Deny with the whole description) and a question opens its answer card in the Leader tab.
 
-use super::super::quest::{
+use super::super::chat_strip::{
     icon_label, label_close, label_inherit, label_resume, label_review_clear, QuestInboxItem,
 };
-use super::super::usage::QUOTA_REFRESH_SOON;
-use super::super::SameAppView;
 use super::{BoardRightTab, QuestBoardTab};
+use crate::app::usage::QUOTA_REFRESH_SOON;
+use crate::app::SameAppView;
 use crate::i18n::t;
 use crate::theme::{
     accent_text, status_amber, status_border, status_green, status_red, status_surface,
@@ -28,7 +28,8 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use gpui_kit_assets::IconName as LucideIcon;
-use same_core::{Language, Quest, QuestPlanStatus, QuestRun, QuestRunStatus, TaskFailureKind};
+use same_core::Language;
+use same_ext_quest::{Quest, QuestPlanStatus, QuestRun, QuestRunStatus, TaskFailureKind};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -390,7 +391,7 @@ impl SameAppView {
         }
 
         // Completed Quest: memory review / follow-up.
-        if quest.status == same_core::QuestStatus::Completed {
+        if quest.status == same_ext_quest::QuestStatus::Completed {
             let pending = ui.pending_memory_proposals_count;
             let mem_enabled = self.is_project_memory_enabled(&quest.project_id);
             let text = if mem_enabled && pending > 0 {

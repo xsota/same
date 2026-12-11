@@ -125,10 +125,11 @@ impl SameAppView {
         self.refresh_stats(QUOTA_REFRESH);
     }
 
-    /// Periodic refresh: often while the dashboard or Quest Board is open, rarely otherwise.
+    /// Periodic refresh: often while the dashboard or an extension view (Quest Board) is
+    /// open, rarely otherwise.
     pub(super) fn tick_quotas(&mut self) {
         let on_usage = self.is_viewing_section(SettingsSection::Usage);
-        let on_board = self.active_view == super::MainView::QuestBoard;
+        let on_board = self.active_extension_view().is_some();
         if on_usage || on_board {
             self.refresh_stats(QUOTA_REFRESH);
         }
