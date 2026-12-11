@@ -287,21 +287,37 @@ async fn quest_extension_toggle_changes_delivery_hash_and_persisted_policy() {
     let plan_on = prepare_mcp_delivery(&ctx_enabled, &acp, "s1", &tmp, &ExecTarget::Host)
         .await
         .unwrap();
+
+    // Disable same.quest in live SQLite while passing the enabled caller context so
+    // resolve_mcp_policy's live gate must strip Quest privileges AND persist
+    // quest_extension_enabled = false.
+    storage
+        .set_extension_enabled(same_ext_quest::QUEST_EXTENSION_ID, false)
+        .unwrap();
+    let plan_live_off = prepare_mcp_delivery(&ctx_enabled, &acp, "s1", &tmp, &ExecTarget::Host)
+        .await
+        .unwrap();
     let plan_off = prepare_mcp_delivery(&ctx_disabled, &acp, "s1", &tmp, &ExecTarget::Host)
         .await
         .unwrap();
 
+    assert_ne!(plan_on.mcp_hash, plan_live_off.mcp_hash);
+    assert_ne!(plan_on.profile_id, plan_live_off.profile_id);
     assert_ne!(plan_on.mcp_hash, plan_off.mcp_hash);
     assert_ne!(plan_on.profile_id, plan_off.profile_id);
     // Memory tools remain enabled even when same.quest is disabled.
+    assert!(plan_live_off.native_tools_enabled);
     assert!(plan_off.native_tools_enabled);
 
-    let loaded = storage
-        .get_mcp_profile(plan_off.profile_id.as_deref().unwrap())
-        .unwrap()
-        .unwrap();
-    let parsed: same_mcp::ResolvedMcpPolicy = serde_json::from_str(&loaded.policy_json).unwrap();
-    assert!(!parsed.native.quest_extension_enabled());
-    assert!(!parsed.native.has_quest_tools());
-    assert!(parsed.native.allow_memory_read);
+    for profile_id in [
+        plan_live_off.profile_id.as_deref().unwrap(),
+        plan_off.profile_id.as_deref().unwrap(),
+    ] {
+        let loaded = storage.get_mcp_profile(profile_id).unwrap().unwrap();
+        let parsed: same_mcp::ResolvedMcpPolicy =
+            serde_json::from_str(&loaded.policy_json).unwrap();
+        assert!(!parsed.native.quest_extension_enabled());
+        assert!(!parsed.native.has_quest_tools());
+        assert!(parsed.native.allow_memory_read);
+    }
 }

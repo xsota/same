@@ -113,6 +113,15 @@ pub fn quest_mcp_context(
         "quest_extension_enabled": enabled,
     }))
     .expect("object of extension policy fields");
+    let disabled_policy_fields = serde_json::from_value(serde_json::json!({
+        "quest_id": Option::<&str>::None,
+        "task_id": Option::<&str>::None,
+        "attempt_id": Option::<&str>::None,
+        "allow_quest_mutations_in_read_only": false,
+        "allow_task_reporting_in_read_only": false,
+        "quest_extension_enabled": false,
+    }))
+    .expect("object of disabled extension policy fields");
     let allow_memory_propose = role != PARTY_MEMBER;
     ExtensionMcpContext {
         extension_id: crate::QUEST_EXTENSION_ID.into(),
@@ -124,6 +133,7 @@ pub fn quest_mcp_context(
         scope_tier: quest_id.filter(|_| enabled).map(|id| (McpScope::Quest, id)),
         allow_memory_propose,
         policy_fields,
+        disabled_policy_fields,
     }
 }
 

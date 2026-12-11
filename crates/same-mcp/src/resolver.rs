@@ -19,6 +19,10 @@ pub struct ExtensionMcpContext {
     pub scope_tier: Option<(McpScope, String)>,
     pub allow_memory_propose: bool,
     pub policy_fields: BTreeMap<String, serde_json::Value>,
+    /// Policy fields to persist when the live `extensions` table marks this
+    /// extension disabled, preserving explicit disabled markers instead of
+    /// omitting keys whose legacy defaults may be `true`.
+    pub disabled_policy_fields: BTreeMap<String, serde_json::Value>,
 }
 
 
@@ -118,7 +122,7 @@ pub fn resolve_mcp_policy(storage: &Storage, ctx: &McpScopeContext) -> Result<Re
                 }
                 extension.scope_tier = None;
                 extension.role = NativeMcpRole::StandardSession;
-                extension.policy_fields.clear();
+                extension.policy_fields = extension.disabled_policy_fields.clone();
             }
         }
     }
