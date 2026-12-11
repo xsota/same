@@ -786,20 +786,21 @@ impl Storage {
             let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if current_ver < 9 {
                 // Legacy `WorkdirMode::ReadOnly` sessions previously overrode their stored
-                // approval mode to Plan. When migrating them to `shared`, downgrade any
-                // writable or unset approval mode on both `sessions` and `party_members`
-                // to `ask` so upgrading never silently enables unprompted writes.
+                // approval mode to Plan (and were only creatable on Plan-capable providers).
+                // When migrating them to `shared`, migrate both `sessions` and `party_members`
+                // to `plan` so upgrading never silently enables writes (including on Codex,
+                // where `ask` uses `workspaceWrite`).
                 tx.execute_batch(
                     "
                     UPDATE sessions
-                    SET approval_mode = 'ask'
+                    SET approval_mode = 'plan'
                     WHERE id IN (SELECT session_id FROM session_workdirs WHERE mode = 'read_only')
-                      AND (approval_mode IS NULL OR approval_mode IN ('accept_edits', 'full_access'));
+                      AND (approval_mode IS NULL OR approval_mode != 'plan');
 
                     UPDATE party_members
-                    SET approval_mode = 'ask'
+                    SET approval_mode = 'plan'
                     WHERE session_id IN (SELECT session_id FROM session_workdirs WHERE mode = 'read_only')
-                      AND (approval_mode IS NULL OR approval_mode IN ('accept_edits', 'full_access'));
+                      AND (approval_mode IS NULL OR approval_mode != 'plan');
 
                     UPDATE session_workdirs
                     SET mode = 'shared'
@@ -6167,7 +6168,7 @@ mod tests {
     }
 
     #[test]
-    fn v9_migration_downgrades_legacy_read_only_sessions_to_ask() -> Result<()> {
+    fn v9_migration_migrates_legacy_read_only_sessions_to_plan() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("same-v9-mig-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir)?;
         let db_path = dir.join("same.db");
@@ -6237,8 +6238,8 @@ mod tests {
                 .unwrap()
         };
 
-        assert_eq!(by_title("Full").approval_mode, Some(ApprovalMode::Ask));
-        assert_eq!(by_title("Default").approval_mode, Some(ApprovalMode::Ask));
+        assert_eq!(by_title("Full").approval_mode, Some(ApprovalMode::Plan));
+        assert_eq!(by_title("Default").approval_mode, Some(ApprovalMode::Plan));
         assert_eq!(by_title("Plan").approval_mode, Some(ApprovalMode::Plan));
         assert_eq!(
             by_title("Shared").approval_mode,
@@ -6246,7 +6247,7 @@ mod tests {
         );
         let members = reopened.list_party_members("r-v9")?;
         assert_eq!(members.len(), 1);
-        assert_eq!(members[0].approval_mode, Some(ApprovalMode::Ask));
+        assert_eq!(members[0].approval_mode, Some(ApprovalMode::Plan));
         for title in ["Full", "Default", "Plan", "Shared"] {
             let sw = reopened
                 .get_session_workdir(&by_title(title).id)?

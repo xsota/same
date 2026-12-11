@@ -437,6 +437,7 @@ impl AppConfig {
         let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("Failed to parse {}", paths.config_file.display()))?;
         cfg.migrate_auto_approve(&raw);
+        cfg.migrate_legacy_read_only_workdir(&raw);
         if !cfg.providers.iter().any(|provider| provider.id == "grok") {
             cfg.providers.push(default_grok_provider());
         }
@@ -455,6 +456,25 @@ impl AppConfig {
             self.migrated_auto_approve = true;
         }
         self.auto_approve_tools = false;
+    }
+
+    /// Legacy `default_workdir_mode = "read_only"` previously forced every new
+    /// session into Plan mode regardless of `default_approval_mode`. Preserve
+    /// non-writing defaults by switching `default_approval_mode` to `Plan` when
+    /// loading a config that still specifies `"read_only"`.
+    fn migrate_legacy_read_only_workdir(&mut self, raw: &str) {
+        let legacy_ro = toml::from_str::<toml::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.get("default_workdir_mode")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s == "read_only")
+            })
+            .unwrap_or(false);
+        if legacy_ro {
+            self.default_workdir_mode = WorkdirMode::Shared;
+            self.default_approval_mode = ApprovalMode::Plan;
+        }
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
@@ -835,5 +855,29 @@ mod sidebar_width_tests {
         let parsed: AppConfig = toml::from_str(&raw).expect("deserialize custom");
         assert_eq!(parsed.left_sidebar_width, Some(312.5));
         assert_eq!(parsed.right_sidebar_width, Some(480.0));
+    }
+
+    #[test]
+    fn legacy_read_only_default_workdir_migrates_approval_mode_to_plan() {
+        let raw = r#"
+default_workdir_mode = "read_only"
+default_approval_mode = "full_access"
+"#;
+        let mut cfg: AppConfig = toml::from_str(raw).expect("parse legacy config");
+        cfg.migrate_legacy_read_only_workdir(raw);
+        assert_eq!(cfg.default_workdir_mode, crate::WorkdirMode::Shared);
+        assert_eq!(cfg.default_approval_mode, crate::ApprovalMode::Plan);
+
+        let shared_raw = r#"
+default_workdir_mode = "shared"
+default_approval_mode = "full_access"
+"#;
+        let mut shared_cfg: AppConfig = toml::from_str(shared_raw).expect("parse shared config");
+        shared_cfg.migrate_legacy_read_only_workdir(shared_raw);
+        assert_eq!(shared_cfg.default_workdir_mode, crate::WorkdirMode::Shared);
+        assert_eq!(
+            shared_cfg.default_approval_mode,
+            crate::ApprovalMode::FullAccess
+        );
     }
 }

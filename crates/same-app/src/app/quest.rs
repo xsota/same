@@ -23,8 +23,8 @@ use same_core::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Per-run, per-session, per-task cache key for Party Member permission decisions:
-/// `(run_id, session_id, task_id_or_none, lossless_operation_signature)`.
+/// Per-run, per-session, per-attempt cache key for Party Member permission decisions:
+/// `(run_id, session_id, attempt_id_or_none, lossless_operation_signature)`.
 pub(super) type QuestPermissionCacheKey = (String, String, Option<String>, String);
 
 /// Cached permission decision within an active Quest run so identical Party Member

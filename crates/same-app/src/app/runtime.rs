@@ -2546,9 +2546,11 @@ impl SameAppView {
         }
         let sid = &request.session_id;
         // Identify whether this session belongs to a Party Member in a Quest run.
-        let (run_id, quest_id, active_task_id, active_task_title) =
-            if let Ok(Some((task, _attempt))) = self.storage.get_active_attempt_for_session(sid) {
-                (task.run_id, task.quest_id, Some(task.id), Some(task.title))
+        // Scope cached permission decisions to the active `attempt.id` (or `None` for
+        // standalone follow-up instruction turns) so task revisions/retries re-triage.
+        let (run_id, quest_id, active_attempt_id, active_task_title) =
+            if let Ok(Some((task, attempt))) = self.storage.get_active_attempt_for_session(sid) {
+                (task.run_id, task.quest_id, Some(attempt.id), Some(task.title))
             } else if let Some((inst_run_id, _, true)) =
                 self.quest_ui.in_flight_member_instructions.get(sid)
             {
@@ -2610,7 +2612,7 @@ impl SameAppView {
             &detail,
             request.diff.as_deref(),
         )
-        .map(|sig| (run_id.clone(), sid.clone(), active_task_id.clone(), sig));
+        .map(|sig| (run_id.clone(), sid.clone(), active_attempt_id.clone(), sig));
 
         if let Some(ref key) = cache_key {
             if let Some(&cached) = self.quest_ui.cached_member_permissions.get(key) {
