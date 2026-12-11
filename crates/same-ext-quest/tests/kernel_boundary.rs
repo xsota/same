@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 const KERNEL: &[&str] = &["same-core", "same-acp", "same-mcp", "same-agent"];
-const QUEST_NAMES: &[&str] = &[
+const QUEST_TABLES: &[&str] = &[
     "quests",
     "quest_plans",
     "quest_questions",
@@ -12,6 +12,8 @@ const QUEST_NAMES: &[&str] = &[
     "task_attempts",
     "quest_leader_events",
     "quest_member_instructions",
+];
+const QUEST_TOOLS: &[&str] = &[
     "quest_get",
     "quest_update_objective",
     "quest_propose_plan",
@@ -108,7 +110,7 @@ fn is_name_char(c: char) -> bool {
 }
 
 fn forbidden(name: &str) -> bool {
-    if QUEST_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+    if QUEST_TABLES.contains(&name.to_ascii_lowercase().as_str()) {
         return true;
     }
     let mut words = Vec::new();
@@ -209,6 +211,9 @@ fn scan(source: &str, mut hit: impl FnMut(usize, &str, &str, bool)) {
             offset += consumed;
         } else if let Some((token, prefix_len, consumed)) = string_token(rest) {
             let start = offset + prefix_len;
+            if QUEST_TOOLS.contains(&token) && !forbidden(token) {
+                hit(start, token, token, true);
+            }
             let mut index = 0;
             while index < token.len() {
                 let sub = &token[index..];
@@ -388,11 +393,12 @@ fn recognizes_symbols_and_literals_but_skips_rust_comments() {
         /* Quest /* party_member */ quest */
         #[cfg(test)]
         fn test<'a>(_: &'a str) {
-            let _ = ('"', request, UserQuestion, firstParty);
+            let _ = ('"', request, UserQuestion, firstParty, task_get);
             let _ = QuestExtracted;
             let _ = partyMember;
             let _ = "https://example.invalid/quest";
             let _ = "task_get";
+            let _ = "unrelated task_get diagnostic";
             let _ = r#"// quest_runs"#;
             let _ = br##"party_send_message"##;
             let _ = r"task_attempts";
