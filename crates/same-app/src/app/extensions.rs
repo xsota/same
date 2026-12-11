@@ -179,15 +179,22 @@ impl SameAppView {
         let theme = cx.theme().clone();
         let lang = self.config.language;
 
-        let mut list = div().v_flex().gap_2();
+        let mut list = div().v_flex();
         if self.extensions_ui.entries.is_empty() {
-            list = list.child(div().text_xs().text_color(theme.muted_foreground).child(t(
-                lang,
-                "登録されている拡張機能はありません",
-                "No extensions registered",
-            )));
+            list = list.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(t(
+                        lang,
+                        "登録されている拡張機能はありません",
+                        "No extensions registered",
+                    )),
+            );
         } else {
-            for entry in &self.extensions_ui.entries {
+            for (index, entry) in self.extensions_ui.entries.iter().enumerate() {
                 let desc = &entry.descriptor;
                 let id_str = desc.id.as_str().to_string();
                 let name = match lang {
@@ -269,10 +276,12 @@ impl SameAppView {
 
                 let card_row = div()
                     .h_flex()
-                    .items_start()
+                    .items_center()
                     .justify_between()
                     .gap_4()
-                    .py_2()
+                    .px_4()
+                    .py_3()
+                    .when(index > 0, |el| el.border_t_1().border_color(theme.border))
                     .child(
                         div()
                             .v_flex()
@@ -367,15 +376,20 @@ impl SameAppView {
                 None,
             ))
             .child(
-                settings_card(&theme)
+                div()
+                    .v_flex()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child(t(lang, "インストール済み拡張機能", "Installed extensions")),
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!(
+                                "{} ({})",
+                                t(lang, "インストール済み拡張機能", "Installed extensions"),
+                                self.extensions_ui.entries.len()
+                            )),
                     )
-                    .child(list),
+                    .child(settings_card(&theme).child(list)),
             )
     }
 
