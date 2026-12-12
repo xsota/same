@@ -13161,11 +13161,27 @@ impl Render for SameAppView {
             }
         }
         for (kind, msg) in std::mem::take(&mut self.pending_notes) {
+            let lang = self.config.language;
+            let copyable = matches!(kind, NoteKind::Warning | NoteKind::Error);
+            let copy_text = copyable.then(|| msg.clone());
             let note = match kind {
                 NoteKind::Info => Notification::info(msg),
                 NoteKind::Success => Notification::success(msg),
                 NoteKind::Warning => Notification::warning(msg),
                 NoteKind::Error => Notification::error(msg),
+            };
+            let note = if let Some(copy_text) = copy_text {
+                note.action(move |_, _, _| {
+                    let copy_text = copy_text.clone();
+                    Button::new("copy-notification")
+                        .ghost()
+                        .label(t(lang, "コピー", "Copy"))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        })
+                })
+            } else {
+                note
             };
             window.push_notification(note, cx);
         }
