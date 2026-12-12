@@ -217,13 +217,7 @@ pub(crate) async fn run_codex_turn(
     mut t: CodexTurnRequest<'_>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let fingerprint = codex_fingerprint(
-        t.provider,
-        t.cwd,
-        t.target,
-        t.mcp_args,
-        t.mcp_hash,
-    );
+    let fingerprint = codex_fingerprint(t.provider, t.cwd, t.target, t.mcp_args, t.mcp_hash);
     let mut lease = t.pool.lease(t.session_id).await;
     lease.set_provider_id(&t.provider.id);
     // `review/start` and `thread/compact/start` take no model, effort or
@@ -1533,12 +1527,9 @@ mod tests {
 
     #[test]
     fn unknown_server_requests_are_not_approvals() {
-        assert!(codex_approval(
-            "item/tool/requestUserInput",
-            &json!({}),
-            &HashMap::new(),
-        )
-        .is_none());
+        assert!(
+            codex_approval("item/tool/requestUserInput", &json!({}), &HashMap::new(),).is_none()
+        );
     }
 
     #[test]

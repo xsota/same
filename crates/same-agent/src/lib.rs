@@ -15,8 +15,8 @@ pub mod slash;
 pub mod stats;
 
 pub use consolidation::{
-    consolidate_group, consolidate_project_memories, consolidate_session,
-    ConsolidationOutcome, GroupConsolidation,
+    consolidate_group, consolidate_project_memories, consolidate_session, ConsolidationOutcome,
+    GroupConsolidation,
 };
 pub use manager::{
     classify_provider_error, is_claude_subscription_error, is_quota_exceeded_error, AgentManager,

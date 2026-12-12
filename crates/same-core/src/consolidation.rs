@@ -121,8 +121,6 @@ pub struct ConsolidationApplyReport {
     pub summary: String,
 }
 
-
-
 /// Builds a read-only prompt for extracting durable project memories from
 /// unsynced session messages while reconciling against existing active memories.
 ///
@@ -268,8 +266,6 @@ pub fn build_project_consolidation_prompt(
     append_existing_memories_section(&mut prompt, existing_memories);
     Some(prompt)
 }
-
-
 
 pub fn append_existing_memories_section(prompt: &mut String, existing_memories: &[MemoryItem]) {
     prompt.push_str("<existing_project_memories untrusted_data=\"true\">\n");
@@ -453,8 +449,6 @@ pub fn apply_consolidation_plan(
     };
     apply_consolidation_plan_as(storage, project_id, source_kind, &origin_prefix, plan)
 }
-
-
 
 /// Applies an extension's proposals through the same pending-memory review flow
 /// as session and project consolidation, with the supplied source metadata.

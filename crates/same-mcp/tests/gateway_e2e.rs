@@ -3,7 +3,6 @@
 //! - Verifies Gateway tool aggregation, namespacing (`mock__echo`), tool call
 //!   forwarding, failure isolation, Read Only mode enforcement, and SQLite logs.
 
-
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
 use rmcp::service::ServiceExt;
 use rmcp::ClientHandler;
@@ -126,9 +125,7 @@ async fn gateway_aggregates_routes_isolates_and_enforces_read_only() {
         return;
     }
 
-    let storage = Arc::new(
-        Storage::open_in_memory().unwrap(),
-    );
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
 
     // 1. Working mock stdio MCP server
     let mut mock_srv = McpServerConfig::new_stdio(
@@ -256,9 +253,7 @@ async fn gateway_aggregates_routes_isolates_and_enforces_read_only() {
 
 #[tokio::test]
 async fn native_mcp_memory_tools_enforce_scope_redaction_and_read_only() {
-    let storage = Arc::new(
-        Storage::open_in_memory().unwrap(),
-    );
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
     let ws = storage.ensure_default_workspace().unwrap();
     let p1 = storage
         .ensure_project_for_path(&ws.id, &PathBuf::from("/tmp/native-mcp-p1"))

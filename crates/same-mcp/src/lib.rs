@@ -12,9 +12,8 @@ pub mod transport;
 pub use gateway::{serve_profile_stdio, McpGatewayServer};
 pub use health::{test_server_connection, McpHealthCheckResult};
 pub use native::{
-    NativeMcpPolicy,
-    NativeMcpRole, NativeToolOutcome, NativeToolProvider, NativeToolRegistry, NATIVE_SERVER_ID,
-    NATIVE_SERVER_NAME,
+    NativeMcpPolicy, NativeMcpRole, NativeToolOutcome, NativeToolProvider, NativeToolRegistry,
+    NATIVE_SERVER_ID, NATIVE_SERVER_NAME,
 };
 pub use permissions::{
     evaluate_tool_permission, ResolvedServerPolicy, ResolvedToolPolicy, ToolDecision,

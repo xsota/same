@@ -614,8 +614,10 @@ fn startup_repairs_orphans_for_standalone_retention_and_restore() -> Result<()> 
         let project = storage.create_project(&workspace.id, "Project", "/tmp/same-t7", "")?;
         let deleted = storage.create_quest(&project.id, "Deleted", "")?;
         let live = storage.create_quest(&project.id, "Live", "")?;
-        let orphan = storage.create_session(&project.id, Some(&deleted.id), "Orphan", "codex", None)?;
-        let linked = storage.create_session(&project.id, Some(&live.id), "Linked", "codex", None)?;
+        let orphan =
+            storage.create_session(&project.id, Some(&deleted.id), "Orphan", "codex", None)?;
+        let linked =
+            storage.create_session(&project.id, Some(&live.id), "Linked", "codex", None)?;
         storage.set_extension_enabled(QUEST_EXTENSION_ID, false)?;
         storage.with_conn(|conn| {
             conn.execute("DELETE FROM quests WHERE id = ?1", [&deleted.id])?;
@@ -634,11 +636,18 @@ fn startup_repairs_orphans_for_standalone_retention_and_restore() -> Result<()> 
     let storage = Storage::open_with(&db_path, storage_extensions())?;
     assert!(!storage.is_extension_enabled(QUEST_EXTENSION_ID)?);
     let visible = storage.list_sessions(&project.id)?;
-    let repaired = visible.iter().find(|session| session.id == orphan.id).unwrap();
+    let repaired = visible
+        .iter()
+        .find(|session| session.id == orphan.id)
+        .unwrap();
     assert!(repaired.group_id.is_none());
     assert_eq!(repaired.updated_at, orphan.updated_at);
     assert_eq!(
-        storage.get_session(&linked.id)?.unwrap().group_id.as_deref(),
+        storage
+            .get_session(&linked.id)?
+            .unwrap()
+            .group_id
+            .as_deref(),
         Some(live_quest.id.as_str())
     );
     let json = serde_json::to_value(repaired)?;
@@ -647,9 +656,10 @@ fn startup_repairs_orphans_for_standalone_retention_and_restore() -> Result<()> 
     let now = Utc::now() + chrono::Duration::days(3);
     let report = storage.apply_retention(now, Some(1), &[], false)?;
     assert_eq!(report.newly_archived_session_ids, vec![orphan.id.clone()]);
-    assert!(storage.list_archived()?.iter().any(|item| {
-        item.kind == ArchivedKind::Session && item.id == orphan.id
-    }));
+    assert!(storage
+        .list_archived()?
+        .iter()
+        .any(|item| { item.kind == ArchivedKind::Session && item.id == orphan.id }));
     storage.restore_session(&orphan.id, now)?;
     assert!(!storage.get_session(&orphan.id)?.unwrap().archived);
     drop(storage);

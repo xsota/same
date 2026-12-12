@@ -21,12 +21,10 @@ pub use config::{
     MAX_RETENTION_DAYS, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
 };
 pub use consolidation::{
-    apply_consolidation_plan, apply_consolidation_plan_as,
-    build_project_consolidation_prompt,
-    build_session_consolidation_prompt,
-    parse_consolidation_output, same_memory_consolidation_system_skill_md,
-    ConsolidationApplyReport, ConsolidationKind, ConsolidationPlan, ConsolidationProposalDraft,
-    ConsolidationRunRecord,
+    apply_consolidation_plan, apply_consolidation_plan_as, build_project_consolidation_prompt,
+    build_session_consolidation_prompt, parse_consolidation_output,
+    same_memory_consolidation_system_skill_md, ConsolidationApplyReport, ConsolidationKind,
+    ConsolidationPlan, ConsolidationProposalDraft, ConsolidationRunRecord,
 };
 pub use context::{
     ContextManager, HandoffPayload, HandoffRequest, DEFAULT_FULL_BUDGET_TOKENS,

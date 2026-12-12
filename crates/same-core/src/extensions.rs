@@ -356,13 +356,13 @@ mod tests {
             "same",
             "a.b",                               // too short (< 5) & 1-char segments
             "same.q",                            // segment < 2 chars
-            "Same.sample",                        // uppercase
-            "same.sample_1",                      // underscore not allowed
-            "same.sample/evil",                   // path separator
-            "same..sample",                       // empty segment
-            ".same.sample",                       // leading dot
-            "same.sample.",                       // trailing dot
-            "1same.sample",                       // starts with digit
+            "Same.sample",                       // uppercase
+            "same.sample_1",                     // underscore not allowed
+            "same.sample/evil",                  // path separator
+            "same..sample",                      // empty segment
+            ".same.sample",                      // leading dot
+            "same.sample.",                      // trailing dot
+            "1same.sample",                      // starts with digit
             "same.1quest",                       // segment starts with digit
             "aa.bb.cc.dd.ee",                    // > 4 segments
             &format!("same.{}", "a".repeat(33)), // segment > 32 chars
@@ -408,5 +408,4 @@ en = "Description"
         let empty_name = valid_toml.replace("en = \"Sample\"", "en = \"   \"");
         assert!(ExtensionDescriptor::from_toml_str(&empty_name).is_err());
     }
-
 }

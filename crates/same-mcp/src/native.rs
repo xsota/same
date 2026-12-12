@@ -6,7 +6,10 @@
 //! arbitrary `project_id` or bypass approval rules.
 
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
-use same_core::{build_memory_snippet, ContextManager, MemoryCategory, MemoryItem, MemorySearchQuery, MemoryStatus, Storage};
+use same_core::{
+    build_memory_snippet, ContextManager, MemoryCategory, MemoryItem, MemorySearchQuery,
+    MemoryStatus, Storage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;

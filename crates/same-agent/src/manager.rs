@@ -466,11 +466,7 @@ struct AcpDefaults {
 
 impl AgentManager {
     pub fn new(events: EventBus, runtime: tokio::runtime::Handle) -> Self {
-        Self::with_native_tools(
-            events,
-            runtime,
-            same_mcp::NativeToolRegistry::default(),
-        )
+        Self::with_native_tools(events, runtime, same_mcp::NativeToolRegistry::default())
     }
 
     pub fn with_native_tools(
@@ -1590,10 +1586,7 @@ impl AgentManager {
 
     pub fn validate_prompt_mode(provider: &ProviderConfig, mode: ApprovalMode) -> Result<()> {
         if mode == ApprovalMode::Plan && !Self::provider_capabilities(provider).supports_read_only {
-            anyhow::bail!(
-                "Provider '{}' does not support Plan mode",
-                provider.name
-            );
+            anyhow::bail!("Provider '{}' does not support Plan mode", provider.name);
         }
         Ok(())
     }
@@ -2405,9 +2398,7 @@ impl AgentManager {
                             } else {
                                 AutoAllow::InFullAccess
                             };
-                            if allow_automatic
-                                && auto.allows(mode_of(&modes, &same_session_id))
-                            {
+                            if allow_automatic && auto.allows(mode_of(&modes, &same_session_id)) {
                                 if let Some(opt) = options.iter().find(|o| o.kind == "allow_once") {
                                     responder.respond(PermissionDecision::Selected {
                                         option_id: opt.option_id.clone(),

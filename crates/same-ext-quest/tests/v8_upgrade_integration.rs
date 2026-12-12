@@ -441,7 +441,9 @@ fn repairs_missing_quest_archive_columns_when_v1_marker_already_exists() -> Resu
     )?;
     conn.pragma_update(None, "foreign_keys", true)?;
     assert!(!conn
-        .prepare("SELECT 1 FROM pragma_table_info('quests') WHERE name IN ('archived', 'archived_at')")?
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('quests') WHERE name IN ('archived', 'archived_at')"
+        )?
         .exists([])?);
     drop(conn);
 
@@ -495,10 +497,7 @@ fn rolled_back_quest_delete_detaches_sessions_via_trigger() -> Result<()> {
         stale_insert.is_err(),
         "expected insert with missing quest_id to be rejected"
     );
-    let stale_update = conn.execute(
-        "UPDATE sessions SET quest_id = 'q' WHERE id = 'leader'",
-        [],
-    );
+    let stale_update = conn.execute("UPDATE sessions SET quest_id = 'q' WHERE id = 'leader'", []);
     assert!(
         stale_update.is_err(),
         "expected update with missing quest_id to be rejected"

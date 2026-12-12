@@ -10,8 +10,8 @@ use crate::memory::{
 };
 use crate::models::{
     AgentRun, AgentRunStatus, ApprovalMode, ContextCheckpoint, HandoffMode, Message, MessageRole,
-    Project, ProviderSession, ProviderSessionStatus, Session, SessionStatus,
-    SessionWorkdir, StructuredContext, ToolCallRecord, WorkdirMode, Workspace,
+    Project, ProviderSession, ProviderSessionStatus, Session, SessionStatus, SessionWorkdir,
+    StructuredContext, ToolCallRecord, WorkdirMode, Workspace,
 };
 use crate::skills::{
     Skill, SkillAssignment, SkillDeployment, SkillDeploymentMethod, SkillDeploymentStatus,
@@ -3807,8 +3807,6 @@ mod tests {
         Ok(())
     }
 
-
-
     #[test]
     fn session_effort_round_trips() -> Result<()> {
         let storage = Storage::open_in_memory()?;
@@ -3844,10 +3842,6 @@ mod tests {
         assert_eq!(storage.list_sessions(&project.id)?[0].approval_mode, None);
         Ok(())
     }
-
-
-
-
 
     #[test]
     fn provider_session_crud_and_sync_cursor() -> Result<()> {
@@ -4001,12 +3995,4 @@ mod tests {
         assert!(storage.list_active_sessions()?.is_empty());
         Ok(())
     }
-
-
-
-
-
-
-
-
 }

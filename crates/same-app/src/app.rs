@@ -57,12 +57,12 @@ use same_agent::{
 use same_core::paths::simplify_path;
 use same_core::{
     format_env_pairs, parse_env_pairs, AgentRun, AgentRunStatus, AppConfig, AppPaths, ApprovalMode,
-    ColorTheme, ContextEnvironment, ContextManager, EventBus, ExecMode,
-    HandoffMode, HandoffRequest, Language, Message, MessageRole, ModelInfo, PermissionRequest,
-    Project, ProviderConfig, ProviderEnvScope, ProviderKind, ProviderSession,
-    ProviderSessionStatus, SameEvent, Session, SessionStatus, SessionWorkdir, SlashCommandInfo,
-    Storage, SubmitKey, ThemeMode, ToolCallRecord, ToolCallStatus, WorkdirMode, Workspace,
-    MAX_CONCURRENT_SESSIONS, MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
+    ColorTheme, ContextEnvironment, ContextManager, EventBus, ExecMode, HandoffMode,
+    HandoffRequest, Language, Message, MessageRole, ModelInfo, PermissionRequest, Project,
+    ProviderConfig, ProviderEnvScope, ProviderKind, ProviderSession, ProviderSessionStatus,
+    SameEvent, Session, SessionStatus, SessionWorkdir, SlashCommandInfo, Storage, SubmitKey,
+    ThemeMode, ToolCallRecord, ToolCallStatus, WorkdirMode, Workspace, MAX_CONCURRENT_SESSIONS,
+    MAX_FONT_SIZE, MIN_CONCURRENT_SESSIONS, MIN_FONT_SIZE,
 };
 use same_ext_quest::Quest;
 use same_ext_quest::QuestStore;

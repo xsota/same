@@ -5,7 +5,6 @@
 
 use same_ext_quest::QuestCrud;
 
-use same_ext_quest::QuestStore;
 use super::{settings_card, settings_header, settings_row, NoteKind, SameAppView, SettingsSection};
 use crate::i18n::t;
 use chrono::{Local, Utc};
@@ -22,6 +21,7 @@ use same_core::worktree::{
     repo_root,
 };
 use same_core::{ArchivedItem, ArchivedKind, Language, RetentionReport, MAX_RETENTION_DAYS};
+use same_ext_quest::QuestStore;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

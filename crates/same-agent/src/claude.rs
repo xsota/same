@@ -1002,11 +1002,7 @@ fn format_claude_rule_suggestions(suggestions: &[Value]) -> String {
 
 /// The control response for a `can_use_tool` request. `choice` is the
 /// selected option id; `None` (stopped or dismissed) denies and interrupts.
-fn claude_permission_response(
-    request_id: &str,
-    request: &Value,
-    choice: Option<&str>,
-) -> Value {
+fn claude_permission_response(request_id: &str, request: &Value, choice: Option<&str>) -> Value {
     let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
     let decision = match choice {
         Some("allow") => json!({"behavior": "allow", "updatedInput": input}),

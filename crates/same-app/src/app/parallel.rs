@@ -3,22 +3,13 @@
 
 use same_ext_quest::QuestCrud;
 
-use same_ext_quest::QuestStore;
 use super::*;
 use same_core::{
-    create_worktree,
-    current_branch,
-    default_worktree_path,
-    has_uncommitted_changes,
-    is_git_repo,
-    merge_worktree_branch,
-    remove_worktree,
-    repo_root,
-    unique_worktree_branch,
-    HandoffMode,
-    SessionWorkdir,
-    WorkdirMode,
+    create_worktree, current_branch, default_worktree_path, has_uncommitted_changes, is_git_repo,
+    merge_worktree_branch, remove_worktree, repo_root, unique_worktree_branch, HandoffMode,
+    SessionWorkdir, WorkdirMode,
 };
+use same_ext_quest::QuestStore;
 
 #[derive(Default, Clone)]
 pub(super) struct SessionUiState {
@@ -339,7 +330,8 @@ impl SameAppView {
     /// "No project" the Quest's own folder (created if missing).
     pub(super) fn quest_root_dir(project: &Project, quest_id: &str) -> PathBuf {
         if project.scratch {
-            let dir = same_ext_quest::scratch::scratch_quest_dir(Path::new(&project.workdir), quest_id);
+            let dir =
+                same_ext_quest::scratch::scratch_quest_dir(Path::new(&project.workdir), quest_id);
             Self::ensure_dir(&dir);
             dir
         } else {

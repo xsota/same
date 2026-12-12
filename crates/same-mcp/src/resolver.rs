@@ -25,7 +25,6 @@ pub struct ExtensionMcpContext {
     pub disabled_policy_fields: BTreeMap<String, serde_json::Value>,
 }
 
-
 #[derive(Debug, Clone, Default)]
 pub struct McpScopeContext {
     pub extension: Option<ExtensionMcpContext>,
@@ -301,6 +300,4 @@ mod tests {
             .servers
             .is_empty());
     }
-
-
 }

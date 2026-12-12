@@ -1819,54 +1819,42 @@ impl SameAppView {
                                                     .child(tool.exposed_name.clone()),
                                             )
                                             .child(
-                                                div()
-                                                    .h_flex()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "mcp-tool-perm-{}",
-                                                            tool.exposed_name
-                                                        )))
-                                                        .xsmall()
-                                                        .label(match perm {
-                                                            McpPermissionMode::Allow => "Allow",
-                                                            McpPermissionMode::Ask => {
-                                                                "Ask (blocked)"
-                                                            }
-                                                            McpPermissionMode::Deny => "Deny",
-                                                        })
-                                                        .when(
-                                                            perm == McpPermissionMode::Allow,
-                                                            |b| b.primary(),
-                                                        )
-                                                        .when(
-                                                            perm != McpPermissionMode::Allow,
-                                                            |b| b.ghost(),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                let next = if perm
-                                                                    == McpPermissionMode::Allow
-                                                                {
-                                                                    McpPermissionMode::Deny
-                                                                } else {
-                                                                    McpPermissionMode::Allow
-                                                                };
-                                                                let _ = this
-                                                                    .mcp_ui
-                                                                    .registry
-                                                                    .set_tool_rule(&McpToolRule {
-                                                                        server_id: sid_perm.clone(),
-                                                                        tool_name: tname_perm
-                                                                            .clone(),
-                                                                        permission: next,
-                                                                        read_only_safe: false,
-                                                                    });
-                                                                this.refresh_mcp_state();
-                                                                cx.notify();
+                                                div().h_flex().gap_1().child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "mcp-tool-perm-{}",
+                                                        tool.exposed_name
+                                                    )))
+                                                    .xsmall()
+                                                    .label(match perm {
+                                                        McpPermissionMode::Allow => "Allow",
+                                                        McpPermissionMode::Ask => "Ask (blocked)",
+                                                        McpPermissionMode::Deny => "Deny",
+                                                    })
+                                                    .when(perm == McpPermissionMode::Allow, |b| {
+                                                        b.primary()
+                                                    })
+                                                    .when(perm != McpPermissionMode::Allow, |b| {
+                                                        b.ghost()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let next =
+                                                            if perm == McpPermissionMode::Allow {
+                                                                McpPermissionMode::Deny
+                                                            } else {
+                                                                McpPermissionMode::Allow
+                                                            };
+                                                        let _ = this.mcp_ui.registry.set_tool_rule(
+                                                            &McpToolRule {
+                                                                server_id: sid_perm.clone(),
+                                                                tool_name: tname_perm.clone(),
+                                                                permission: next,
+                                                                read_only_safe: false,
                                                             },
-                                                        )),
-                                                    ),
+                                                        );
+                                                        this.refresh_mcp_state();
+                                                        cx.notify();
+                                                    })),
+                                                ),
                                             ),
                                     )
                                     .when(!tool.description.is_empty(), |el| {
