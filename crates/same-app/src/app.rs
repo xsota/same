@@ -13171,14 +13171,15 @@ impl Render for SameAppView {
                 NoteKind::Error => Notification::error(msg),
             };
             let note = if let Some(copy_text) = copy_text {
-                note.action(move |_, _, _| {
+                note.action(move |_, _, cx| {
                     let copy_text = copy_text.clone();
                     Button::new("copy-notification")
                         .ghost()
                         .label(t(lang, "コピー", "Copy"))
-                        .on_click(move |_, _, cx| {
+                        .on_click(cx.listener(move |note, _, window, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        })
+                            note.dismiss(window, cx);
+                        }))
                 })
             } else {
                 note
