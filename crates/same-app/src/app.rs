@@ -13181,6 +13181,7 @@ impl Render for SameAppView {
                             note.dismiss(window, cx);
                         }))
                 })
+                .autohide(true)
             } else {
                 note
             };
