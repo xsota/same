@@ -91,7 +91,10 @@ const OPENCODE_SOURCES: &[UpstreamVersionSource] = &[UpstreamVersionSource::GitH
     repo: "opencode",
 }];
 
-const ANTIGRAVITY_SOURCES: &[UpstreamVersionSource] = &[];
+const ANTIGRAVITY_SOURCES: &[UpstreamVersionSource] = &[UpstreamVersionSource::GitHubReleases {
+    owner: "google-antigravity",
+    repo: "antigravity-cli",
+}];
 
 const SELF_UPDATE_UPDATE: &[&str] = &["update"];
 const SELF_UPDATE_UPGRADE: &[&str] = &["upgrade"];
@@ -155,7 +158,7 @@ static BUILTIN_SPECS: &[ProviderUpdateSpec] = &[
         canonical_id: "antigravity",
         command_names: &["agy"],
         version_sources: ANTIGRAVITY_SOURCES,
-        release_notes_url: Some("https://antigravity.google/cli"),
+        release_notes_url: Some("https://github.com/google-antigravity/antigravity-cli/releases"),
         npm_package: None,
         homebrew: None,
         winget_id: None,
@@ -317,6 +320,21 @@ mod tests {
         assert!(resolve_spec(&unrelated).is_none());
         let grok = sample_provider("custom", r"C:\Users\a\grok.exe", ProviderKind::Acp);
         assert_eq!(resolve_spec(&grok).unwrap().canonical_id, "grok");
+    }
+
+    #[test]
+    fn antigravity_acp_uses_official_cli_releases() {
+        let mut provider = sample_provider("custom-acp", r"C:\Users\a\agy.exe", ProviderKind::Acp);
+        provider.args.push("acp".into());
+        let spec = resolve_spec(&provider).unwrap();
+        assert_eq!(spec.canonical_id, "antigravity");
+        assert_eq!(
+            spec.version_sources,
+            &[UpstreamVersionSource::GitHubReleases {
+                owner: "google-antigravity",
+                repo: "antigravity-cli",
+            }]
+        );
     }
 
     #[test]
