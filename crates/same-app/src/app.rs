@@ -5,16 +5,21 @@ mod command_palette;
 mod ext;
 mod extensions;
 mod global_inbox;
+mod markdown_cache;
 mod mcp;
 mod memory;
 mod model_picker;
 mod nav;
+mod open_file;
 mod parallel;
+mod prompt_start;
 mod provider_updates;
+mod refresh;
 mod responsive;
 mod retention;
 mod skills;
 mod token_stats;
+mod ui_pump;
 mod usage;
 
 use crate::i18n::t;
@@ -377,6 +382,9 @@ impl Default for LiveDraft {
 /// session so manual scrolling through history reuses parsed Markdown without
 /// dropping state on virtualization or growing memory without bound.
 const MAX_SESSION_MARKDOWN_VIEWS: usize = 128;
+/// Maximum number of parsed plan-card `TextViewState`s retained (plans are rare per
+/// session, so this comfortably covers a scrolled history).
+const MAX_PLAN_MARKDOWN_VIEWS: usize = 16;
 /// Conservative minimum-row height hint for unmeasured feed items so scrollbar
 /// geometry and upward scrolling stay stable without overestimating short rows
 /// or forcing `ListState::measure_all()`.
@@ -455,6 +463,21 @@ fn apply_markdown_body_sync(
 
 enum UiAsyncMsg {
     Event(SameEvent),
+    /// A chat prompt was composed off the UI thread; sent just before its
+    /// agent starts.
+    PromptPrepared {
+        session_id: String,
+        run_id: String,
+        provider_session_id: Option<String>,
+        withheld_context: bool,
+        prefix: prompt_start::PrefixOwed,
+    },
+    /// How starting a chat prompt ended.
+    PromptStartFinished {
+        session_id: String,
+        run_id: String,
+        outcome: prompt_start::PromptStartOutcome,
+    },
     /// A provider check, tagged with the scope and check generation it belongs to.
     ProviderCheck {
         scope: ProviderEnvScope,
@@ -566,6 +589,25 @@ enum UiAsyncMsg {
         generation: u64,
         result: same_mcp::McpHealthCheckResult,
     },
+    /// Settings → Skills: managed skills re-read (and re-hashed) off the UI thread.
+    SkillsReloaded(skills::SkillsReload),
+    /// Settings → Skills: `SKILL.md` (and related files) of the selected skill.
+    SkillMdLoaded(skills::SkillMdLoad),
+    /// Settings → Memory: list, proposal counters and selected item's details.
+    MemoryLoaded(Box<memory::MemoryRefresh>),
+    /// Settings → Memory: history / superseded target of the selected item.
+    MemoryDetailsLoaded(memory::MemoryDetails),
+    /// Settings → MCP Servers: servers, assignments, tool rules and call logs.
+    McpStateLoaded(mcp::McpReload),
+    /// Settings → Archive: archived sessions and quests.
+    ArchivedItemsLoaded {
+        generation: u64,
+        result: Result<Vec<same_core::ArchivedItem>, String>,
+    },
+    /// Settings → Extensions: entries and enabled flags.
+    ExtensionsLoaded(extensions::ExtensionsReload),
+    /// Files tab: the file being opened, or the open file re-read from disk.
+    OpenFileLoaded(open_file::FileLoad),
 }
 
 enum UpdateState {
@@ -727,6 +769,8 @@ pub struct SameAppView {
     /// Per-Quest summaries of every project (sidebar rows, Board rail, global inbox).
     quest_digests: HashMap<String, ext::quest::inbox::QuestDigest>,
     global_inbox: global_inbox::GlobalInboxState,
+    /// Inbox items keyed by a fingerprint of their inputs (`SameAppView::inbox_items`).
+    inbox_cache: global_inbox::InboxCache,
     command_palette: command_palette::CommandPaletteState,
     /// Quest whose deletion awaits the confirmation dialog.
     pending_quest_delete: Option<String>,
@@ -752,6 +796,9 @@ pub struct SameAppView {
     /// Bounded handoff cache of recently finalized `TextViewState` instances for the
     /// active session, avoiding reparse flicker on finalize and catching late parses.
     session_markdown_views: VecDeque<FinalizedMarkdownView>,
+    /// Parsed plan-card markdown by message ID (bounded; cleared with
+    /// `session_markdown_views`).
+    plan_markdown_views: markdown_cache::MarkdownViewCache,
     pending_permissions: Vec<PermissionRequest>,
     /// Question cards waiting for answers.
     pending_inputs: Vec<PendingInput>,
@@ -797,6 +844,10 @@ pub struct SameAppView {
     quotas: HashMap<String, QuotaEntry>,
     /// Providers with a usage-limit fetch in flight.
     quotas_fetching: HashSet<String>,
+    /// When the periodic quota tick last ran (limits resetting since then need a redraw).
+    quota_tick_at: Option<DateTime<Utc>>,
+    /// When session rows' relative times were last checked (`tick_relative_times`).
+    relative_times_tick_at: Option<DateTime<Utc>>,
     /// Per-provider generation counter to discard in-flight quota fetches
     /// started before a login or provider config change.
     quota_generations: HashMap<String, u64>,
@@ -889,7 +940,8 @@ pub struct SameAppView {
     opened_file_path: Option<PathBuf>,
     opened_file_saved: String,
     file_dirty: bool,
-    reload_open_file_pending: bool,
+    /// Background reads of the open file (`open_file.rs`).
+    open_file_loads: open_file::OpenFileLoads,
     file_editor_input: Entity<TextareaState>,
     git_info: GitInfo,
 
@@ -951,8 +1003,12 @@ pub struct SameAppView {
     session_ui_states: HashMap<String, parallel::SessionUiState>,
     /// Active run tracking per session (captures the turn's exec_mode and workdir).
     active_runs: HashMap<String, parallel::ActiveRunInfo>,
+    /// Chat prompts still being prepared off the UI thread, by session.
+    pending_prompt_starts: HashMap<String, prompt_start::PendingPromptStart>,
     /// Settings → Archive list (loaded when the page opens).
     archived_items: Vec<same_core::ArchivedItem>,
+    /// Tags Settings → Archive background loads (see [`refresh::RefreshGeneration`]).
+    archived_generation: refresh::RefreshGeneration,
     background_alerts: Vec<parallel::BackgroundAlert>,
     pending_provider_switch: Option<parallel::PendingProviderSwitch>,
     pending_worktree_confirm: Option<parallel::PendingWorktreeConfirm>,
@@ -1050,12 +1106,50 @@ impl SameAppView {
 
         // Pump async messages into GPUI view state without polling.
         // Drain all queued messages in one update pass to coalesce rapid
-        // streaming deltas and avoid redundant full-view re-renders.
+        // streaming deltas and avoid redundant full-view re-renders; a batch of
+        // only streaming output also waits out the current frame (`ui_pump`).
         cx.spawn(async move |this, cx| {
-            while let Some(first) = ui_rx.recv().await {
+            let mut last_notify: Option<std::time::Instant> = None;
+            let mut channel_open = true;
+            while channel_open {
+                let Some(first) = ui_rx.recv().await else {
+                    break;
+                };
                 let mut batch = vec![first];
                 while let Ok(next) = ui_rx.try_recv() {
                     batch.push(next);
+                }
+                if batch.iter().all(ui_pump::is_streaming_msg) {
+                    if let Some(wait) =
+                        ui_pump::stream_coalesce_wait(last_notify, std::time::Instant::now())
+                    {
+                        // The deadline is fixed: later arrivals never push it back.
+                        let mut deadline = cx.background_executor().timer(wait);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                // Deadline first: under `biased;` a steady stream of
+                                // deltas must never starve the flush.
+                                _ = &mut deadline => break,
+                                msg = ui_rx.recv() => {
+                                    let Some(msg) = msg else {
+                                        // Closed: apply what we have, then stop.
+                                        channel_open = false;
+                                        break;
+                                    };
+                                    let mut flush_now = !ui_pump::is_streaming_msg(&msg);
+                                    batch.push(msg);
+                                    while let Ok(next) = ui_rx.try_recv() {
+                                        flush_now |= !ui_pump::is_streaming_msg(&next);
+                                        batch.push(next);
+                                    }
+                                    if flush_now {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 let updated = this.update(cx, |view, cx| {
                     let mut needs_notify = false;
@@ -1071,9 +1165,12 @@ impl SameAppView {
                     if needs_notify {
                         cx.notify();
                     }
+                    needs_notify
                 });
-                if updated.is_err() {
-                    break;
+                match updated {
+                    Ok(true) => last_notify = Some(std::time::Instant::now()),
+                    Ok(false) => {}
+                    Err(_) => break,
                 }
             }
         })
@@ -1245,6 +1342,9 @@ impl SameAppView {
 
         // Stop agent processes on quit so none outlive the app.
         subscriptions.push(cx.on_app_quit(|this: &mut Self, _| {
+            for pending in this.pending_prompt_starts.values() {
+                pending.cancel();
+            }
             let mgr = this.agent_manager.clone();
             let running: Vec<String> = this.live_drafts.keys().cloned().collect();
             let task = this.rt.spawn(async move {
@@ -1283,6 +1383,11 @@ impl SameAppView {
             window,
             |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    // While SKILL.md is still loading the editor holds a
+                    // placeholder; programmatic/stray changes must not mark it dirty.
+                    if this.skills_ui.skill_md_loading {
+                        return;
+                    }
                     let cur = this.skills_ui.editor_input.read(cx).value().to_string();
                     this.skills_ui.editor_dirty = cur != this.skills_ui.editor_saved;
                     cx.notify();
@@ -1338,6 +1443,7 @@ impl SameAppView {
             quest_done_group_open: false,
             quest_digests: HashMap::new(),
             global_inbox: global_inbox::GlobalInboxState::new(cx),
+            inbox_cache: Default::default(),
             command_palette: command_palette::CommandPaletteState::new(window, cx),
             pending_quest_delete: None,
             board_pane_was_overlay: false,
@@ -1354,6 +1460,7 @@ impl SameAppView {
             live_drafts: HashMap::new(),
             live_markdown_view: None,
             session_markdown_views: VecDeque::new(),
+            plan_markdown_views: markdown_cache::MarkdownViewCache::new(MAX_PLAN_MARKDOWN_VIEWS),
             pending_permissions: vec![],
             pending_inputs: vec![],
             approval_focus: cx.focus_handle(),
@@ -1373,6 +1480,8 @@ impl SameAppView {
             default_wsl_model_target: None,
             quotas: HashMap::new(),
             quotas_fetching: HashSet::new(),
+            quota_tick_at: None,
+            relative_times_tick_at: None,
             quota_generations: HashMap::new(),
             stats: HashMap::new(),
             stats_fetching: HashSet::new(),
@@ -1439,7 +1548,7 @@ impl SameAppView {
             opened_file_path: None,
             opened_file_saved: String::new(),
             file_dirty: false,
-            reload_open_file_pending: false,
+            open_file_loads: Default::default(),
             file_editor_input,
             git_info: GitInfo::default(),
             show_new_project_form: false,
@@ -1481,7 +1590,9 @@ impl SameAppView {
             ),
             session_ui_states: HashMap::new(),
             active_runs: HashMap::new(),
+            pending_prompt_starts: HashMap::new(),
             archived_items: Vec::new(),
+            archived_generation: refresh::RefreshGeneration::default(),
             background_alerts: Vec::new(),
             pending_provider_switch: None,
             pending_worktree_confirm: None,
@@ -1515,7 +1626,10 @@ impl SameAppView {
         app.apply_placeholders(window, cx);
         app.reload_project_state(window, cx);
         app.providers_settings_scope = app.workspace_provider_scope();
-        app.reload_skills_state();
+        // Show the skills SQLite already knows about, then re-hash their folders on
+        // disk in the background instead of blocking the first frame on it.
+        app.reload_skills_state_fast();
+        app.reload_skills_state_async();
         app.trigger_external_skill_discovery();
         app.refresh_provider_checks();
         if app.config.provider_updates.auto_check_enabled {
@@ -1528,8 +1642,9 @@ impl SameAppView {
                 .timer(provider_updates::PROVIDER_UPDATE_TICK)
                 .await;
             let alive = this.update(cx, |view, cx| {
-                view.tick_provider_updates();
-                cx.notify();
+                if view.tick_provider_updates() {
+                    cx.notify();
+                }
             });
             if alive.is_err() {
                 break;
@@ -1542,8 +1657,12 @@ impl SameAppView {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(usage::QUOTA_TICK).await;
             let alive = this.update(cx, |view, cx| {
-                view.tick_quotas();
-                cx.notify();
+                // Both run every tick (each records when it last ran).
+                let quotas_changed = view.tick_quotas();
+                let clock_changed = view.tick_relative_times();
+                if quotas_changed || clock_changed {
+                    cx.notify();
+                }
             });
             if alive.is_err() {
                 break;
@@ -1764,6 +1883,18 @@ impl SameAppView {
             .find_provider(id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| id.to_string())
+    }
+
+    /// Periodic clock tick: whether a session row's relative time ("now", "5m", "2h", …)
+    /// reads differently than at the last tick.
+    fn tick_relative_times(&mut self) -> bool {
+        let now = Utc::now();
+        let Some(since) = self.relative_times_tick_at.replace(now) else {
+            return true;
+        };
+        self.sessions
+            .iter()
+            .any(|s| rel_time_changed(s.updated_at, since, now))
     }
 
     fn session_title(&self, s: &Session) -> String {
@@ -2211,6 +2342,7 @@ impl SameAppView {
         if known_empty {
             self.clear_turn_anchor();
             self.session_markdown_views.clear();
+            self.plan_markdown_views.clear();
             self.selected_tool_turn_id = None;
             self.tools_visible_limit = TOOLS_HISTORY_PAGE_SIZE;
             self.messages.clear();
@@ -2306,6 +2438,7 @@ impl SameAppView {
             self.selected_prompt_skills.clear();
             self.messages.clear();
             self.session_markdown_views.clear();
+            self.plan_markdown_views.clear();
             self.live_markdown_view = None;
             self.selected_tool_turn_id = None;
             self.tools_visible_limit = TOOLS_HISTORY_PAGE_SIZE;
@@ -2369,6 +2502,7 @@ impl SameAppView {
     fn reload_messages(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.clear_turn_anchor();
         self.session_markdown_views.clear();
+        self.plan_markdown_views.clear();
         self.selected_tool_turn_id = None;
         self.tools_visible_limit = TOOLS_HISTORY_PAGE_SIZE;
         if let Some(sid) = self.selected_session_id.as_deref() {
@@ -2495,6 +2629,8 @@ impl SameAppView {
             self.file_entries.clear();
             self.git_info = GitInfo::default();
             self.cached_worktrees.clear();
+            // A file picked in the previous checkout must not open once it lands.
+            self.cancel_open_file_loads();
         }
         if let Some(root) = root_opt {
             // Clear editor path if it points into a different checkout (e.g.
@@ -2502,8 +2638,7 @@ impl SameAppView {
             // no unsaved edits, so saving cannot write to the wrong checkout.
             if let Some(ref open_path) = self.opened_file_path {
                 if !open_path.starts_with(&root) && !self.file_dirty {
-                    self.opened_file_path = None;
-                    self.opened_file_saved.clear();
+                    self.clear_open_file();
                 }
             }
             self.reload_workspace_files_only(cx);
@@ -2979,6 +3114,7 @@ impl SameAppView {
             return;
         }
         if self.is_session_running(&sid) {
+            self.cancel_pending_prompt_start(&sid);
             let mgr = self.agent_manager.clone();
             let s = sid.clone();
             self.rt.spawn(async move { mgr.cancel_session(&s).await });
@@ -3059,8 +3195,7 @@ impl SameAppView {
         self.selected_session_id = target_session_id;
         self.pending_provider_switch = None;
         self.pending_worktree_confirm = None;
-        self.opened_file_path = None;
-        self.file_dirty = false;
+        self.clear_open_file();
         self.active_view = MainView::Chat;
         self.confirm_delete = None;
         if !self.file_filter_input.read(cx).value().is_empty() {
@@ -3256,83 +3391,6 @@ impl SameAppView {
         }
     }
 
-    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let lang = self.config.language;
-        if self.file_dirty && self.opened_file_path.as_ref() != Some(&path) {
-            self.note(
-                NoteKind::Warning,
-                t(
-                    lang,
-                    "未保存の変更を破棄しました",
-                    "Discarded unsaved changes",
-                ),
-            );
-        }
-        let too_big = std::fs::metadata(&path)
-            .map(|m| m.len() > MAX_OPEN_FILE_BYTES)
-            .unwrap_or(false);
-        if too_big {
-            self.note(
-                NoteKind::Warning,
-                t(
-                    lang,
-                    "ファイルが大きすぎて開けません (2MB 超)",
-                    "File too large to open (> 2 MB)",
-                ),
-            );
-            return;
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                self.opened_file_path = Some(path);
-                self.opened_file_saved = content.clone();
-                self.file_dirty = false;
-                self.file_editor_input.update(cx, |ta, cx| {
-                    ta.set_value(content, window, cx);
-                });
-            }
-            Err(_) => self.note(
-                NoteKind::Warning,
-                t(
-                    lang,
-                    "テキストファイルとして開けません",
-                    "Cannot open as a text file",
-                ),
-            ),
-        }
-    }
-
-    /// Picks up changes made on disk (e.g. by an agent) to the open file.
-    /// Unsaved edits are never overwritten; the user is told instead.
-    fn reload_open_file_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.opened_file_path.clone() else {
-            return;
-        };
-        let Ok(disk) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        if disk == self.opened_file_saved {
-            return;
-        }
-        let lang = self.config.language;
-        if self.file_dirty {
-            self.note(
-                NoteKind::Warning,
-                t(
-                    lang,
-                    "開いているファイルがディスク上で変更されました。保存すると上書きします",
-                    "The open file changed on disk. Saving will overwrite it",
-                ),
-            );
-            // Remember the disk version so the warning is shown once.
-            self.opened_file_saved = disk;
-            return;
-        }
-        self.opened_file_saved = disk.clone();
-        self.file_editor_input
-            .update(cx, |ta, cx| ta.set_value(disk, window, cx));
-    }
-
     fn save_open_file(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.opened_file_path.clone() else {
             return;
@@ -3341,6 +3399,7 @@ impl SameAppView {
         let content = self.file_editor_input.read(cx).value().to_string();
         match std::fs::write(&path, &content) {
             Ok(()) => {
+                self.invalidate_open_file_reloads();
                 self.opened_file_saved = content;
                 self.file_dirty = false;
                 self.reload_workspace_files(cx);
@@ -4159,6 +4218,30 @@ impl SameAppView {
                     self.mcp_ui.health.insert(result.server_id.clone(), result);
                 }
             }
+            UiAsyncMsg::SkillsReloaded(reload) => {
+                return (self.apply_skills_reload(reload), false);
+            }
+            UiAsyncMsg::SkillMdLoaded(load) => {
+                return (self.apply_skill_md_load(load), false);
+            }
+            UiAsyncMsg::MemoryLoaded(refresh) => {
+                return (self.apply_memory_refresh(*refresh), false);
+            }
+            UiAsyncMsg::MemoryDetailsLoaded(details) => {
+                return (self.apply_memory_details(details), false);
+            }
+            UiAsyncMsg::McpStateLoaded(reload) => {
+                return (self.apply_mcp_reload(reload), false);
+            }
+            UiAsyncMsg::ArchivedItemsLoaded { generation, result } => {
+                return (self.apply_archived_items(generation, result), false);
+            }
+            UiAsyncMsg::ExtensionsLoaded(reload) => {
+                return (self.apply_extensions_reload(reload), false);
+            }
+            UiAsyncMsg::OpenFileLoaded(load) => {
+                return (self.on_file_loaded(load), false);
+            }
             UiAsyncMsg::UpdateChecked { result, manual } => {
                 let lang = self.config.language;
                 match result {
@@ -4461,6 +4544,27 @@ impl SameAppView {
                     self.invalidate_and_refresh_quotas(Some(&pid_for_quota));
                 }
             }
+            UiAsyncMsg::PromptPrepared {
+                session_id,
+                run_id,
+                provider_session_id,
+                withheld_context,
+                prefix,
+            } => {
+                self.on_prompt_prepared(
+                    session_id,
+                    &run_id,
+                    provider_session_id,
+                    withheld_context,
+                    prefix,
+                );
+                return (false, false);
+            }
+            UiAsyncMsg::PromptStartFinished {
+                session_id,
+                run_id,
+                outcome,
+            } => self.on_prompt_start_finished(session_id, &run_id, outcome),
             UiAsyncMsg::Event(ev) => return self.handle_same_event(ev, cx),
         }
         (true, false)
@@ -4929,7 +5033,7 @@ impl SameAppView {
             | SameEvent::SkillEnabled { .. }
             | SameEvent::SkillDisabled { .. }
             | SameEvent::SkillAssignmentChanged { .. } => {
-                self.reload_skills_state();
+                self.reload_skills_state_async();
             }
             SameEvent::SkillSyncStarted { .. } => {
                 self.skills_ui.syncing = true;
@@ -4957,7 +5061,7 @@ impl SameAppView {
             | SameEvent::McpServerDeleted { .. }
             | SameEvent::McpAssignmentChanged { .. }
             | SameEvent::McpConfigChanged => {
-                self.refresh_mcp_state();
+                self.refresh_mcp_state_async();
             }
             SameEvent::MemoryCreated { .. }
             | SameEvent::MemoryUpdated { .. }
@@ -4966,7 +5070,7 @@ impl SameAppView {
                 self.refresh_memory_state(cx);
             }
             SameEvent::ExtensionStateChanged { .. } => {
-                self.refresh_extensions_state();
+                self.refresh_extensions_state_async();
             }
         }
         (true, false)
@@ -5204,7 +5308,7 @@ impl SameAppView {
             self.reload_workspace_files_only(cx);
             self.reload_git_and_worktrees_async(false);
             // The agent may have edited the file that is open in the panel.
-            self.reload_open_file_pending = true;
+            self.reload_open_file_from_disk();
         }
     }
 
@@ -5497,15 +5601,9 @@ impl SameAppView {
         }
 
         let workdir_mode = self.session_workdir_mode(&session.id);
-        let quest_enabled = self.quest_extension_enabled_from_storage();
-        // Load the Quest attached to this session (if any) directly from SQLite so handover
-        // and MCP updates are always authoritative. When `same.quest` is disabled, omit
-        // Quest context and Quest MCP tools while letting the session continue normally.
-        let session_quest = load_prompt_quest(&self.storage, &session, &project.id, quest_enabled);
-        let active_leader_quest = session_quest
-            .as_ref()
-            .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
-        let is_party_leader = quest_enabled && active_leader_quest.is_some();
+        // Quest context and the Party Leader MCP role are resolved off the UI
+        // thread from SQLite (see `prompt_start`); the approval mode does not
+        // depend on them.
         let mode = self.session_mode(&session);
 
         if AgentManager::validate_prompt_mode(&provider, mode).is_err() {
@@ -5534,20 +5632,23 @@ impl SameAppView {
 
         // Combine skills picked from the `+` menu with any `$skill-name` mentions in text.
         let mut explicit_skills = picked_skills.clone();
-        let available_skills = self.available_prompt_skills();
-        for mentioned_name in skills::extract_dollar_skill_names(&text) {
-            if let Some(found) = available_skills
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&mentioned_name))
-            {
-                if !explicit_skills.iter().any(|s| s.name == found.name) {
-                    explicit_skills.push(found.clone());
+        if text.contains('$') {
+            let available_skills = self.available_prompt_skills();
+            for mentioned_name in skills::extract_dollar_skill_names(&text) {
+                if let Some(found) = available_skills
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&mentioned_name))
+                {
+                    if !explicit_skills.iter().any(|s| s.name == found.name) {
+                        explicit_skills.push(found.clone());
+                    }
                 }
             }
         }
         let picked_skill_names: Vec<String> =
             picked_skills.iter().map(|s| s.name.clone()).collect();
 
+        let mut new_title = None;
         if session.title == DEFAULT_SESSION_TITLE {
             let first_line = text
                 .lines()
@@ -5566,21 +5667,15 @@ impl SameAppView {
                     }
                 });
             let first_line = first_line.as_str();
-            let mut new_title: String = first_line.chars().take(40).collect();
+            let mut title: String = first_line.chars().take(40).collect();
             if first_line.chars().count() > 40 {
-                new_title.push('…');
+                title.push('…');
             }
-            let _ = self.storage.update_session_meta(
-                &session.id,
-                Some(&new_title),
-                None,
-                None,
-                None,
-                None,
-            );
             if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session.id) {
-                s.title = new_title;
+                s.title = title.clone();
             }
+            // Persisted off the UI thread, before the user message.
+            new_title = Some(title);
         }
 
         let model = session
@@ -5620,23 +5715,19 @@ impl SameAppView {
         };
         let should_anchor = self.should_anchor_new_turn();
         let viewport = self.feed.viewport_bounds();
-        // `self.messages` already holds the selected session's messages in memory;
-        // avoid a synchronous SQLite full-history read + JSON parse on every send.
-        let prior_messages = self.messages.clone();
         let user_msg_id = user_msg.id.clone();
         let user_msg_content = user_msg.content.clone();
-        let _ = self.storage.append_message(&user_msg);
-        self.messages.push(user_msg);
 
-        // Move the session to the top of the list, like most chat apps.
-        if let Some(pos) = self.sessions.iter().position(|s| s.id == session.id) {
-            let s = self.sessions.remove(pos);
-            self.sessions.insert(0, s);
-        }
-
-        let cwd = self.ensure_session_workdir(&session.id).unwrap_or_else(|| {
-            Self::session_base_workdir(&project, &session.id, session.group_id.as_deref())
-        });
+        // Never touches the disk: a missing "No project" folder is created
+        // off the UI thread, before the agent uses it.
+        let cwd = self
+            .effective_workdir_for_session(&session.id)
+            .unwrap_or_else(|| {
+                Self::session_base_workdir(&project, &session.id, session.group_id.as_deref())
+            });
+        let scratch_root = Path::new(&project.workdir);
+        let ensure_dir = (project.scratch && cwd.starts_with(scratch_root) && cwd != scratch_root)
+            .then(|| cwd.clone());
         let norm_workdir = simplify_path(&cwd.to_string_lossy());
         let exec_key = self.exec_mode_key();
         let handoff_mode = self.session_handoff_mode(&session.id);
@@ -5648,338 +5739,57 @@ impl SameAppView {
         // Keep Fresh active until a turn succeeds (cleared in finalize_live_draft)
         // so retries after a failed start never leak pre-Fresh history.
         let consume_fresh = ui_fresh || persisted_fresh;
-
-        // Resolve reusable ProviderSession for `(session, provider, exec_mode, workdir)`.
-        // Only suppress reuse on the initial turn of an explicit Fresh handoff;
-        // subsequent turns on the newly created native session continue normally.
-        let active_ps = if consume_fresh {
-            None
-        } else {
-            self.storage
-                .get_active_provider_session(&session.id, &provider.id, exec_key, &norm_workdir)
-                .ok()
-                .flatten()
-        };
         let is_default_project_workdir = workdir_mode == WorkdirMode::Shared
             && norm_workdir
                 == simplify_path(
                     &Self::session_base_workdir(&project, &session.id, session.group_id.as_deref())
                         .to_string_lossy(),
                 );
-        let has_any_provider_sessions = !self
-            .storage
-            .list_provider_sessions(&session.id)
-            .unwrap_or_default()
-            .is_empty();
-        let external_session_id = active_ps
-            .as_ref()
-            .map(|ps| ps.external_session_id.clone())
-            .or_else(|| {
-                // Only fall back to legacy unscoped `session.external_session_id`
-                // when still on the default project workdir and no scoped
-                // `provider_sessions` exist yet.
-                if !consume_fresh && is_default_project_workdir && !has_any_provider_sessions {
-                    session.external_session_id.clone()
-                } else {
-                    None
-                }
-            });
 
-        let mut base_prompt = text.clone();
-        if external_session_id.is_none() && prior_messages.is_empty() {
-            if let Some(quest) = session_quest.as_ref().filter(|q| !q.goal.trim().is_empty()) {
-                base_prompt = format!(
-                    "[Quest: {}]\nGoal: {}\n\n{}",
-                    quest.title, quest.goal, base_prompt
-                );
-            }
+        // `self.messages` already holds the selected session's messages in memory;
+        // avoid a SQLite full-history read. History is never handed off on a
+        // Fresh turn, so it is not copied then.
+        let had_prior_messages = !self.messages.is_empty();
+        let prior_messages = if consume_fresh || !had_prior_messages {
+            Vec::new()
+        } else {
+            self.messages.clone()
+        };
+        self.messages.push(user_msg.clone());
+
+        // Move the session to the top of the list, like most chat apps.
+        if let Some(pos) = self.sessions.iter().position(|s| s.id == session.id) {
+            let s = self.sessions.remove(pos);
+            self.sessions.insert(0, s);
         }
 
-        // Build Project/Global Memory context prefix (strictly scoped to the active project,
-        // secret-redacted, framed as untrusted reference data, plus mandatory memory usage guidance).
         let proj_mem_enabled = self.is_project_memory_enabled(&project.id);
         let global_mem_enabled = self
             .config
             .memory
             .is_global_enabled_for_project(&project.id);
-        let memory_prefix: Option<String> = if proj_mem_enabled || global_mem_enabled {
-            let proj_memories = if proj_mem_enabled {
-                self.storage
-                    .list_memories_for_injection(
-                        same_core::MemoryScope::Project,
-                        Some(&project.id),
-                        200,
-                    )
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let personal_memories = if global_mem_enabled {
-                self.storage
-                    .list_memories_for_injection(same_core::MemoryScope::Personal, None, 50)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let payload = same_core::MemoryContextBuilder::build_injection(
-                if proj_mem_enabled {
-                    Some(project.id.as_str())
-                } else {
-                    None
-                },
-                &proj_memories,
-                &personal_memories,
-                &same_core::MemoryInjectionOptions {
-                    budget_tokens: self.config.memory.inject_budget_tokens,
-                    include_personal: global_mem_enabled,
-                    native_mcp_enabled: proj_mem_enabled || global_mem_enabled,
-                },
-            );
-            payload.rendered_prompt
-        } else {
-            None
-        };
-
-        let quest_state_snapshot: Option<String> = active_leader_quest.map(|q| {
-            let latest_plan = self
-                .storage
-                .get_latest_quest_plan(&q.id, &q.project_id)
-                .ok()
-                .flatten();
-            let questions = self
-                .storage
-                .list_quest_questions(&q.id, &q.project_id)
-                .unwrap_or_default();
-            same_ext_quest::QuestContextBuilder::build_leader_context(
-                q,
-                latest_plan.as_ref(),
-                &questions,
-            )
-        });
-        let quest_leader_prefix: Option<String> = quest_state_snapshot.as_ref().map(|state| {
-            if consume_fresh {
-                // On Fresh handoff, keep only the role skill and omit prior conversation-derived
-                // Quest snapshot data so sensitive history is not silently disclosed.
-                format!(
-                    "{}\n\n",
-                    same_ext_quest::same_party_leader_system_skill_md()
-                )
-            } else {
-                format!(
-                    "{}\n\n{}\n\n",
-                    same_ext_quest::same_party_leader_system_skill_md(),
-                    state
-                )
-            }
-        });
-
-        let session_prefix: Option<String> =
-            match (memory_prefix.as_deref(), quest_leader_prefix.as_deref()) {
-                (Some(mp), Some(qp)) => Some(format!("{mp}{qp}")),
-                (Some(mp), None) => Some(mp.to_string()),
-                (None, Some(qp)) => Some(qp.to_string()),
-                (None, None) => None,
-            };
-
-        // Inject memory + Party Leader prefix on brand-new provider sessions (or explicit Fresh handoff),
-        // or on the first real turn after a slash command took a new session's first turn.
         let prefix_owed = self.pending_session_prefix.contains(&session.id);
-        // The prompt without the session prefix, for fallbacks that add it themselves.
-        let unprefixed_base = base_prompt.clone();
-        if external_session_id.is_none() || consume_fresh || prefix_owed {
-            match session_prefix {
-                Some(_) if agent_command.is_some() => {
-                    // A command must reach the agent as typed: owe the prefix.
-                    self.pending_session_prefix.insert(session.id.clone());
-                }
-                Some(ref prefix) => {
-                    base_prompt = format!("{prefix}{base_prompt}");
-                    self.pending_session_prefix.remove(&session.id);
-                }
-                None => {
-                    self.pending_session_prefix.remove(&session.id);
-                }
-            }
-        }
+        let effort = self.prompt_effort(
+            &provider,
+            self.session_model_target(&session).as_deref(),
+            model.as_deref(),
+            Some(&session.id),
+            session.effort.clone(),
+        );
 
-        // Build Context Handoff (delta sync on resume, or Smart/Full handoff on new provider session).
-        let mut full_prompt = base_prompt.clone();
-        let mut fallback_handoff_prompt: Option<String> = if external_session_id.is_some() {
-            session_prefix
-                .as_ref()
-                .map(|prefix| format!("{prefix}{unprefixed_base}"))
-        } else {
-            None
-        };
-
-        // Respect any persisted Fresh history cutoff so pre-Fresh messages are
-        // never disclosed on retries or later native-session fallbacks.
-        let raw_handoff_messages: &[Message] = match session.handoff_cutoff_message_id.as_deref() {
-            Some(cutoff_id) => match prior_messages.iter().position(|m| m.id == cutoff_id) {
-                Some(pos) => &prior_messages[pos + 1..],
-                None => &prior_messages,
-            },
-            None => &prior_messages,
-        };
-        // If Global Memory is disabled for this project, strip any prior Personal Memory
-        // tool outputs before building a provider handoff so opted-out Global Memory
-        // never crosses into a new provider session.
-        let filtered_handoff_messages: Vec<Message>;
-        let handoff_messages: &[Message] = if !global_mem_enabled {
-            filtered_handoff_messages = raw_handoff_messages
-                .iter()
-                .map(|m| {
-                    if m.tool_calls.is_empty() {
-                        return m.clone();
-                    }
-                    let mut cloned = m.clone();
-                    for tc in &mut cloned.tool_calls {
-                        let mentions_personal = tc
-                            .output
-                            .as_deref()
-                            .is_some_and(same_core::tool_output_contains_personal_memory);
-                        if mentions_personal {
-                            tc.output = Some(
-                                "[Global Memory tool output omitted: Global Memory is disabled for this project]"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    cloned
-                })
-                .collect();
-            &filtered_handoff_messages
-        } else {
-            raw_handoff_messages
-        };
-
-        if !handoff_messages.is_empty() && !consume_fresh {
-            let env_snapshot = ContextEnvironment {
-                workdir: norm_workdir.clone(),
-                branch: same_core::current_branch(&cwd),
-                workdir_mode,
-            };
-            let existing_cp = self
-                .storage
-                .get_latest_context_checkpoint(&session.id)
-                .ok()
-                .flatten();
-            let from_provider = prior_messages
-                .iter()
-                .rev()
-                .find_map(|m| m.provider_id.as_deref());
-            if external_session_id.is_some() {
-                // Reusing an existing native session: if we have a scoped
-                // ProviderSession, send only the unsynced delta since its cursor.
-                if let Some(ref ps) = active_ps {
-                    let delta_payload = ContextManager::build_handoff_payload(&HandoffRequest {
-                        session_id: &session.id,
-                        mode: handoff_mode,
-                        messages: handoff_messages,
-                        last_synced_message_id: ps.last_synced_message_id.as_deref(),
-                        existing_checkpoint: existing_cp.as_ref(),
-                        environment: env_snapshot.clone(),
-                        max_budget_tokens: None,
-                        from_provider_id: from_provider,
-                        to_provider_id: &provider.id,
-                    });
-                    if let Some(prefix) = delta_payload.rendered_prompt {
-                        full_prompt = format!("{prefix}{base_prompt}");
-                    }
-                }
-                // Always prepare a fallback handoff prompt when resuming any
-                // external ID (including legacy sessions) in case native resume fails.
-                let fb_payload = ContextManager::build_handoff_payload(&HandoffRequest {
-                    session_id: &session.id,
-                    mode: handoff_mode,
-                    messages: handoff_messages,
-                    last_synced_message_id: None,
-                    existing_checkpoint: existing_cp.as_ref(),
-                    environment: env_snapshot,
-                    max_budget_tokens: None,
-                    from_provider_id: from_provider,
-                    to_provider_id: &provider.id,
-                });
-                if let Some(fb_prefix) = fb_payload.rendered_prompt {
-                    let combined = match session_prefix.as_deref() {
-                        Some(sp) => format!("{sp}{fb_prefix}{unprefixed_base}"),
-                        None => format!("{fb_prefix}{base_prompt}"),
-                    };
-                    fallback_handoff_prompt = Some(combined);
-                }
-            } else {
-                let payload = ContextManager::build_handoff_payload(&HandoffRequest {
-                    session_id: &session.id,
-                    mode: handoff_mode,
-                    messages: handoff_messages,
-                    last_synced_message_id: None,
-                    existing_checkpoint: existing_cp.as_ref(),
-                    environment: env_snapshot,
-                    max_budget_tokens: None,
-                    from_provider_id: from_provider,
-                    to_provider_id: &provider.id,
-                });
-                if let Some(cp) = payload.new_checkpoint {
-                    let _ = self.storage.insert_context_checkpoint(&cp);
-                }
-                if let Some(prefix) = payload.rendered_prompt {
-                    full_prompt = format!("{prefix}{base_prompt}");
-                }
-            }
-        }
-
-        // On resumed Party Leader turns, always prepend the latest Quest state snapshot
-        // so structured question answers and approval changes entered in the UI are visible.
-        if external_session_id.is_some() && !consume_fresh {
-            if let Some(ref state) = quest_state_snapshot {
-                full_prompt = format!("{state}\n\n{full_prompt}");
-            }
-        }
-
-        // An agent slash command must reach the agent as typed (it only runs
-        // as a command at the start of the message), without SAME's context.
-        // Context left out this way stays unsynced for the next real turn.
-        let withheld_context = agent_command.is_some() && full_prompt != base_prompt;
-        if agent_command.is_some() {
-            full_prompt = text.clone();
-            fallback_handoff_prompt = None;
-        }
-        let codex_command = agent_command.as_ref().and_then(|c| c.codex.clone());
-
-        let exec = self.exec_pref();
-        // A command is sent as typed: `$skill` mentions in it must not add a
-        // skill header in front of the `/name`.
-        let explicit_skill_pairs: Vec<(String, PathBuf)> = if agent_command.is_some() {
-            Vec::new()
-        } else {
-            explicit_skills
-                .into_iter()
-                .map(|s| (s.name, s.skill_md_path))
-                .collect()
-        };
-
+        // Registered at once so the turn counts as running (no double send)
+        // and Stop works while the prompt is prepared. The provider session
+        // and withheld context are filled in by `PromptPrepared`.
         let run_id = Uuid::new_v4().to_string();
-        let run_record = AgentRun {
-            id: run_id.clone(),
-            session_id: session.id.clone(),
-            provider_session_id: active_ps.as_ref().map(|p| p.id.clone()),
-            provider_id: provider.id.clone(),
-            model: model.clone(),
-            status: AgentRunStatus::Running,
-            started_at: Utc::now(),
-            finished_at: None,
-            error: None,
-        };
-        let _ = self.storage.insert_agent_run(&run_record);
         self.active_runs.insert(
             session.id.clone(),
             parallel::ActiveRunInfo {
                 run_id: run_id.clone(),
-                provider_session_id: active_ps.as_ref().map(|p| p.id.clone()),
+                provider_session_id: None,
                 exec_mode_key: exec_key.to_string(),
                 workdir: norm_workdir.clone(),
-                withheld_context,
-                slash_command: agent_command.map(|c| c.name),
+                withheld_context: false,
+                slash_command: agent_command.as_ref().map(|c| c.name.clone()),
             },
         );
 
@@ -6020,69 +5830,58 @@ impl SameAppView {
         self.sync_feed();
         self.scroll_feed_to_end();
 
-        let effort = self.prompt_effort(
-            &provider,
-            self.session_model_target(&session).as_deref(),
-            model.as_deref(),
-            Some(&session.id),
-            session.effort.clone(),
-        );
-        let start_res = self.agent_manager.try_start_prompt(PromptRequest {
-            session_id: session.id.clone(),
-            external_session_id,
+        // Persisting the turn, composing the prompt (SQLite, `git`) and
+        // starting the agent all happen off the UI thread.
+        let pending = prompt_start::PendingPromptStart::new(run_id.clone());
+        let cancelled = pending.flag();
+        self.pending_prompt_starts
+            .insert(session.id.clone(), pending);
+        let job = prompt_start::PromptStartJob {
+            storage: self.storage.clone(),
+            run_id,
+            cached_branch: self.cached_branch_for_path(&cwd),
+            project_id: self.selected_project_id.clone(),
+            workspace_id: Some(project.workspace_id.clone()),
+            db_path: self.paths.db_file.clone(),
+            skill_synchronizer: self.skills_ui.synchronizer.clone(),
+            skill_resolution: self.skills_ui.resolution.clone(),
+            memory_budget_tokens: self.config.memory.inject_budget_tokens,
+            default_mode: self.config.default_approval_mode,
+            exec: self.exec_pref(),
+            session,
+            project,
             provider,
             model,
             effort,
+            text,
+            user_msg,
+            new_title,
+            prior_messages,
+            had_prior_messages,
             cwd,
-            prompt: full_prompt,
-            attachments,
-            exec,
+            ensure_dir,
+            norm_workdir,
+            workdir_mode,
+            is_default_project_workdir,
+            exec_key,
             mode,
-            fallback_handoff_prompt,
-            codex_command,
-            skill_delivery: None,
-            skill_sync: Some(same_agent::PromptSkillSync {
-                synchronizer: self.skills_ui.synchronizer.clone(),
-                project_id: self.selected_project_id.clone(),
-                resolution: self.skills_ui.resolution.clone(),
-                explicit_skills: explicit_skill_pairs,
-            }),
-            mcp_context: Some(same_agent::PromptMcpContext {
-                storage: self.storage.clone(),
-                db_path: self.paths.db_file.clone(),
-                workspace_id: self.current_project().map(|p| p.workspace_id.clone()),
-                project_id: self.selected_project_id.clone(),
-                extension: Some(same_ext_quest::mcp::quest_mcp_context(
-                    if quest_enabled && is_party_leader {
-                        same_ext_quest::mcp::PARTY_LEADER
-                    } else {
-                        same_mcp::NativeMcpRole::StandardSession
-                    },
-                    session_quest.as_ref().map(|quest| quest.id.clone()),
-                    None,
-                    None,
-                    false,
-                    false,
-                    quest_enabled,
-                )),
-                native_mcp_enabled: proj_mem_enabled
-                    || global_mem_enabled
-                    || (quest_enabled && is_party_leader),
-                allow_project_memory: proj_mem_enabled,
-                allow_personal_memory_read: global_mem_enabled,
-            }),
-        });
-        if let Err(err) = start_res {
-            self.live_drafts.remove(&session.id);
-            self.active_runs.remove(&session.id);
-            self.active_session_meta.remove(&session.id);
-            let err_str = format!("{err:#}");
-            let _ = self
-                .storage
-                .finish_agent_run(&run_id, AgentRunStatus::Failed, Some(&err_str));
-            self.note(NoteKind::Warning, err_str);
-            self.mark_feed_tail_dirty();
-        }
+            handoff_mode,
+            consume_fresh,
+            prefix_owed,
+            agent_command,
+            proj_mem_enabled,
+            global_mem_enabled,
+            attachments,
+            explicit_skills: explicit_skills
+                .into_iter()
+                .map(|s| (s.name, s.skill_md_path))
+                .collect(),
+        };
+        let mgr = self.agent_manager.clone();
+        let tx = self.ui_tx.clone();
+        let handle = self.rt.handle().clone();
+        self.rt
+            .spawn_blocking(move || job.run(cancelled, mgr, tx, handle));
     }
 
     /// The current session's earlier prompts, newest first, without the
@@ -6345,24 +6144,26 @@ impl SameAppView {
                     self.check_provider_updates_for_scope(scope, false);
                 }
             }
+            // The pages below keep showing their cached data and refresh it in the
+            // background, so opening Settings never blocks on SQLite or disk I/O.
             SettingsSection::Memory => {
                 self.refresh_memory_state_on_open();
             }
             SettingsSection::Mcp => {
-                self.refresh_mcp_state();
+                self.refresh_mcp_state_async();
             }
             SettingsSection::Skills => {
-                self.reload_skills_state();
+                self.reload_skills_state_async();
                 self.trigger_external_skill_discovery();
             }
             SettingsSection::Extensions => {
-                self.refresh_extensions_state();
+                self.refresh_extensions_state_async();
             }
             SettingsSection::Usage => {
                 self.refresh_usage_on_open();
             }
             SettingsSection::Archive => {
-                self.reload_archived_items();
+                self.reload_archived_items_async();
             }
             SettingsSection::General | SettingsSection::Appearance | SettingsSection::About => {}
         }
@@ -6613,7 +6414,16 @@ fn decode_models_cache(text: &str, multiple_scopes: bool) -> ModelCache {
 }
 
 fn rel_time(dt: DateTime<Utc>, lang: Language) -> String {
-    let secs = (Utc::now() - dt).num_seconds().max(0);
+    rel_time_at(dt, Utc::now(), lang)
+}
+
+/// Whether the [`rel_time`] label of `dt` reads differently at `now` than at `since`.
+fn rel_time_changed(dt: DateTime<Utc>, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    rel_time_at(dt, since, Language::En) != rel_time_at(dt, now, Language::En)
+}
+
+fn rel_time_at(dt: DateTime<Utc>, now: DateTime<Utc>, lang: Language) -> String {
+    let secs = (now - dt).num_seconds().max(0);
     match lang {
         Language::Ja => match secs {
             0..=59 => "たった今".to_string(),
@@ -12431,6 +12241,104 @@ impl SameAppView {
             })
     }
 
+    /// Rows `range` of the Files tab tree (called by its `uniform_list` for the visible
+    /// rows only). Every row is one line high: names are truncated, never wrapped.
+    fn render_file_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let lang = self.config.language;
+        let filtering = !self.file_filter_input.read(cx).value().trim().is_empty();
+        let end = range.end.min(self.file_entries.len());
+        let start = range.start.min(end);
+        self.file_entries[start..end]
+            .iter()
+            .map(|entry| {
+                let name = if filtering {
+                    entry.rel_path.clone()
+                } else {
+                    entry
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| entry.rel_path.clone())
+                };
+                let path = entry.path.clone();
+                let menu_path = entry.path.clone();
+                let row_id = {
+                    use std::hash::{Hash as _, Hasher as _};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    entry.path.hash(&mut hasher);
+                    SharedString::from(format!("file-entry-{:016x}", hasher.finish()))
+                };
+                let is_dir = entry.is_dir;
+                let expanded = self.expanded_dirs.contains(&entry.path);
+                let selected = self.opened_file_path.as_ref() == Some(&entry.path);
+                let icon = if is_dir {
+                    if expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    }
+                } else {
+                    " "
+                };
+                list_row(row_id, selected, &theme)
+                    .py(px(2.0))
+                    .text_xs()
+                    .pl(px(8.0 + entry.depth as f32 * 14.0))
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground)
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(is_dir, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(name),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_dir {
+                            if !this.expanded_dirs.remove(&path) {
+                                this.expanded_dirs.insert(path.clone());
+                            }
+                            this.reload_workspace_files_only(cx);
+                        } else {
+                            this.open_file(path.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        let reveal_path = menu_path.clone();
+                        let copy_path = menu_path.clone();
+                        menu.item(
+                            PopupMenuItem::new(reveal_in_file_manager_label(lang, is_dir))
+                                .on_click(move |_, _, _| {
+                                    reveal_in_file_manager(&reveal_path, is_dir);
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t(lang, "パスをコピー", "Copy Path")).on_click(
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_path.to_string_lossy().to_string(),
+                                    ));
+                                },
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn render_files_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
@@ -12444,7 +12352,7 @@ impl SameAppView {
             .min_h_0()
             .gap_2()
             .child(Input::new(&self.file_filter_input).xsmall().cleanable(true))
-            // File tree
+            // File tree (virtualized: only the visible rows are built each frame)
             .child({
                 let tree = div()
                     .id("files-tree-scroll")
@@ -12456,7 +12364,6 @@ impl SameAppView {
                         d.flex_1().min_h(px(56.0)).max_h(px(120.0))
                     })
                     .when(!file_open, |d| d.flex_1().min_h_0())
-                    .overflow_y_scroll()
                     .when(self.file_entries.is_empty(), |el| {
                         el.child(
                             div()
@@ -12470,85 +12377,20 @@ impl SameAppView {
                                 }),
                         )
                     })
-                    .children(self.file_entries.iter().map(|entry| {
-                        let name = if filtering {
-                            entry.rel_path.clone()
-                        } else {
-                            entry
-                                .path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| entry.rel_path.clone())
-                        };
-                        let path = entry.path.clone();
-                        let menu_path = entry.path.clone();
-                        let row_id = {
-                            use std::hash::{Hash as _, Hasher as _};
-                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                            entry.path.hash(&mut hasher);
-                            SharedString::from(format!("file-entry-{:016x}", hasher.finish()))
-                        };
-                        let is_dir = entry.is_dir;
-                        let expanded = self.expanded_dirs.contains(&entry.path);
-                        let selected = self.opened_file_path.as_ref() == Some(&entry.path);
-                        let icon = if is_dir {
-                            if expanded {
-                                "▾"
-                            } else {
-                                "▸"
-                            }
-                        } else {
-                            " "
-                        };
-                        list_row(row_id, selected, &theme)
-                            .py(px(2.0))
-                            .text_xs()
-                            .pl(px(8.0 + entry.depth as f32 * 14.0))
-                            .child(
-                                div()
-                                    .w(px(10.0))
-                                    .flex_shrink_0()
-                                    .text_color(theme.muted_foreground)
-                                    .child(icon),
+                    .when(!self.file_entries.is_empty(), |el| {
+                        el.child(
+                            gpui::uniform_list(
+                                "files-tree-list",
+                                self.file_entries.len(),
+                                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                    this.render_file_rows(range, cx)
+                                }),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .when(is_dir, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .child(name),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if is_dir {
-                                    if !this.expanded_dirs.remove(&path) {
-                                        this.expanded_dirs.insert(path.clone());
-                                    }
-                                    this.reload_workspace_files_only(cx);
-                                } else {
-                                    this.open_file(path.clone(), window, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .context_menu(move |menu, _, _| {
-                                let reveal_path = menu_path.clone();
-                                let copy_path = menu_path.clone();
-                                menu.item(
-                                    PopupMenuItem::new(reveal_in_file_manager_label(lang, is_dir))
-                                        .on_click(move |_, _, _| {
-                                            reveal_in_file_manager(&reveal_path, is_dir);
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new(t(lang, "パスをコピー", "Copy Path"))
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_path.to_string_lossy().to_string(),
-                                            ));
-                                        }),
-                                )
-                            })
-                    }));
+                            .flex_1()
+                            .min_h_0()
+                            .text_xs(),
+                        )
+                    });
                 if let Some(workdir) = root_workdir {
                     tree.context_menu(move |menu, _, _| {
                         let workdir = workdir.clone();
@@ -12675,8 +12517,7 @@ impl SameAppView {
                                                         ),
                                                     );
                                                 }
-                                                this.opened_file_path = None;
-                                                this.file_dirty = false;
+                                                this.clear_open_file();
                                                 cx.notify();
                                             })),
                                     ),
@@ -12698,24 +12539,32 @@ impl SameAppView {
         let lang = self.config.language;
         let mono = theme.mono_font_family.clone();
 
+        let has_diff = !self.git_info.diff.trim().is_empty();
+        let diff_rows = self.git_info.diff_lines.lines.len();
+        // Branch and status keep their natural height (status scrolls on its own past a
+        // cap and gives way first when space is short); the diff list takes the rest, at
+        // least a few rows, so it is height-bounded and virtualizes.
         div()
-            .id("git-tab-scroll")
             .v_flex()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .gap_2()
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(accent_text())
                     .child(format!("⎇ {}", self.git_info.branch)),
             )
-            .child(section_label(t(lang, "変更ファイル", "Changes"), &theme))
+            .child(section_label(t(lang, "変更ファイル", "Changes"), &theme).flex_shrink_0())
             .child(
                 div()
+                    .id("git-status-scroll")
                     .v_flex()
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
                     .p_2()
                     .rounded(px(4.0))
                     .bg(theme.background)
@@ -12740,44 +12589,84 @@ impl SameAppView {
                             }),
                     ),
             )
-            .child(section_label("Diff", &theme))
-            .when(self.git_info.diff.trim().is_empty(), |el| {
+            .child(section_label("Diff", &theme).flex_shrink_0())
+            .when(!has_diff, |el| {
                 el.child(div().text_xs().text_color(theme.muted_foreground).child(t(
                     lang,
                     "差分はありません (未追跡ファイルは含みません)",
                     "No diff (untracked files are not shown)",
                 )))
             })
-            .child(div().v_flex().text_xs().font_family(mono).children(
-                self.git_info.diff.lines().take(1500).map(|line| {
-                    let (color, bg) = if line.starts_with('+') && !line.starts_with("+++") {
-                        (
-                            Hsla::from(status_green()),
-                            Some(Hsla::from(status_green()).opacity(0.08)),
-                        )
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        (
-                            Hsla::from(status_red()),
-                            Some(Hsla::from(status_red()).opacity(0.08)),
-                        )
-                    } else if line.starts_with("@@") {
-                        (Hsla::from(accent_text()), None)
-                    } else if line.starts_with("diff ") {
-                        (theme.foreground, Some(theme.secondary))
+            .when(has_diff && diff_rows > 0, |el| {
+                el.child(
+                    gpui::uniform_list(
+                        "git-diff-list",
+                        diff_rows,
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            this.render_diff_rows(range, cx)
+                        }),
+                    )
+                    // Lines stay unwrapped (one row each) and scroll sideways; the list
+                    // is as wide as its longest line.
+                    .with_horizontal_sizing_behavior(
+                        gpui::ListHorizontalSizingBehavior::Unconstrained,
+                    )
+                    .with_width_from_item(Some(self.git_info.diff_lines.widest))
+                    .flex_1()
+                    .min_h(px(100.0))
+                    .font_family(mono)
+                    .text_xs(),
+                )
+            })
+    }
+
+    /// Rows `range` of the Git tab diff (called by its `uniform_list` for the visible
+    /// rows only).
+    fn render_diff_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let lines = &self.git_info.diff_lines.lines;
+        let end = range.end.min(lines.len());
+        let start = range.start.min(end);
+        lines[start..end]
+            .iter()
+            .map(|line| {
+                let (color, bg) = if line.starts_with('+') && !line.starts_with("+++") {
+                    (
+                        Hsla::from(status_green()),
+                        Some(Hsla::from(status_green()).opacity(0.08)),
+                    )
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    (
+                        Hsla::from(status_red()),
+                        Some(Hsla::from(status_red()).opacity(0.08)),
+                    )
+                } else if line.starts_with("@@") {
+                    (Hsla::from(accent_text()), None)
+                } else if line.starts_with("diff ") {
+                    (theme.foreground, Some(theme.secondary))
+                } else {
+                    (theme.muted_foreground, None)
+                };
+                div()
+                    .w_full()
+                    .px_1()
+                    .whitespace_nowrap()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .text_color(color)
+                    .when_some(bg, |d, bg| d.bg(bg))
+                    .child(if line.is_empty() {
+                        SharedString::new_static(" ")
                     } else {
-                        (theme.muted_foreground, None)
-                    };
-                    div()
-                        .px_1()
-                        .text_color(color)
-                        .when_some(bg, |d, bg| d.bg(bg))
-                        .child(if line.is_empty() {
-                            " ".to_string()
-                        } else {
-                            line.to_string()
-                        })
-                }),
-            ))
+                        SharedString::from(line.clone())
+                    })
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn render_logs_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -12815,7 +12704,6 @@ impl SameAppView {
                     .v_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .p_2()
                     .rounded(px(4.0))
                     .bg(theme.background)
@@ -12828,8 +12716,65 @@ impl SameAppView {
                             "No logs yet",
                         )))
                     })
-                    .children(self.logs.iter().map(|line| div().child(line.clone()))),
+                    .when(!self.logs.is_empty(), |el| {
+                        // Measured by the longest entry (in bytes: cheap, and close
+                        // enough to pick the widest row of a monospace list).
+                        let widest = self
+                            .logs
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(ix, line)| (line.len(), std::cmp::Reverse(*ix)))
+                            .map_or(0, |(ix, _)| ix);
+                        el.child(
+                            gpui::uniform_list(
+                                "logs-list",
+                                self.logs.len(),
+                                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                    this.render_log_rows(range, cx)
+                                }),
+                            )
+                            .with_horizontal_sizing_behavior(
+                                gpui::ListHorizontalSizingBehavior::Unconstrained,
+                            )
+                            .with_width_from_item(Some(widest))
+                            .flex_1()
+                            .min_h_0(),
+                        )
+                    }),
             )
+    }
+
+    /// Rows `range` of the Logs tab (called by its `uniform_list` for the visible rows
+    /// only). One row per entry: lines are not wrapped, and an entry holding several
+    /// lines (e.g. a formatted error chain) is shown on one row.
+    fn render_log_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mono = cx.theme().mono_font_family.clone();
+        let end = range.end.min(self.logs.len());
+        let start = range.start.min(end);
+        self.logs[start..end]
+            .iter()
+            .map(|line| {
+                let text = if line.contains(['\n', '\r']) {
+                    let parts: Vec<&str> = line
+                        .split(['\n', '\r'])
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    SharedString::from(parts.join(" ⏎ "))
+                } else {
+                    SharedString::from(line.clone())
+                };
+                div()
+                    .whitespace_nowrap()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .child(text)
+                    .into_any_element()
+            })
+            .collect()
     }
 }
 
@@ -13124,10 +13069,9 @@ impl Render for SameAppView {
             self.show_right_panel = false;
         }
         self.chat_panel_was_overlay = chat_overlay;
-        if std::mem::take(&mut self.reload_open_file_pending) {
-            self.reload_open_file_from_disk(window, cx);
-        }
+        self.apply_pending_file_loads(window, cx);
         self.apply_pending_skill_draft(window, cx);
+        self.apply_pending_skill_editor_content(window, cx);
         self.ensure_input_fields(window, cx);
         if std::mem::take(&mut self.focus_settings_root) && self.active_view == MainView::Settings {
             self.commit_rename(cx);
@@ -13189,7 +13133,7 @@ impl Render for SameAppView {
         }
 
         let theme = cx.theme().clone();
-        let inbox_items = self.collect_inbox_items();
+        let inbox_items = self.inbox_items();
         let right_panel_overlay = self.chat_right_panel_layout().1;
         let resizing_sidebar = self.active_sidebar_resize.is_some();
         div()
@@ -13402,7 +13346,7 @@ impl Render for SameAppView {
                 el.child(d)
             })
             .when_some(self.render_quest_delete_dialog(cx), |el, d| el.child(d))
-            .when_some(self.render_inbox_panel(inbox_items, cx), |el, p| {
+            .when_some(self.render_inbox_panel(&inbox_items, cx), |el, p| {
                 el.child(p)
             })
             .when_some(self.render_command_palette(cx), |el, p| el.child(p))
@@ -13655,6 +13599,34 @@ mod tests {
         assert_eq!(user_markdown("a\nb"), "a  \nb");
         assert_eq!(user_markdown("```\nx\ny\n```\nz"), "```\nx\ny\n```\nz");
         assert_eq!(user_markdown("a\n\nb"), "a  \n\nb");
+    }
+
+    #[test]
+    fn rel_time_changes_only_when_its_label_does() {
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let dt = at("2026-12-14T10:00:00Z");
+        // "now" -> "1m": redraw.
+        assert!(rel_time_changed(
+            dt,
+            at("2026-12-14T10:00:30Z"),
+            at("2026-12-14T10:01:30Z")
+        ));
+        // "2h" both times: no redraw.
+        assert!(!rel_time_changed(
+            dt,
+            at("2026-12-14T12:10:00Z"),
+            at("2026-12-14T12:11:00Z")
+        ));
+        // Hour boundary "59m" -> "1h": redraw.
+        assert!(rel_time_changed(
+            dt,
+            at("2026-12-14T10:59:30Z"),
+            at("2026-12-14T11:00:30Z")
+        ));
+        assert_eq!(
+            rel_time_at(dt, at("2026-12-14T10:05:00Z"), Language::Ja),
+            "5分前"
+        );
     }
 
     #[test]

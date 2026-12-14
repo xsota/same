@@ -1730,6 +1730,40 @@ impl Storage {
         Ok(())
     }
 
+    /// Optimistic compare-and-swap update of the disk-derived metadata of a skill
+    /// (`description`, `content_hash`, `updated_at`) only.
+    ///
+    /// The row is updated only if its `path` and `content_hash` still match the values
+    /// observed when the disk scan started, so concurrent rename/move/toggle/save
+    /// operations are never clobbered. Returns `true` when a row was updated.
+    pub fn update_skill_disk_metadata(
+        &self,
+        skill_id: &str,
+        expected_path: &str,
+        expected_content_hash: &str,
+        description: &str,
+        content_hash: &str,
+        updated_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE skills SET
+                description = ?4,
+                content_hash = ?5,
+                updated_at = ?6
+             WHERE id = ?1 AND path = ?2 AND content_hash = ?3",
+            params![
+                skill_id,
+                expected_path,
+                expected_content_hash,
+                description,
+                content_hash,
+                updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_skill(&self, skill_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM skills WHERE id = ?1", params![skill_id])?;

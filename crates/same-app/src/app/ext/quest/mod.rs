@@ -245,6 +245,14 @@ impl NativeUiExtension for QuestUi {
         app.collect_quest_inbox_items(sessions, lang)
     }
 
+    fn hash_inbox_inputs(
+        &self,
+        app: &SameAppView,
+        state: &mut std::collections::hash_map::DefaultHasher,
+    ) {
+        app.hash_quest_inbox_inputs(state);
+    }
+
     fn inbox_icon(&self, key: &'static str) -> Icon {
         inbox::QuestInboxKind::icon_for_key(key)
     }

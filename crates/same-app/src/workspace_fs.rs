@@ -146,6 +146,42 @@ pub struct GitInfo {
     pub branch: String,
     pub status: String,
     pub diff: String,
+    /// The first [`MAX_DIFF_LINES`] lines of `diff`, split once (off the UI thread) for
+    /// the Git tab's virtualized list.
+    pub diff_lines: DiffLines,
+}
+
+/// Diff lines shown in the Git tab.
+pub const MAX_DIFF_LINES: usize = 1500;
+
+/// The lines of a diff ready to show one per row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffLines {
+    pub lines: Vec<String>,
+    /// Index of the widest line ([`widest_line`]): the row the list measures its width by, so
+    /// long lines scroll horizontally instead of being cut off.
+    pub widest: usize,
+}
+
+impl DiffLines {
+    pub fn new(diff: &str, max_lines: usize) -> Self {
+        let lines: Vec<String> = diff.lines().take(max_lines).map(str::to_string).collect();
+        let widest = widest_line(lines.iter().map(String::as_str));
+        Self { lines, widest }
+    }
+}
+
+/// Index of the widest of `lines` (the first one on ties), `0` when empty. Non-ASCII
+/// chars count double: CJK glyphs take two cells even in a monospace font.
+pub fn widest_line<'a>(lines: impl IntoIterator<Item = &'a str>) -> usize {
+    let mut best = (0, 0);
+    for (ix, line) in lines.into_iter().enumerate() {
+        let len: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+        if len > best.1 {
+            best = (ix, len);
+        }
+    }
+    best.0
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -190,11 +226,13 @@ pub fn load_git_info(root: &Path) -> GitInfo {
         (false, false) => format!("{staged}\n{unstaged}"),
     };
 
+    let diff_lines = DiffLines::new(&diff, MAX_DIFF_LINES);
     GitInfo {
         is_repo: true,
         branch,
         status,
         diff,
+        diff_lines,
     }
 }
 
@@ -290,6 +328,25 @@ pub fn reveal_in_file_manager(path: &Path, is_dir: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_lines_are_capped_and_track_the_widest_line() {
+        let diff = "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+a much longer new line\n\n+é";
+        let lines = DiffLines::new(diff, MAX_DIFF_LINES);
+        assert_eq!(lines.lines.len(), 6);
+        assert_eq!(lines.lines[4], "");
+        assert_eq!(lines.widest, 3);
+
+        let capped = DiffLines::new(diff, 2);
+        assert_eq!(capped.lines, vec!["diff --git a/x b/x", "@@ -1 +1 @@"]);
+        assert_eq!(capped.widest, 0);
+
+        assert_eq!(DiffLines::new("", MAX_DIFF_LINES), DiffLines::default());
+        // Width counts cells, not bytes: ASCII is one, anything else two.
+        assert_eq!(widest_line(["éé", "abcde"]), 1);
+        assert_eq!(widest_line(["abcde", "日本語"]), 1);
+        assert_eq!(widest_line(std::iter::empty::<&str>()), 0);
+    }
 
     fn tmp_tree(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("same-fs-{name}-{}", std::process::id()));

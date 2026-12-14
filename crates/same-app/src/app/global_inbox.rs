@@ -13,6 +13,9 @@
 use super::ext::{ExtInboxKind, ExtNavTarget};
 use super::*;
 use gpui_kit_assets::IconName as LucideIcon;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher as _};
+use std::rc::Rc;
 
 // ---------------------------------------------------------------------------------------
 // Inbox items
@@ -201,6 +204,52 @@ pub(super) fn actionable_count(items: &[InboxItem]) -> usize {
     items.iter().filter(|i| i.kind.actionable()).count()
 }
 
+/// Feeds `items` into `state` independently of their order (for `HashMap` sources, whose
+/// iteration order is arbitrary).
+pub(super) fn hash_unordered<T: Hash>(
+    state: &mut DefaultHasher,
+    items: impl IntoIterator<Item = T>,
+) {
+    let (mut count, mut sum) = (0usize, 0u64);
+    for item in items {
+        let mut h = DefaultHasher::new();
+        item.hash(&mut h);
+        sum = sum.wrapping_add(h.finish());
+        count += 1;
+    }
+    count.hash(state);
+    sum.hash(state);
+}
+
+/// The inbox items last built, keyed by a fingerprint of everything they were built from.
+/// `render()` reads the inbox every frame (hover, keystrokes, streaming tokens); with the
+/// cache it rebuilds and re-sorts only when an input actually changed.
+#[derive(Default)]
+pub(super) struct InboxCache {
+    key: Option<u64>,
+    items: Rc<[InboxItem]>,
+}
+
+impl InboxCache {
+    /// The cached items when `key` matches the one they were built for, else `build()`'s.
+    pub(super) fn get_or_build(
+        &mut self,
+        key: u64,
+        build: impl FnOnce() -> Vec<InboxItem>,
+    ) -> Rc<[InboxItem]> {
+        if self.key != Some(key) {
+            self.items = build().into();
+            self.key = Some(key);
+        }
+        self.items.clone()
+    }
+
+    /// The cached items if they were built for `key`.
+    pub(super) fn get(&self, key: u64) -> Option<Rc<[InboxItem]>> {
+        (self.key == Some(key)).then(|| self.items.clone())
+    }
+}
+
 /// Moves a list cursor by `delta`, clamped to `0..len` (no wrap).
 pub(super) fn move_cursor(current: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
@@ -313,6 +362,91 @@ impl SameAppView {
             sessions,
         };
         build_inbox_items(&src, ext_items)
+    }
+
+    /// A fingerprint of every input of [`Self::collect_inbox_items`], hashed straight from
+    /// the borrowed fields (no titles cloned, no map built, nothing sorted).
+    pub(super) fn inbox_fingerprint(&self) -> u64 {
+        let mut state = DefaultHasher::new();
+        std::mem::discriminant(&self.config.language).hash(&mut state);
+        fn session_key(s: &Session) -> (&str, &str, &str) {
+            (&s.id, &s.project_id, &s.title)
+        }
+        // `sessions` entries override `active_session_meta` ones with the same id, so
+        // keep the two apart (and `sessions` in order).
+        hash_unordered(
+            &mut state,
+            self.active_session_meta.values().map(session_key),
+        );
+        self.sessions.len().hash(&mut state);
+        for s in &self.sessions {
+            session_key(s).hash(&mut state);
+        }
+        self.pending_permissions.len().hash(&mut state);
+        for p in &self.pending_permissions {
+            (&p.request_id, &p.session_id, &p.title).hash(&mut state);
+        }
+        self.pending_inputs.len().hash(&mut state);
+        for p in &self.pending_inputs {
+            p.request.session_id.hash(&mut state);
+            p.request
+                .questions
+                .first()
+                .map(|q| q.question.as_str())
+                .hash(&mut state);
+        }
+        match &self.pending_worktree_confirm {
+            None => 0u8.hash(&mut state),
+            Some(parallel::PendingWorktreeConfirm::Merge {
+                branch,
+                target_branch,
+                ..
+            }) => (1u8, branch, target_branch).hash(&mut state),
+            Some(parallel::PendingWorktreeConfirm::Remove { path, .. }) => {
+                (2u8, path).hash(&mut state)
+            }
+        }
+        self.background_alerts.len().hash(&mut state);
+        for a in &self.background_alerts {
+            (
+                &a.id,
+                &a.project_id,
+                &a.session_id,
+                matches!(a.kind, NoteKind::Error | NoteKind::Warning),
+                &a.title,
+                &a.detail,
+            )
+                .hash(&mut state);
+        }
+        for e in self.enabled_ui_extensions() {
+            e.extension_id().hash(&mut state);
+            e.hash_inbox_inputs(self, &mut state);
+        }
+        state.finish()
+    }
+
+    /// The inbox items without updating the cache (for `&self` paths): the cached ones when
+    /// still current, else freshly built.
+    pub(super) fn inbox_items_peek(&self) -> Rc<[InboxItem]> {
+        self.inbox_cache
+            .get(self.inbox_fingerprint())
+            .unwrap_or_else(|| self.collect_inbox_items().into())
+    }
+
+    /// The inbox items, rebuilt only when [`Self::inbox_fingerprint`] changed.
+    pub(super) fn inbox_items(&mut self) -> Rc<[InboxItem]> {
+        let key = self.inbox_fingerprint();
+        let mut cache = std::mem::take(&mut self.inbox_cache);
+        let items = cache.get_or_build(key, || self.collect_inbox_items());
+        self.inbox_cache = cache;
+        debug_assert!(
+            {
+                let fresh = self.collect_inbox_items();
+                fresh.len() == items.len() && fresh.iter().all(|i| items.contains(i))
+            },
+            "inbox cache is stale: an input of collect_inbox_items is missing from inbox_fingerprint"
+        );
+        items
     }
 
     pub(super) fn toggle_global_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -456,7 +590,7 @@ impl SameAppView {
     /// The anchored inbox panel under the title bar (root overlay).
     pub(super) fn render_inbox_panel(
         &self,
-        items: Vec<InboxItem>,
+        items: &[InboxItem],
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.global_inbox.open {
@@ -470,7 +604,7 @@ impl SameAppView {
             .min(items.len().saturating_sub(1));
         let width = self.modal_w(440.0);
         let rows: Vec<AnyElement> = items
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(ix, item)| {
                 let active = ix == selected;
@@ -552,7 +686,7 @@ impl SameAppView {
                 .track_focus(&self.global_inbox.focus)
                 .key_context("GlobalInbox")
                 .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                    let items = this.collect_inbox_items();
+                    let items = this.inbox_items();
                     let len = items.len();
                     match ev.keystroke.key.as_str() {
                         "j" | "down" => {
@@ -684,6 +818,120 @@ mod tests {
         assert!(!items
             .iter()
             .any(|i| matches!(i.kind, InboxKind::Extension(_))));
+    }
+
+    fn alert_item(text: &str) -> InboxItem {
+        InboxItem {
+            severity: InboxSeverity::Info,
+            kind: InboxKind::Alert,
+            text: text.into(),
+            context: String::new(),
+            target: InboxTarget::WorktreeBanner,
+        }
+    }
+
+    #[test]
+    fn inbox_cache_reuses_items_until_the_fingerprint_changes() {
+        let mut cache = InboxCache::default();
+        assert!(cache.get(1).is_none(), "an empty cache is never fresh");
+
+        let mut builds = 0;
+        let first = cache.get_or_build(1, || {
+            builds += 1;
+            vec![alert_item("a")]
+        });
+        assert_eq!(builds, 1);
+        assert_eq!(first[0].text, "a");
+
+        // Same inputs: no rebuild, the same allocation is handed out.
+        let again = cache.get_or_build(1, || {
+            builds += 1;
+            vec![alert_item("stale")]
+        });
+        assert_eq!(builds, 1);
+        assert!(Rc::ptr_eq(&first, &again));
+        assert!(cache.get(1).is_some_and(|items| Rc::ptr_eq(&items, &first)));
+
+        // Changed inputs: rebuilt at once, never the old items.
+        assert!(cache.get(2).is_none());
+        let changed = cache.get_or_build(2, || {
+            builds += 1;
+            vec![alert_item("b"), alert_item("c")]
+        });
+        assert_eq!(builds, 2);
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed[0].text, "b");
+
+        // Going back to earlier inputs rebuilds too (only the latest key is kept).
+        let back = cache.get_or_build(1, || {
+            builds += 1;
+            vec![alert_item("a")]
+        });
+        assert_eq!(builds, 3);
+        assert_eq!(back[0].text, "a");
+    }
+
+    fn unordered_key<T: Hash>(items: impl IntoIterator<Item = T>) -> u64 {
+        let mut state = DefaultHasher::new();
+        hash_unordered(&mut state, items);
+        state.finish()
+    }
+
+    #[test]
+    fn unordered_hash_ignores_order_but_not_content() {
+        assert_eq!(
+            unordered_key([("s1", "Run tests"), ("s2", "Edit file")]),
+            unordered_key([("s2", "Edit file"), ("s1", "Run tests")])
+        );
+        // A changed title, an added or a removed entry all change the fingerprint.
+        let base = unordered_key([("s1", "Run tests"), ("s2", "Edit file")]);
+        assert_ne!(
+            base,
+            unordered_key([("s1", "Run tests"), ("s2", "Edit files")])
+        );
+        assert_ne!(
+            base,
+            unordered_key([("s1", "Run tests"), ("s2", "Edit file"), ("s3", "x")])
+        );
+        assert_ne!(base, unordered_key([("s1", "Run tests")]));
+        // Duplicates are not mistaken for an empty set.
+        assert_ne!(unordered_key(["a", "a"]), unordered_key::<&str>([]));
+    }
+
+    #[test]
+    fn quest_digest_changes_change_the_fingerprint() {
+        use crate::app::ext::quest::chat_strip::QuestPrioritySummary;
+        use crate::app::ext::quest::inbox::QuestDigest;
+        let digest = QuestDigest {
+            project_id: "p1".into(),
+            quest_id: "q1".into(),
+            title: "Ship it".into(),
+            status: same_ext_quest::QuestStatus::Clarifying,
+            has_parent: false,
+            leader_session_id: None,
+            priority: QuestPrioritySummary {
+                needs_completion_confirmation: false,
+                open_question_count: 0,
+                has_pending_plan_approval: false,
+            },
+            progress: None,
+            stuck: 0,
+            run_id: None,
+            run_status: None,
+            first_question: None,
+            plan_revision: None,
+            member_proposal: false,
+        };
+        let base = unordered_key([&digest]);
+        assert_eq!(base, unordered_key([&digest.clone()]));
+
+        let mut asked = digest.clone();
+        asked.first_question = Some(("qq".into(), "Which DB?".into()));
+        assert_ne!(base, unordered_key([&asked]));
+
+        let mut awaiting = digest.clone();
+        awaiting.status = same_ext_quest::QuestStatus::AwaitingCompletion;
+        assert_ne!(base, unordered_key([&awaiting]));
     }
 
     #[test]

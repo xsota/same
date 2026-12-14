@@ -1,3 +1,5 @@
+use super::markdown_cache::MarkdownViewCache;
+use super::refresh::RefreshGeneration;
 use super::*;
 use gpui_component::scroll::ScrollableElement;
 use same_agent::{
@@ -9,6 +11,38 @@ use same_core::skills::{
     ImportPreview, RelatedFileInfo, Skill, SkillAssignment, SkillDeployment, SkillDeploymentStatus,
     SkillManager, SkillOrigin, SkillResolution, SkillScope, SkillSourceType,
 };
+
+/// Markdown preview slots of the Skills page (one per pane, see `MD_*` keys).
+const SKILL_PREVIEW_SLOTS: usize = 3;
+const MD_NEW_SKILL: &str = "new-skill";
+const MD_MANAGED_SKILL: &str = "managed-skill";
+const MD_EXTERNAL_SKILL: &str = "external-skill";
+
+/// Result of a background skills reload (`UiAsyncMsg::SkillsReloaded`).
+pub(super) struct SkillsReload {
+    generation: u64,
+    /// Project the assignments were read for.
+    project_id: Option<String>,
+    /// `None` when SQLite could not be read (the cached list stays).
+    skills: Option<Vec<Skill>>,
+    assignments: Vec<SkillAssignment>,
+    deployments: Vec<SkillDeployment>,
+}
+
+/// `SKILL.md` of a selected skill loaded off the UI thread (`UiAsyncMsg::SkillMdLoaded`).
+pub(super) enum SkillMdLoad {
+    Managed {
+        generation: u64,
+        skill_id: String,
+        content: String,
+        related_files: Vec<RelatedFileInfo>,
+    },
+    External {
+        generation: u64,
+        path: String,
+        content: String,
+    },
+}
 
 /// A skill explicitly chosen for the next chat prompt (via the `+` menu or `$` completion).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +152,18 @@ pub(super) struct SkillsUiState {
     pub(super) syncing: bool,
     pub(super) discovering: bool,
     pub(super) discovery_generation: u64,
+    /// Tags background skill reloads; every synchronous reload bumps it too.
+    pub(super) reload_generation: RefreshGeneration,
+    /// Tags background `SKILL.md` loads of the selected skill.
+    pub(super) selection_generation: RefreshGeneration,
+    /// The selected managed skill's `SKILL.md` is still loading: the editor is hidden
+    /// and saving is blocked so another skill's text can never be saved into it.
+    pub(super) skill_md_loading: bool,
+    /// Loaded `(skill_id, SKILL.md)` waiting for `render()` (which has the `Window`)
+    /// to put it into `editor_input`.
+    pub(super) pending_editor_content: Option<(String, String)>,
+    /// Parsed markdown of the preview panes (new-skill draft, editor, external skill).
+    pub(super) markdown: MarkdownViewCache,
 
     // New skill form (rendered in the full right-hand pane when selected == Creating)
     pub(super) new_name: Entity<InputState>,
@@ -193,6 +239,11 @@ impl SkillsUiState {
             syncing: false,
             discovering: false,
             discovery_generation: 0,
+            reload_generation: RefreshGeneration::default(),
+            selection_generation: RefreshGeneration::default(),
+            skill_md_loading: false,
+            pending_editor_content: None,
+            markdown: MarkdownViewCache::new(SKILL_PREVIEW_SLOTS),
             new_name,
             new_desc,
             new_body,
@@ -551,7 +602,58 @@ impl SameAppView {
         self.reload_skills_project_bindings();
     }
 
+    /// Re-reads skills (re-hashing their folders), assignments and deployments on a
+    /// blocking worker and applies them via `UiAsyncMsg::SkillsReloaded`. The cached
+    /// list stays visible meanwhile; a newer reload (async or sync) wins.
+    pub(super) fn reload_skills_state_async(&mut self) {
+        let generation = self.skills_ui.reload_generation.bump();
+        let manager = self.skills_ui.manager.clone();
+        let storage = self.storage.clone();
+        let project_id = self.selected_project_id.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let skills = manager
+                .refresh_from_disk()
+                .or_else(|_| manager.list_skills())
+                .ok();
+            let assignments = project_id
+                .as_deref()
+                .map(|pid| manager.list_assignments(pid).unwrap_or_default())
+                .unwrap_or_default();
+            let deployments = storage.list_skill_deployments(None).unwrap_or_default();
+            let _ = tx.send(UiAsyncMsg::SkillsReloaded(SkillsReload {
+                generation,
+                project_id,
+                skills,
+                assignments,
+                deployments,
+            }));
+        });
+    }
+
+    /// Applies a background reload if it is still the latest one. Returns whether
+    /// anything changed.
+    pub(super) fn apply_skills_reload(&mut self, reload: SkillsReload) -> bool {
+        if !self
+            .skills_ui
+            .reload_generation
+            .is_current(reload.generation)
+            || reload.project_id != self.selected_project_id
+        {
+            return false;
+        }
+        if let Some(skills) = reload.skills {
+            self.skills_ui.skills = skills;
+        }
+        self.skills_ui.assignments = reload.assignments;
+        self.skills_ui.deployments = reload.deployments;
+        self.recompute_skill_resolution();
+        true
+    }
+
     fn reload_skills_project_bindings(&mut self) {
+        // A synchronous reload is the freshest state: drop in-flight background ones.
+        self.skills_ui.reload_generation.bump();
         self.skills_ui.assignments = match self.selected_project_id.as_deref() {
             Some(pid) => self
                 .skills_ui
@@ -647,44 +749,127 @@ impl SameAppView {
         self.open_settings(super::SettingsSection::Skills);
     }
 
-    pub(super) fn select_managed_skill(
-        &mut self,
-        skill_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let content = self
-            .skills_ui
-            .manager
-            .read_skill_md(&skill_id)
-            .unwrap_or_default();
-        self.skills_ui.related_files = self
-            .skills_ui
-            .manager
-            .list_related_files(&skill_id)
-            .unwrap_or_default();
-        self.skills_ui.editor_saved = content.clone();
+    /// Selects a managed skill right away and loads its `SKILL.md` and related files
+    /// on a blocking worker (`UiAsyncMsg::SkillMdLoaded`). Until the load lands the
+    /// editor is hidden and saving is blocked.
+    pub(super) fn select_managed_skill(&mut self, skill_id: String) {
+        let generation = self.skills_ui.selection_generation.bump();
+        self.skills_ui.editor_saved.clear();
         self.skills_ui.editor_dirty = false;
         self.skills_ui.validation_error = None;
         self.skills_ui.renaming = false;
-        self.skills_ui.selected = Some(SelectedSkillItem::Managed(skill_id));
+        self.skills_ui.related_files.clear();
+        self.skills_ui.skill_md_loading = true;
+        self.skills_ui.pending_editor_content = None;
+        self.skills_ui.selected = Some(SelectedSkillItem::Managed(skill_id.clone()));
         self.focus_settings_root = true;
-        self.skills_ui.editor_input.update(cx, |s, cx| {
-            s.set_value(content, window, cx);
+        let manager = self.skills_ui.manager.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let content = manager.read_skill_md(&skill_id).unwrap_or_default();
+            let related_files = manager.list_related_files(&skill_id).unwrap_or_default();
+            let _ = tx.send(UiAsyncMsg::SkillMdLoaded(SkillMdLoad::Managed {
+                generation,
+                skill_id,
+                content,
+                related_files,
+            }));
         });
     }
 
+    /// Selects an external skill right away and reads its `SKILL.md` on a blocking
+    /// worker (slow on WSL UNC paths).
     pub(super) fn select_external_skill(&mut self, path: String) {
-        let md_path = Path::new(&path).join("SKILL.md");
-        self.skills_ui.external_md_preview = std::fs::read_to_string(&md_path).unwrap_or_default();
-        self.skills_ui.selected = Some(SelectedSkillItem::External(path));
+        let generation = self.skills_ui.selection_generation.bump();
+        self.skills_ui.external_md_preview.clear();
+        self.skills_ui.selected = Some(SelectedSkillItem::External(path.clone()));
         self.skills_ui.editor_dirty = false;
         self.skills_ui.renaming = false;
         self.focus_settings_root = true;
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let content =
+                std::fs::read_to_string(Path::new(&path).join("SKILL.md")).unwrap_or_default();
+            let _ = tx.send(UiAsyncMsg::SkillMdLoaded(SkillMdLoad::External {
+                generation,
+                path,
+                content,
+            }));
+        });
+    }
+
+    /// Applies a loaded `SKILL.md` if it belongs to the latest selection and that
+    /// skill is still selected. Returns whether anything changed.
+    pub(super) fn apply_skill_md_load(&mut self, load: SkillMdLoad) -> bool {
+        match load {
+            SkillMdLoad::Managed {
+                generation,
+                skill_id,
+                content,
+                related_files,
+            } => {
+                let still_selected = matches!(
+                    &self.skills_ui.selected,
+                    Some(SelectedSkillItem::Managed(id)) if *id == skill_id
+                );
+                if !self.skills_ui.selection_generation.is_current(generation) || !still_selected {
+                    return false;
+                }
+                self.skills_ui.related_files = related_files;
+                // `editor_saved` first: `set_value` fires the Change subscription,
+                // which marks the editor dirty when the two differ.
+                self.skills_ui.editor_saved = content.clone();
+                self.skills_ui.pending_editor_content = Some((skill_id, content));
+                true
+            }
+            SkillMdLoad::External {
+                generation,
+                path,
+                content,
+            } => {
+                let still_selected = matches!(
+                    &self.skills_ui.selected,
+                    Some(SelectedSkillItem::External(p)) if *p == path
+                );
+                if !self.skills_ui.selection_generation.is_current(generation) || !still_selected {
+                    return false;
+                }
+                self.skills_ui.external_md_preview = content;
+                true
+            }
+        }
+    }
+
+    /// Puts a loaded `SKILL.md` into the editor (needs the `Window`, so it runs from
+    /// `render()`), then shows the editor again.
+    pub(super) fn apply_pending_skill_editor_content(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((skill_id, content)) = self.skills_ui.pending_editor_content.take() else {
+            return;
+        };
+        let still_selected = matches!(
+            &self.skills_ui.selected,
+            Some(SelectedSkillItem::Managed(id)) if *id == skill_id
+        );
+        if !still_selected {
+            return;
+        }
+        self.skills_ui.editor_input.update(cx, |s, cx| {
+            s.set_value(content, window, cx);
+        });
+        self.skills_ui.editor_dirty = false;
+        self.skills_ui.skill_md_loading = false;
     }
 
     pub(super) fn save_selected_skill(&mut self, cx: &mut Context<Self>) {
         let lang = self.config.language;
+        if self.skills_ui.skill_md_loading {
+            // The editor does not hold this skill's `SKILL.md` yet.
+            return;
+        }
         let Some(SelectedSkillItem::Managed(skill_id)) = self.skills_ui.selected.clone() else {
             return;
         };
@@ -747,7 +932,7 @@ impl SameAppView {
                     .ai_prompt_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.reload_skills_state();
-                self.select_managed_skill(skill.id, window, cx);
+                self.select_managed_skill(skill.id);
                 self.trigger_skills_sync_all(false);
                 self.pending_notes.push((
                     NoteKind::Success,
@@ -925,7 +1110,7 @@ impl SameAppView {
         .detach();
     }
 
-    fn confirm_import_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_import_preview(&mut self) {
         let lang = self.config.language;
         let Some(preview) = self.skills_ui.import_preview.take() else {
             return;
@@ -951,7 +1136,7 @@ impl SameAppView {
                 let count = imported.len();
                 self.reload_skills_state();
                 if let Some(first) = imported.first() {
-                    self.select_managed_skill(first.id.clone(), window, cx);
+                    self.select_managed_skill(first.id.clone());
                 }
                 self.trigger_skills_sync_all(false);
                 self.pending_notes.push((
@@ -1076,13 +1261,7 @@ impl SameAppView {
         .detach();
     }
 
-    fn import_external_skill(
-        &mut self,
-        ext_path: String,
-        scope: SkillScope,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn import_external_skill(&mut self, ext_path: String, scope: SkillScope) {
         let lang = self.config.language;
         let pid = match scope {
             SkillScope::Global => None,
@@ -1104,7 +1283,7 @@ impl SameAppView {
                     Ok(imported) => {
                         self.reload_skills_state();
                         if let Some(first) = imported.first() {
-                            self.select_managed_skill(first.id.clone(), window, cx);
+                            self.select_managed_skill(first.id.clone());
                         }
                         self.trigger_skills_sync_all(false);
                         self.pending_notes.push((
@@ -1304,7 +1483,7 @@ impl SameAppView {
                                     .ghost()
                                     .label(t(lang, "再読込", "Refresh"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reload_skills_state();
+                                        this.reload_skills_state_async();
                                         this.trigger_external_skill_discovery();
                                         cx.notify();
                                     })),
@@ -1641,12 +1820,16 @@ impl SameAppView {
         let theme = cx.theme().clone();
         let lang = self.config.language;
         let editor_box = if self.skills_ui.new_preview_mode {
-            let draft_body = self.skills_ui.new_body.read(cx).value().to_string();
+            let draft_body = self.skills_ui.new_body.read(cx).value();
+            let state = self
+                .skills_ui
+                .markdown
+                .state_for(MD_NEW_SKILL, &draft_body, cx);
             div()
                 .p_3()
                 .size_full()
                 .overflow_y_scrollbar()
-                .child(TextView::markdown("new-skill-md-preview", draft_body).selectable(true))
+                .child(TextView::new(&state).selectable(true))
                 .into_any_element()
         } else {
             Textarea::new(&self.skills_ui.new_body)
@@ -1941,8 +2124,8 @@ impl SameAppView {
                             .xsmall()
                             .primary()
                             .label(t(lang, "インポート実行", "Import"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_import_preview(window, cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_import_preview();
                                 cx.notify();
                             })),
                     ),
@@ -2052,8 +2235,8 @@ impl SameAppView {
                             })
                             .hover(|s| s.bg(theme.list_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_managed_skill(sid.clone(), window, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_managed_skill(sid.clone());
                                 cx.notify();
                             }))
                             .child(
@@ -2312,7 +2495,7 @@ impl SameAppView {
                 let skill_name = skill.name.clone();
                 let skill_scope = skill.scope;
                 let has_project = self.selected_project_id.is_some();
-                let editor_text = self.skills_ui.editor_input.read(cx).value().to_string();
+                let md_loading = self.skills_ui.skill_md_loading;
                 let current_project_db_key = self.selected_project_id.as_deref().unwrap_or("");
 
                 let deployments: Vec<_> = self
@@ -2391,7 +2574,7 @@ impl SameAppView {
                                         Button::new("btn-skill-save")
                                             .xsmall()
                                             .primary()
-                                            .disabled(!self.skills_ui.editor_dirty)
+                                            .disabled(!self.skills_ui.editor_dirty || md_loading)
                                             .label(t(lang, "保存", "Save"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.save_selected_skill(cx);
@@ -2464,7 +2647,7 @@ impl SameAppView {
                                     .xsmall()
                                     .ghost()
                                     .label(t(lang, "複製", "Duplicate"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         let new_name = format!("{dup_base}-copy");
                                         let pid = match dup_scope {
                                             SkillScope::Global => None,
@@ -2478,7 +2661,7 @@ impl SameAppView {
                                         ) {
                                             Ok(copy) => {
                                                 this.reload_skills_state();
-                                                this.select_managed_skill(copy.id, window, cx);
+                                                this.select_managed_skill(copy.id);
                                                 this.trigger_skills_sync_all(false);
                                             }
                                             Err(e) => {
@@ -2507,7 +2690,7 @@ impl SameAppView {
                                             t(lang, "Globalへ移動", "Move to Global")
                                         }
                                     })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         let pid = match target_scope {
                                             SkillScope::Global => None,
                                             SkillScope::Project => this.selected_project_id.clone(),
@@ -2519,7 +2702,7 @@ impl SameAppView {
                                         ) {
                                             Ok(moved) => {
                                                 this.reload_skills_state();
-                                                this.select_managed_skill(moved.id, window, cx);
+                                                this.select_managed_skill(moved.id);
                                                 this.trigger_skills_sync_all(false);
                                             }
                                             Err(e) => {
@@ -2582,7 +2765,7 @@ impl SameAppView {
                                         .xsmall()
                                         .primary()
                                         .label(t(lang, "適用", "Apply"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             let next = this
                                                 .skills_ui
                                                 .rename_input
@@ -2598,9 +2781,7 @@ impl SameAppView {
                                                 Ok(updated) => {
                                                     this.skills_ui.renaming = false;
                                                     this.reload_skills_state();
-                                                    this.select_managed_skill(
-                                                        updated.id, window, cx,
-                                                    );
+                                                    this.select_managed_skill(updated.id);
                                                     this.trigger_skills_sync_all(false);
                                                 }
                                                 Err(e) => {
@@ -2634,15 +2815,26 @@ impl SameAppView {
                             .border_color(theme.border)
                             .rounded(px(6.0))
                             .overflow_hidden()
-                            .child(if self.skills_ui.preview_mode {
+                            .child(if md_loading {
+                                div()
+                                    .p_3()
+                                    .size_full()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t(lang, "読み込み中...", "Loading..."))
+                                    .into_any_element()
+                            } else if self.skills_ui.preview_mode {
+                                let editor_text = self.skills_ui.editor_input.read(cx).value();
+                                let state = self.skills_ui.markdown.state_for(
+                                    MD_MANAGED_SKILL,
+                                    &editor_text,
+                                    cx,
+                                );
                                 div()
                                     .p_3()
                                     .size_full()
                                     .overflow_y_scrollbar()
-                                    .child(
-                                        TextView::markdown("skill-md-preview", editor_text)
-                                            .selectable(true),
-                                    )
+                                    .child(TextView::new(&state).selectable(true))
                                     .into_any_element()
                             } else {
                                 Textarea::new(&self.skills_ui.editor_input)
@@ -2893,12 +3085,10 @@ impl SameAppView {
                                             .xsmall()
                                             .primary()
                                             .label(t(lang, "Globalにインポート", "Import to Global"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.import_external_skill(
                                                     p_imp_g.clone(),
                                                     SkillScope::Global,
-                                                    window,
-                                                    cx,
                                                 );
                                                 cx.notify();
                                             })),
@@ -2909,12 +3099,10 @@ impl SameAppView {
                                             .outline()
                                             .disabled(!has_project)
                                             .label(t(lang, "Projectにインポート", "Import to Project"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.import_external_skill(
                                                     p_imp_p.clone(),
                                                     SkillScope::Project,
-                                                    window,
-                                                    cx,
                                                 );
                                                 cx.notify();
                                             })),
@@ -2950,10 +3138,11 @@ impl SameAppView {
                             .border_1()
                             .border_color(theme.border)
                             .child(
-                                TextView::markdown(
-                                    "ext-skill-md-preview",
-                                    self.skills_ui.external_md_preview.clone(),
-                                )
+                                TextView::new(&self.skills_ui.markdown.state_for(
+                                    MD_EXTERNAL_SKILL,
+                                    &self.skills_ui.external_md_preview,
+                                    cx,
+                                ))
                                 .selectable(true),
                             ),
                     )

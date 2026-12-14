@@ -26,6 +26,7 @@
 use super::command_palette::PaletteEntry;
 use super::*;
 use std::any::Any;
+use std::collections::hash_map::DefaultHasher;
 
 pub(in crate::app) mod quest;
 
@@ -184,6 +185,11 @@ pub(in crate::app) trait NativeUiExtension: Sync {
         sessions: &HashMap<&str, global_inbox::InboxSession>,
         lang: Language,
     ) -> Vec<global_inbox::InboxItem>;
+    /// Feeds everything [`Self::inbox_items`] reads from `app` — besides the shell
+    /// sessions and language, which the shell hashes itself — into `state`. The shell
+    /// rebuilds the inbox only when this fingerprint changes, so an input left out here
+    /// leaves the inbox stale.
+    fn hash_inbox_inputs(&self, app: &SameAppView, state: &mut DefaultHasher);
     fn inbox_icon(&self, key: &'static str) -> Icon;
     /// Navigates to `target`. Returns `true` when the shell should focus its root.
     fn open_inbox_target(

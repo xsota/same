@@ -940,6 +940,9 @@ impl SameAppView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
+        // Reuse the parsed plan across frames; the live plan streams in through
+        // `set_text` appends on the same state.
+        let plan_state = self.plan_markdown_views.state_for(key, plan, cx);
         div()
             .v_flex()
             .p_3()
@@ -956,10 +959,9 @@ impl SameAppView {
                     .child(format!("📋 {}", t(lang, "計画の提案", "Proposed plan"))),
             )
             .child(
-                div().text_sm().child(
-                    TextView::markdown(SharedString::from(format!("plan-{key}")), plan.to_string())
-                        .selectable(true),
-                ),
+                div()
+                    .text_sm()
+                    .child(TextView::new(&plan_state).selectable(true)),
             )
             .when(actionable, |el| {
                 el.child(

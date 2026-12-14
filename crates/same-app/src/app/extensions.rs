@@ -3,8 +3,10 @@
 //! registration table hooks (`disable_impact` / `prepare_disable` / `after_disable` /
 //! `after_enable`; `same.quest`'s are in `ext::quest::lifecycle`).
 
+use super::refresh::RefreshGeneration;
 use super::{
     accent_text, settings_card, settings_header, status_amber, status_green, NoteKind, SameAppView,
+    UiAsyncMsg,
 };
 use crate::i18n::t;
 use gpui::{
@@ -30,6 +32,16 @@ pub(super) struct ExtensionsUiState {
     pub pending_disable_active_runs: usize,
     /// Active tasks snapshot (from the extension's `disable_impact`) for the dialog.
     pub pending_disable_active_tasks: usize,
+    /// Tags background reloads; every synchronous reload bumps it too.
+    pub reload_generation: RefreshGeneration,
+}
+
+/// Result of a background Extensions page reload (`UiAsyncMsg::ExtensionsLoaded`).
+pub(super) struct ExtensionsReload {
+    generation: u64,
+    /// `None` when SQLite could not be read (the cached entries stay).
+    entries: Option<Vec<ExtensionEntry>>,
+    enabled: HashMap<String, bool>,
 }
 
 impl ExtensionsUiState {
@@ -44,6 +56,7 @@ impl ExtensionsUiState {
             pending_disable_id: None,
             pending_disable_active_runs: 0,
             pending_disable_active_tasks: 0,
+            reload_generation: RefreshGeneration::default(),
         }
     }
 }
@@ -70,13 +83,52 @@ fn extension_kind_label(kind: ExtensionKind, lang: Language) -> &'static str {
 }
 
 impl SameAppView {
-    /// Reloads extension entries and cached enabled flags from SQLite.
+    /// Reloads extension entries and cached enabled flags from SQLite. Enable/disable
+    /// use this synchronous path because their follow-up hooks read the flags.
     pub(super) fn refresh_extensions_state(&mut self) {
+        // A synchronous reload is the freshest state: drop in-flight background ones.
+        self.extensions_ui.reload_generation.bump();
         if let Ok(entries) = self.extensions_ui.registry.list(&self.storage) {
             self.extensions_ui.entries = entries;
         }
         self.extensions_ui.enabled =
             cached_enabled_flags(&self.extensions_ui.registry, &self.storage);
+    }
+
+    /// [`Self::refresh_extensions_state`] on a blocking worker
+    /// (`UiAsyncMsg::ExtensionsLoaded`), used when the page opens.
+    pub(super) fn refresh_extensions_state_async(&mut self) {
+        let generation = self.extensions_ui.reload_generation.bump();
+        let registry = self.extensions_ui.registry.clone();
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let entries = registry.list(&storage).ok();
+            let enabled = cached_enabled_flags(&registry, &storage);
+            let _ = tx.send(UiAsyncMsg::ExtensionsLoaded(ExtensionsReload {
+                generation,
+                entries,
+                enabled,
+            }));
+        });
+    }
+
+    /// Applies a background reload if it is still the latest one. Returns whether
+    /// anything changed.
+    pub(super) fn apply_extensions_reload(&mut self, reload: ExtensionsReload) -> bool {
+        if !self
+            .extensions_ui
+            .reload_generation
+            .is_current(reload.generation)
+        {
+            return false;
+        }
+        // Same semantics as the synchronous path: a list error keeps the old entries.
+        if let Some(entries) = reload.entries {
+            self.extensions_ui.entries = entries;
+        }
+        self.extensions_ui.enabled = reload.enabled;
+        true
     }
 
     /// Initiates enabling or disabling an extension. Disabling ALWAYS opens an explicit

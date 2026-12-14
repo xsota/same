@@ -257,6 +257,8 @@ impl SameAppView {
         if !self.is_session_running(&sid) {
             return;
         }
+        // A prompt still being prepared never starts its agent.
+        self.cancel_pending_prompt_start(&sid);
         let perms: Vec<String> = self
             .pending_permissions
             .iter()
@@ -505,6 +507,11 @@ impl SameAppView {
         };
         if let Some(sw) = self.session_workdirs.get(sid) {
             return is_unresolved(sw);
+        }
+        // `self.session_workdirs` is preloaded for all sessions in the current
+        // project: no record there means none in SQLite either.
+        if self.sessions.iter().any(|s| s.id == sid) {
+            return false;
         }
         self.storage
             .get_session_workdir(sid)

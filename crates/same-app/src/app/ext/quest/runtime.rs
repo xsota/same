@@ -2860,6 +2860,8 @@ impl SameAppView {
 
     fn cancel_sessions_async(&self, session_ids: &[String]) {
         for sid in session_ids {
+            // A leader chat prompt may still be being prepared.
+            self.cancel_pending_prompt_start(sid);
             let mgr = self.agent_manager.clone();
             let sid_owned = sid.clone();
             self.rt.spawn(async move {

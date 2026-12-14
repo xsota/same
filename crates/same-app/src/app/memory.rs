@@ -1,9 +1,124 @@
+use super::refresh::{reconcile_selection, RefreshGeneration};
 use super::*;
 use gpui_component::scroll::ScrollableElement;
 use same_core::{
     MemoryApprovalStatus, MemoryCategory, MemoryItem, MemoryScope, MemorySearchQuery,
     MemorySourceKind, MemoryStatus,
 };
+
+/// Result of a background memory list refresh (`UiAsyncMsg::MemoryLoaded`).
+pub(super) struct MemoryRefresh {
+    generation: u64,
+    /// Project the list and counter were read for.
+    project_id: Option<String>,
+    /// Pending proposal count of every known project.
+    pending_by_project: HashMap<String, usize>,
+    items: Vec<MemoryItem>,
+    /// Details of the selection the worker reconciled against `items`.
+    details: Option<MemoryDetails>,
+}
+
+/// History / superseded target of one memory item (`UiAsyncMsg::MemoryDetailsLoaded`).
+pub(super) struct MemoryDetails {
+    generation: u64,
+    selected_id: String,
+    history: Vec<MemoryItem>,
+    superseded: Option<MemoryItem>,
+}
+
+/// What a memory list refresh reads, snapshotted on the UI thread.
+struct MemoryListQuery {
+    project_id: Option<String>,
+    project_ids: Vec<String>,
+    scope: MemoryScope,
+    status: MemoryStatus,
+    category: Option<MemoryCategory>,
+    text: String,
+    selected_id: Option<String>,
+}
+
+/// Pending proposal counts for `project_ids` (plus `viewing`, if missing).
+fn load_pending_by_project(
+    storage: &Storage,
+    project_ids: &[String],
+    viewing: Option<&str>,
+) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = project_ids
+        .iter()
+        .map(|pid| {
+            let n = storage
+                .count_pending_memory_proposals(Some(pid))
+                .unwrap_or(0);
+            (pid.clone(), n)
+        })
+        .collect();
+    if let Some(pid) = viewing {
+        if !counts.contains_key(pid) {
+            let n = storage
+                .count_pending_memory_proposals(Some(pid))
+                .unwrap_or(0);
+            counts.insert(pid.to_string(), n);
+        }
+    }
+    counts
+}
+
+fn load_memory_items(storage: &Storage, q: &MemoryListQuery) -> Vec<MemoryItem> {
+    let trimmed = q.text.trim();
+    if !trimmed.is_empty() {
+        let (q_proj, inc_personal) = match q.scope {
+            MemoryScope::Project => (q.project_id.clone(), false),
+            MemoryScope::Personal => (None, true),
+        };
+        storage
+            .search_memories(&MemorySearchQuery {
+                project_id: q_proj,
+                include_personal: inc_personal,
+                query: trimmed.to_string(),
+                category: q.category,
+                status: q.status,
+                limit: 100,
+                match_redacted_only: false,
+            })
+            .map(|hits| hits.into_iter().map(|h| h.item).collect())
+            .unwrap_or_default()
+    } else {
+        storage
+            .list_memories(
+                q.scope,
+                q.project_id.as_deref(),
+                Some(q.status),
+                q.category,
+                false,
+                200,
+            )
+            .unwrap_or_default()
+    }
+}
+
+fn load_memory_details(
+    storage: &Storage,
+    selected: &MemoryItem,
+    project_id: Option<&str>,
+    generation: u64,
+) -> MemoryDetails {
+    let allow_personal = selected.scope == MemoryScope::Personal;
+    let history = storage
+        .list_memory_history(&selected.id, project_id, allow_personal)
+        .unwrap_or_default();
+    let superseded = selected.supersedes_id.as_deref().and_then(|sup_id| {
+        storage
+            .get_memory_scoped(sup_id, project_id, allow_personal)
+            .ok()
+            .flatten()
+    });
+    MemoryDetails {
+        generation,
+        selected_id: selected.id.clone(),
+        history,
+        superseded,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MemoryPanelMode {
@@ -18,9 +133,17 @@ pub(super) struct MemoryUiState {
     pub(super) viewing_project_id: Option<String>,
     pub(super) items: Vec<MemoryItem>,
     pub(super) pending_proposals_count: usize,
+    /// Pending proposal count per project (read in the background, never during render).
+    pub(super) pending_proposals_by_project: HashMap<String, usize>,
     pub(super) selected_id: Option<String>,
     pub(super) selected_history: Vec<MemoryItem>,
     pub(super) superseded_target: Option<MemoryItem>,
+    /// Item that `selected_history` / `superseded_target` belong to.
+    pub(super) details_for_id: Option<String>,
+    /// Tags background list refreshes.
+    pub(super) list_generation: RefreshGeneration,
+    /// Tags background detail loads (a list refresh claims one too).
+    pub(super) details_generation: RefreshGeneration,
     pub(super) scope_filter: MemoryScope,
     pub(super) status_filter: MemoryStatus,
     pub(super) category_filter: Option<MemoryCategory>,
@@ -77,9 +200,13 @@ impl MemoryUiState {
             viewing_project_id: None,
             items: Vec::new(),
             pending_proposals_count: 0,
+            pending_proposals_by_project: HashMap::new(),
             selected_id: None,
             selected_history: Vec::new(),
             superseded_target: None,
+            details_for_id: None,
+            list_generation: RefreshGeneration::default(),
+            details_generation: RefreshGeneration::default(),
             scope_filter: MemoryScope::Project,
             status_filter: MemoryStatus::Active,
             category_filter: None,
@@ -166,63 +293,94 @@ impl SameAppView {
         self.refresh_memory_state_with_query(&query_text);
     }
 
+    /// Reloads the memory list, the per-project proposal counters and the selected
+    /// item's details on a blocking worker (`UiAsyncMsg::MemoryLoaded`). The current
+    /// list stays visible until the result lands; a newer refresh wins.
     fn refresh_memory_state_with_query(&mut self, query_text: &str) {
         let project_id = self.memory_viewing_project_id();
         self.memory_ui.viewing_project_id = project_id.clone();
-        self.memory_ui.pending_proposals_count = self
-            .storage
-            .count_pending_memory_proposals(project_id.as_deref())
-            .unwrap_or(0);
-
-        let trimmed = query_text.trim();
-
-        let items = if !trimmed.is_empty() {
-            let (q_proj, inc_personal) = match self.memory_ui.scope_filter {
-                MemoryScope::Project => (project_id.clone(), false),
-                MemoryScope::Personal => (None, true),
-            };
-            self.storage
-                .search_memories(&MemorySearchQuery {
-                    project_id: q_proj,
-                    include_personal: inc_personal,
-                    query: trimmed.to_string(),
-                    category: self.memory_ui.category_filter,
-                    status: self.memory_ui.status_filter,
-                    limit: 100,
-                    match_redacted_only: false,
-                })
-                .map(|hits| hits.into_iter().map(|h| h.item).collect())
-                .unwrap_or_default()
-        } else {
-            self.storage
-                .list_memories(
-                    self.memory_ui.scope_filter,
-                    project_id.as_deref(),
-                    Some(self.memory_ui.status_filter),
-                    self.memory_ui.category_filter,
-                    false,
-                    200,
-                )
-                .unwrap_or_default()
+        let generation = self.memory_ui.list_generation.bump();
+        let details_generation = self.memory_ui.details_generation.bump();
+        let query = MemoryListQuery {
+            project_id: project_id.clone(),
+            project_ids: self.projects.iter().map(|p| p.id.clone()).collect(),
+            scope: self.memory_ui.scope_filter,
+            status: self.memory_ui.status_filter,
+            category: self.memory_ui.category_filter,
+            text: query_text.to_string(),
+            selected_id: self.memory_ui.selected_id.clone(),
         };
-
-        self.memory_ui.items = items;
-
-        if let Some(ref sel) = self.memory_ui.selected_id {
-            if !self.memory_ui.items.iter().any(|m| &m.id == sel) {
-                self.memory_ui.selected_id = self.memory_ui.items.first().map(|m| m.id.clone());
-            }
-        } else {
-            self.memory_ui.selected_id = self.memory_ui.items.first().map(|m| m.id.clone());
-        }
-
-        self.refresh_selected_memory_details();
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let pending_by_project =
+                load_pending_by_project(&storage, &query.project_ids, project_id.as_deref());
+            let items = load_memory_items(&storage, &query);
+            let details =
+                reconcile_selection(query.selected_id.as_deref(), &items, |m| m.id.as_str())
+                    .and_then(|id| items.iter().find(|m| m.id == id))
+                    .map(|item| {
+                        load_memory_details(
+                            &storage,
+                            item,
+                            project_id.as_deref(),
+                            details_generation,
+                        )
+                    });
+            let _ = tx.send(UiAsyncMsg::MemoryLoaded(Box::new(MemoryRefresh {
+                generation,
+                project_id,
+                pending_by_project,
+                items,
+                details,
+            })));
+        });
     }
 
+    /// Applies a background list refresh if it is still the latest one. Returns
+    /// whether anything changed.
+    pub(super) fn apply_memory_refresh(&mut self, refresh: MemoryRefresh) -> bool {
+        if !self
+            .memory_ui
+            .list_generation
+            .is_current(refresh.generation)
+        {
+            return false;
+        }
+        self.memory_ui.pending_proposals_count = refresh
+            .project_id
+            .as_deref()
+            .and_then(|pid| refresh.pending_by_project.get(pid).copied())
+            .unwrap_or(0);
+        self.memory_ui.pending_proposals_by_project = refresh.pending_by_project;
+        self.memory_ui.items = refresh.items;
+        self.memory_ui.selected_id = reconcile_selection(
+            self.memory_ui.selected_id.as_deref(),
+            &self.memory_ui.items,
+            |m| m.id.as_str(),
+        );
+        match refresh.details {
+            Some(details)
+                if self
+                    .memory_ui
+                    .details_generation
+                    .is_current(details.generation)
+                    && self.memory_ui.selected_id.as_deref()
+                        == Some(details.selected_id.as_str()) =>
+            {
+                self.set_memory_details(details);
+            }
+            // The selection moved on since the worker started (or nothing is selected).
+            _ => self.refresh_selected_memory_details(),
+        }
+        true
+    }
+
+    /// Loads the selected item's history / superseded target on a blocking worker
+    /// (`UiAsyncMsg::MemoryDetailsLoaded`). Details of a different item are cleared
+    /// right away; the same item's stay visible while refreshing.
     pub(super) fn refresh_selected_memory_details(&mut self) {
-        let project_id = self.memory_viewing_project_id();
-        self.memory_ui.selected_history.clear();
-        self.memory_ui.superseded_target = None;
+        let generation = self.memory_ui.details_generation.bump();
         let Some(selected) = self
             .memory_ui
             .selected_id
@@ -230,23 +388,47 @@ impl SameAppView {
             .and_then(|id| self.memory_ui.items.iter().find(|m| m.id == id))
             .cloned()
         else {
+            self.clear_memory_details();
             return;
         };
+        if self.memory_ui.details_for_id.as_deref() != Some(selected.id.as_str()) {
+            self.clear_memory_details();
+        }
+        let project_id = self.memory_viewing_project_id();
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let details =
+                load_memory_details(&storage, &selected, project_id.as_deref(), generation);
+            let _ = tx.send(UiAsyncMsg::MemoryDetailsLoaded(details));
+        });
+    }
 
-        let allow_personal = selected.scope == MemoryScope::Personal;
-        if let Ok(hist) =
-            self.storage
-                .list_memory_history(&selected.id, project_id.as_deref(), allow_personal)
+    /// Applies loaded details if they are the latest request and that item is still
+    /// selected. Returns whether anything changed.
+    pub(super) fn apply_memory_details(&mut self, details: MemoryDetails) -> bool {
+        if !self
+            .memory_ui
+            .details_generation
+            .is_current(details.generation)
+            || self.memory_ui.selected_id.as_deref() != Some(details.selected_id.as_str())
         {
-            self.memory_ui.selected_history = hist;
+            return false;
         }
-        if let Some(ref sup_id) = selected.supersedes_id {
-            self.memory_ui.superseded_target = self
-                .storage
-                .get_memory_scoped(sup_id, project_id.as_deref(), allow_personal)
-                .ok()
-                .flatten();
-        }
+        self.set_memory_details(details);
+        true
+    }
+
+    fn set_memory_details(&mut self, details: MemoryDetails) {
+        self.memory_ui.selected_history = details.history;
+        self.memory_ui.superseded_target = details.superseded;
+        self.memory_ui.details_for_id = Some(details.selected_id);
+    }
+
+    fn clear_memory_details(&mut self) {
+        self.memory_ui.selected_history.clear();
+        self.memory_ui.superseded_target = None;
+        self.memory_ui.details_for_id = None;
     }
 
     fn begin_create_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -757,8 +939,10 @@ impl SameAppView {
                                         viewing_project_id.as_deref() == Some(proj.id.as_str());
                                     let pid = proj.id.clone();
                                     let pending = self
-                                        .storage
-                                        .count_pending_memory_proposals(Some(&proj.id))
+                                        .memory_ui
+                                        .pending_proposals_by_project
+                                        .get(&proj.id)
+                                        .copied()
                                         .unwrap_or(0);
                                     let name = self.project_label(proj);
                                     let lbl = if pending > 0 {

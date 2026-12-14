@@ -156,7 +156,7 @@ impl SameAppView {
     fn palette_visible_entries(&self, cx: &App) -> Vec<PaletteEntry> {
         let lang = self.config.language;
         let ctx = PaletteContext {
-            inbox_count: global_inbox::actionable_count(&self.collect_inbox_items()),
+            inbox_count: global_inbox::actionable_count(&self.inbox_items_peek()),
         };
         let ext_entries = self
             .enabled_ui_extensions()

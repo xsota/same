@@ -179,6 +179,92 @@ fn local_import_single_file_dir_and_multi_dir_with_collision_policies() -> Resul
 }
 
 #[test]
+fn refresh_from_disk_updates_only_disk_metadata() -> Result<()> {
+    let tmp = TempDir::new("refresh");
+    let storage = Arc::new(Storage::open_in_memory()?);
+    let mgr = SkillManager::new(tmp.0.clone(), storage.clone(), EventBus::default());
+
+    let s = mgr.create_skill("refresh-me", "Original", SkillScope::Global, None, "Body")?;
+    mgr.set_skill_enabled(&s.id, false)?;
+
+    // External edit on disk.
+    fs::write(
+        PathBuf::from(&s.path).join("SKILL.md"),
+        "---\nname: refresh-me\ndescription: Edited externally\n---\n\n# New body\n",
+    )?;
+
+    let refreshed = mgr.refresh_from_disk()?;
+    let r = refreshed.iter().find(|x| x.id == s.id).unwrap();
+    assert_eq!(r.description, "Edited externally");
+    assert_ne!(r.content_hash, s.content_hash);
+    assert!(!r.enabled, "refresh must not re-enable a disabled skill");
+    assert_eq!(r.name, "refresh-me");
+
+    let stored = mgr.get_skill(&s.id)?.unwrap();
+    assert_eq!(stored.description, "Edited externally");
+    assert!(!stored.enabled);
+    Ok(())
+}
+
+#[test]
+fn refresh_from_disk_cas_does_not_clobber_concurrent_mutation() -> Result<()> {
+    let tmp = TempDir::new("refresh-cas");
+    let storage = Arc::new(Storage::open_in_memory()?);
+    let mgr = SkillManager::new(tmp.0.clone(), storage.clone(), EventBus::default());
+
+    let s = mgr.create_skill("cas-skill", "Original", SkillScope::Global, None, "Body")?;
+    // Snapshot as observed by a background refresh at scan start.
+    let snapshot = storage.get_skill(&s.id)?.unwrap();
+
+    // Concurrent UI mutation: rename/move (path), toggle and save (content hash).
+    let mut ui = snapshot.clone();
+    ui.name = "cas-skill-renamed".to_string();
+    ui.path = tmp.0.join("moved/cas-skill-renamed").display().to_string();
+    ui.enabled = false;
+    ui.content_hash = "ui-saved-hash".to_string();
+    storage.update_skill(&ui)?;
+
+    // The stale background write must be rejected.
+    let applied = storage.update_skill_disk_metadata(
+        &snapshot.id,
+        &snapshot.path,
+        &snapshot.content_hash,
+        "Stale description",
+        "stale-hash",
+        chrono::Utc::now(),
+    )?;
+    assert!(!applied);
+    let stored = storage.get_skill(&s.id)?.unwrap();
+    assert_eq!(stored.name, "cas-skill-renamed");
+    assert_eq!(stored.path, ui.path);
+    assert!(!stored.enabled);
+    assert_eq!(stored.content_hash, "ui-saved-hash");
+    assert_eq!(stored.description, "Original");
+
+    // Only `enabled`/`name` changed concurrently (same path + hash): the disk metadata
+    // write applies but must not revert those columns.
+    let mut ui2 = stored.clone();
+    ui2.path = snapshot.path.clone();
+    ui2.content_hash = snapshot.content_hash.clone();
+    storage.update_skill(&ui2)?;
+    let applied = storage.update_skill_disk_metadata(
+        &snapshot.id,
+        &snapshot.path,
+        &snapshot.content_hash,
+        "Fresh description",
+        "fresh-hash",
+        chrono::Utc::now(),
+    )?;
+    assert!(applied);
+    let stored = storage.get_skill(&s.id)?.unwrap();
+    assert_eq!(stored.name, "cas-skill-renamed");
+    assert!(!stored.enabled);
+    assert_eq!(stored.description, "Fresh description");
+    assert_eq!(stored.content_hash, "fresh-hash");
+    Ok(())
+}
+
+#[test]
 fn project_assignment_and_precedence_end_to_end() -> Result<()> {
     let tmp = TempDir::new("precedence");
     let storage = Arc::new(Storage::open_in_memory()?);

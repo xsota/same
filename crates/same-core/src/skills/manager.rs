@@ -907,29 +907,49 @@ impl SkillManager {
 
     /// Re-scans all SAME-managed skills on disk to pick up external edits to `SKILL.md`
     /// or supporting files and refreshes cached name/description/hash in SQLite.
+    ///
+    /// This may run off the UI thread concurrently with rename/move/toggle/save, so it
+    /// only touches disk-derived metadata via an optimistic compare-and-swap keyed on the
+    /// `path` and `content_hash` observed at scan time. Rows that changed in the meantime
+    /// are left untouched (the next refresh will pick them up).
     pub fn refresh_from_disk(&self) -> Result<Vec<Skill>> {
-        let mut skills = self.storage.list_skills()?;
-        for skill in &mut skills {
+        let skills = self.storage.list_skills()?;
+        let mut changed = false;
+        for skill in &skills {
             let dir = Path::new(&skill.path);
             if !dir.is_dir() {
                 continue;
             }
-            if let Ok(hash) = compute_dir_hash(dir) {
-                if hash != skill.content_hash {
-                    if let Ok(raw) = fs::read_to_string(dir.join("SKILL.md")) {
-                        if let Ok(parsed) = parse_skill_md(&raw) {
-                            if !parsed.description.is_empty() {
-                                skill.description = parsed.description;
-                            }
-                        }
+            let Ok(hash) = compute_dir_hash(dir) else {
+                continue;
+            };
+            if hash == skill.content_hash {
+                continue;
+            }
+            let mut description = skill.description.clone();
+            if let Ok(raw) = fs::read_to_string(dir.join("SKILL.md")) {
+                if let Ok(parsed) = parse_skill_md(&raw) {
+                    if !parsed.description.is_empty() {
+                        description = parsed.description;
                     }
-                    skill.content_hash = hash;
-                    skill.updated_at = Utc::now();
-                    let _ = self.storage.update_skill(skill);
                 }
             }
+            if let Ok(true) = self.storage.update_skill_disk_metadata(
+                &skill.id,
+                &skill.path,
+                &skill.content_hash,
+                &description,
+                &hash,
+                Utc::now(),
+            ) {
+                changed = true;
+            }
         }
-        Ok(skills)
+        if changed {
+            self.storage.list_skills()
+        } else {
+            Ok(skills)
+        }
     }
 
     fn find_by_scope_and_name(

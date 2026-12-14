@@ -127,7 +127,13 @@ impl SameAppView {
 
     /// Periodic refresh: often while the dashboard or an extension view (Quest Board) is
     /// open, rarely otherwise.
-    pub(super) fn tick_quotas(&mut self) {
+    ///
+    /// Returns whether the view needs re-rendering: a fetch started, a view showing live
+    /// countdowns (dashboard / extension view) is open, or a known limit window reset
+    /// since the last tick (the title bar ring refills).
+    pub(super) fn tick_quotas(&mut self) -> bool {
+        let now = Utc::now();
+        let since = self.quota_tick_at.replace(now);
         let on_usage = self.is_viewing_section(SettingsSection::Usage);
         let on_board = self.active_extension_view().is_some();
         if on_usage || on_board {
@@ -138,7 +144,17 @@ impl SameAppView {
         } else {
             QUOTA_REFRESH_BACKGROUND
         };
-        self.refresh_quotas(max_age, None);
+        let started = self.refresh_quotas(max_age, None);
+        let reset_passed = since.is_none_or(|since| {
+            self.quotas
+                .values()
+                .filter_map(|e| match e.report.as_ref()? {
+                    QuotaReport::Available(snap) => Some(snap),
+                    _ => None,
+                })
+                .any(|snap| any_window_reset_between(&snap.windows, since, now))
+        });
+        started || on_usage || on_board || reset_passed
     }
 
     /// A turn of `session_id` ended: its provider's usage just changed.
@@ -175,7 +191,8 @@ impl SameAppView {
 
     /// Fetches the limits of every enabled provider (or only `only`) whose
     /// last fetch is older than `max_age` (or was for another environment).
-    pub(super) fn refresh_quotas(&mut self, max_age: Duration, only: Option<&str>) {
+    /// Returns whether any fetch started.
+    pub(super) fn refresh_quotas(&mut self, max_age: Duration, only: Option<&str>) -> bool {
         let context = self.exec_label();
         let now = Utc::now();
         let stale: Vec<ProviderConfig> = self
@@ -192,6 +209,7 @@ impl SameAppView {
                 }
             })
             .collect();
+        let started = !stale.is_empty();
         let pref = self.exec_pref();
         let cwd = self.exec_cwd();
         for provider in stale {
@@ -216,6 +234,7 @@ impl SameAppView {
                 });
             });
         }
+        started
     }
 
     pub(super) fn on_quota_fetched(
@@ -568,6 +587,19 @@ fn model_family(model: &str) -> Option<String> {
     id.split(|c: char| !c.is_ascii_alphabetic())
         .find(|word| !word.is_empty())
         .map(str::to_string)
+}
+
+/// Whether a window reset in `(since, now]`: what is drawn for it (refilled ring,
+/// "Reset since") changed without any new data.
+fn any_window_reset_between(
+    windows: &[QuotaWindow],
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    windows
+        .iter()
+        .filter_map(|w| w.resets_at)
+        .any(|r| since < r && r <= now)
 }
 
 /// The worst-used limit in each half. A window past its reset counts as
@@ -1337,6 +1369,36 @@ mod tests {
             group("Sonnet", 10080, 90.0),
         ];
         assert_eq!(ring_windows(&claude, Some("opus")).len(), 2);
+    }
+
+    #[test]
+    fn window_reset_is_detected_only_inside_the_tick_interval() {
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let since = at("2026-11-27T10:00:00Z");
+        let now = at("2026-11-27T10:01:00Z");
+        let window = |resets_at| QuotaWindow {
+            kind: QuotaWindowKind::Rolling { minutes: 300 },
+            used_percent: 50.0,
+            resets_at,
+        };
+        assert!(any_window_reset_between(
+            &[window(Some(at("2026-11-27T10:00:30Z")))],
+            since,
+            now
+        ));
+        assert!(any_window_reset_between(&[window(Some(now))], since, now));
+        // Already reset before the last tick, still in the future, or unknown: nothing to redraw.
+        assert!(!any_window_reset_between(
+            &[window(Some(since))],
+            since,
+            now
+        ));
+        assert!(!any_window_reset_between(
+            &[window(Some(at("2026-11-27T11:00:00Z")))],
+            since,
+            now
+        ));
+        assert!(!any_window_reset_between(&[window(None)], since, now));
     }
 
     #[test]

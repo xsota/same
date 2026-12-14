@@ -170,7 +170,7 @@ impl QuestUiState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::app) struct QuestPrioritySummary {
     pub needs_completion_confirmation: bool,
     pub open_question_count: usize,

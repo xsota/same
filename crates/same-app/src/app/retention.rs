@@ -5,7 +5,10 @@
 
 use same_ext_quest::QuestCrud;
 
-use super::{settings_card, settings_header, settings_row, NoteKind, SameAppView, SettingsSection};
+use super::{
+    settings_card, settings_header, settings_row, NoteKind, SameAppView, SettingsSection,
+    UiAsyncMsg,
+};
 use crate::i18n::t;
 use chrono::{Local, Utc};
 use gpui::{
@@ -240,20 +243,53 @@ impl SameAppView {
         self.refresh_quest_board_state();
         self.refresh_quest_digests();
         if self.is_viewing_section(SettingsSection::Archive) {
-            self.reload_archived_items();
+            self.reload_archived_items_async();
         }
     }
 
     pub(super) fn reload_archived_items(&mut self) {
+        // A synchronous reload is the freshest state: drop in-flight background ones.
+        self.archived_generation.bump();
+        let result = self.storage.list_archived().map_err(|e| format!("{e:#}"));
+        self.set_archived_items(result);
+    }
+
+    /// [`Self::reload_archived_items`] on a blocking worker
+    /// (`UiAsyncMsg::ArchivedItemsLoaded`); the current list stays visible meanwhile.
+    pub(super) fn reload_archived_items_async(&mut self) {
+        let generation = self.archived_generation.bump();
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = storage.list_archived().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiAsyncMsg::ArchivedItemsLoaded { generation, result });
+        });
+    }
+
+    /// Applies a background load if it is still the latest one. Returns whether
+    /// anything changed.
+    pub(super) fn apply_archived_items(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<ArchivedItem>, String>,
+    ) -> bool {
+        if !self.archived_generation.is_current(generation) {
+            return false;
+        }
+        self.set_archived_items(result);
+        true
+    }
+
+    fn set_archived_items(&mut self, result: Result<Vec<ArchivedItem>, String>) {
         let quest_enabled = self.is_quest_enabled();
-        match self.storage.list_archived() {
+        match result {
             Ok(items) => {
                 self.archived_items = items
                     .into_iter()
                     .filter(|item| quest_enabled || item.kind != ArchivedKind::Group)
                     .collect();
             }
-            Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
+            Err(e) => self.note(NoteKind::Error, e),
         }
     }
 

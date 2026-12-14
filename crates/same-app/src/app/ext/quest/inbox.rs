@@ -26,7 +26,7 @@ use same_ext_quest::{
 // Quest digest (shared by sidebar rows, Board rail and the inbox)
 // ---------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::app) struct QuestDigest {
     pub project_id: String,
     pub quest_id: String,
@@ -688,6 +688,43 @@ impl SameAppView {
                 .unwrap_or_default(),
         };
         quest_inbox_items(&src, sessions, lang)
+    }
+
+    /// Hashes every input [`Self::collect_quest_inbox_items`] reads (besides `sessions` and
+    /// `lang`, hashed by the shell), so the cached inbox is rebuilt whenever one changes.
+    pub(in crate::app) fn hash_quest_inbox_inputs(
+        &self,
+        state: &mut std::collections::hash_map::DefaultHasher,
+    ) {
+        use crate::app::global_inbox::hash_unordered;
+        use std::hash::Hash as _;
+        let enabled = self.is_quest_enabled();
+        enabled.hash(state);
+        if !enabled {
+            return;
+        }
+        // Digest filter (known projects) and sort key (current project first).
+        for p in &self.projects {
+            p.id.hash(state);
+        }
+        self.selected_project_id.hash(state);
+        hash_unordered(state, self.quest_digests.values());
+        hash_unordered(
+            state,
+            self.quest_ui
+                .triaging_permissions
+                .values()
+                .map(|p| (p.session_id.as_str(), p.title.as_str())),
+        );
+        hash_unordered(state, self.quest_ui.quota_pause_guidance.iter());
+        match &self.quest_ui.startup_recovery_report {
+            Some(r) => {
+                for s in &r.recovered_runs {
+                    s.run_id.hash(state);
+                }
+            }
+            None => usize::MAX.hash(state),
+        }
     }
 
     /// Opens the Quest Board on `quest_id` of `project_id` (which may differ from the

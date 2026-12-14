@@ -1,3 +1,4 @@
+use super::refresh::{reconcile_selection, RefreshGeneration};
 use super::*;
 use gpui_component::scroll::ScrollableElement;
 use same_core::{
@@ -26,6 +27,8 @@ pub(super) struct McpUiState {
     pub(super) health_generations: HashMap<String, u64>,
     pub(super) testing_ids: HashSet<String>,
     pub(super) mode: McpPanelMode,
+    /// Tags background page reloads; every synchronous reload bumps it too.
+    pub(super) reload_generation: RefreshGeneration,
 
     // Manual create/edit form state
     pub(super) editing_id: Option<String>,
@@ -115,6 +118,7 @@ impl McpUiState {
             health_generations: HashMap::new(),
             testing_ids: HashSet::new(),
             mode: McpPanelMode::Detail,
+            reload_generation: RefreshGeneration::default(),
             editing_id: None,
             name_input,
             desc_input,
@@ -145,20 +149,26 @@ impl McpUiState {
     }
 
     pub(super) fn reload(&mut self) {
+        // A synchronous reload is the freshest state: drop in-flight background ones.
+        self.reload_generation.bump();
         self.servers = self.registry.list_servers().unwrap_or_default();
         self.assignments = self.registry.list_assignments().unwrap_or_default();
         self.tool_rules = self.registry.list_tool_rules(None).unwrap_or_default();
-        if self
-            .selected_id
-            .as_deref()
-            .is_some_and(|id| !self.servers.iter().any(|s| s.id == id))
-        {
-            self.selected_id = None;
-        }
-        if self.selected_id.is_none() {
-            self.selected_id = self.servers.first().map(|s| s.id.clone());
-        }
+        self.selected_id = reconcile_selection(self.selected_id.as_deref(), &self.servers, |s| {
+            s.id.as_str()
+        });
     }
+}
+
+/// Result of a background MCP page reload (`UiAsyncMsg::McpStateLoaded`).
+pub(super) struct McpReload {
+    generation: u64,
+    servers: Vec<McpServerConfig>,
+    assignments: Vec<McpServerAssignment>,
+    tool_rules: Vec<McpToolRule>,
+    /// Server the worker reconciled the selection to (and read `logs` for).
+    selected_id: Option<String>,
+    logs: Vec<McpCallLog>,
 }
 
 /// Extracts `(server_name, tool_name)` if a tool call title came from SAME's
@@ -280,6 +290,59 @@ impl SameAppView {
             .storage
             .list_mcp_call_logs(selected.as_deref(), 50)
             .unwrap_or_default();
+    }
+
+    /// [`Self::refresh_mcp_state`] on a blocking worker (`UiAsyncMsg::McpStateLoaded`):
+    /// the cached page stays visible meanwhile, and a newer reload wins.
+    pub(super) fn refresh_mcp_state_async(&mut self) {
+        let generation = self.mcp_ui.reload_generation.bump();
+        let registry = self.mcp_ui.registry.clone();
+        let storage = self.storage.clone();
+        let selected = self.mcp_ui.selected_id.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let servers = registry.list_servers().unwrap_or_default();
+            let assignments = registry.list_assignments().unwrap_or_default();
+            let tool_rules = registry.list_tool_rules(None).unwrap_or_default();
+            let selected_id = reconcile_selection(selected.as_deref(), &servers, |s| s.id.as_str());
+            let logs = storage
+                .list_mcp_call_logs(selected_id.as_deref(), 50)
+                .unwrap_or_default();
+            let _ = tx.send(UiAsyncMsg::McpStateLoaded(McpReload {
+                generation,
+                servers,
+                assignments,
+                tool_rules,
+                selected_id,
+                logs,
+            }));
+        });
+    }
+
+    /// Applies a background reload if it is still the latest one. Returns whether
+    /// anything changed.
+    pub(super) fn apply_mcp_reload(&mut self, reload: McpReload) -> bool {
+        if !self.mcp_ui.reload_generation.is_current(reload.generation) {
+            return false;
+        }
+        self.mcp_ui.servers = reload.servers;
+        self.mcp_ui.assignments = reload.assignments;
+        self.mcp_ui.tool_rules = reload.tool_rules;
+        let before = self.mcp_ui.selected_id.take();
+        self.mcp_ui.selected_id =
+            reconcile_selection(before.as_deref(), &self.mcp_ui.servers, |s| s.id.as_str());
+        if self.mcp_ui.selected_id == reload.selected_id {
+            self.mcp_ui.logs = reload.logs;
+        } else if self.mcp_ui.selected_id != before {
+            // The selected server vanished and the worker had picked another one
+            // (rare): read the logs of the server shown now.
+            self.mcp_ui.logs = self
+                .storage
+                .list_mcp_call_logs(self.mcp_ui.selected_id.as_deref(), 50)
+                .unwrap_or_default();
+        }
+        // Otherwise the user clicked another server meanwhile; its click loaded its logs.
+        true
     }
 
     fn begin_create_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -204,10 +204,11 @@ impl SameAppView {
     }
 
     /// Periodic background timer hook: runs a cached check when the configured
-    /// interval has elapsed and `auto_check_enabled` is true.
-    pub(super) fn tick_provider_updates(&mut self) {
+    /// interval has elapsed and `auto_check_enabled` is true. Returns whether a check
+    /// started (the only way this tick changes anything on screen).
+    pub(super) fn tick_provider_updates(&mut self) -> bool {
         if !self.config.provider_updates.auto_check_enabled {
-            return;
+            return false;
         }
         let interval_mins = self
             .config
@@ -220,6 +221,7 @@ impl SameAppView {
         if due {
             self.check_provider_updates(false);
         }
+        due
     }
 
     /// Starts updating a single provider CLI in `scope`, enforcing active-session protection
