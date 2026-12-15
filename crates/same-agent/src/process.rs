@@ -9,7 +9,7 @@ use same_core::{EventBus, ProviderConfig, SameEvent};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
@@ -19,9 +19,16 @@ use tokio::sync::{mpsc, Mutex};
 /// resumes the conversation in a new one.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// How often an exit is polled for while waiting on a [`LineProcess`].
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// The child of a [`LineProcess`], shared (weakly) with its pool so the pool
+/// can kill it synchronously even while a turn holds the process.
+type SharedChild = Arc<std::sync::Mutex<Child>>;
+
 /// A child process whose stdout is read line by line in the background.
 pub(crate) struct LineProcess {
-    child: Child,
+    child: SharedChild,
     pub stdin: SharedStdin,
     /// Stdout lines; `None` once the process closed stdout (exited).
     pub lines: mpsc::UnboundedReceiver<String>,
@@ -91,7 +98,7 @@ impl LineProcess {
         }
 
         Ok(Self {
-            child,
+            child: Arc::new(std::sync::Mutex::new(child)),
             stdin,
             lines,
             stderr_tail,
@@ -104,7 +111,25 @@ impl LineProcess {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
+    /// Waits up to `timeout` for the process to exit. Polls `try_wait` (a
+    /// plain syscall) so the wait does not depend on the runtime the child
+    /// was spawned on still running.
+    async fn wait_for_exit(&self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.lock().unwrap().try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(EXIT_POLL_INTERVAL).await;
+        }
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {
@@ -114,21 +139,20 @@ impl LineProcess {
     /// Waits briefly for the process to exit after stdout closed, so its
     /// exit code and last stderr lines are available.
     pub async fn wait_exit(&mut self) -> Option<i32> {
-        let status = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+        let status = self.wait_for_exit(Duration::from_secs(3)).await;
         // Let stderr catch up.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        status.ok().and_then(Result::ok).and_then(|s| s.code())
+        status.and_then(|s| s.code())
     }
 
     /// Closes stdin so the agent can exit on its own (a kill through
     /// `wsl.exe` may not reach the Linux process), then kills it if needed.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
         close_stdin(&self.stdin).await;
-        if tokio::time::timeout(Duration::from_secs(3), self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
+        if self.wait_for_exit(Duration::from_secs(3)).await.is_none() {
+            let _ = self.child.lock().unwrap().start_kill();
+            // Reap it; the kill itself does not wait.
+            let _ = self.wait_for_exit(Duration::from_secs(1)).await;
         }
     }
 }
@@ -153,10 +177,14 @@ struct Slot<T> {
 /// mid-turn.
 pub(crate) struct Pool<T> {
     slots: std::sync::Mutex<HashMap<String, Arc<Mutex<Slot<T>>>>>,
+    /// Every process put into a slot, for [`Pool::kill_all_now`]. Weak, so a
+    /// process that was shut down or dropped drops out on its own.
+    children: Arc<std::sync::Mutex<Vec<Weak<std::sync::Mutex<Child>>>>>,
 }
 
 pub(crate) struct Lease<T: 'static> {
     guard: tokio::sync::OwnedMutexGuard<Slot<T>>,
+    children: Arc<std::sync::Mutex<Vec<Weak<std::sync::Mutex<Child>>>>>,
 }
 
 impl<T: Pooled> Lease<T> {
@@ -180,7 +208,13 @@ impl<T: Pooled> Lease<T> {
         self.guard.provider_id = Some(provider_id.to_string());
     }
 
-    pub fn put(&mut self, process: T) -> &mut T {
+    pub fn put(&mut self, mut process: T) -> &mut T {
+        let child = Arc::downgrade(&process.process().child);
+        {
+            let mut children = self.children.lock().unwrap();
+            children.retain(|c| c.strong_count() > 0);
+            children.push(child);
+        }
         self.guard.process.insert(process)
     }
 
@@ -210,6 +244,7 @@ impl<T: Pooled> Default for Pool<T> {
     fn default() -> Self {
         Self {
             slots: std::sync::Mutex::new(HashMap::new()),
+            children: Arc::default(),
         }
     }
 }
@@ -232,6 +267,7 @@ impl<T: Pooled> Pool<T> {
             .clone();
         Lease {
             guard: slot.lock_owned().await,
+            children: self.children.clone(),
         }
     }
 
@@ -279,14 +315,147 @@ impl<T: Pooled> Pool<T> {
         }
     }
 
+    /// Shuts every process down, all at once so one slow process does not
+    /// delay the others. Waits for busy slots to be released (their turns
+    /// should be cancelled first); [`Pool::kill_all_now`] covers a turn that
+    /// does not end.
     pub async fn shutdown_all(&self) {
         let slots: Vec<Arc<Mutex<Slot<T>>>> =
             self.slots.lock().unwrap().drain().map(|(_, s)| s).collect();
+        let mut stops = tokio::task::JoinSet::new();
         for slot in slots {
-            let mut guard = slot.lock().await;
-            if let Some(p) = guard.process.take() {
-                shutdown_pooled(p).await;
+            stops.spawn(async move {
+                let process = slot.lock().await.process.take();
+                if let Some(p) = process {
+                    shutdown_pooled(p).await;
+                }
+            });
+        }
+        while stops.join_next().await.is_some() {}
+    }
+
+    /// Kills every live process right away, including ones a running turn
+    /// holds, without waiting for them to exit. Needs no runtime, so it also
+    /// works while (or after) the runtime shuts down.
+    pub fn kill_all_now(&self) {
+        let children: Vec<_> = std::mem::take(&mut *self.children.lock().unwrap());
+        for child in children.iter().filter_map(Weak::upgrade) {
+            // A poisoned lock still holds a usable child.
+            let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.start_kill();
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct TestProcess(LineProcess);
+
+    impl Pooled for TestProcess {
+        fn process(&mut self) -> &mut LineProcess {
+            &mut self.0
+        }
+        fn into_process(self) -> LineProcess {
+            self.0
+        }
+        fn fingerprint(&self) -> &str {
+            ""
+        }
+    }
+
+    /// A process that ignores its stdin closing, like a stuck agent.
+    fn stubborn_process() -> (TestProcess, SharedChild) {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = shared_stdin(&mut child).unwrap();
+        let (_tx, lines) = mpsc::unbounded_channel();
+        let child = Arc::new(std::sync::Mutex::new(child));
+        let process = LineProcess {
+            child: child.clone(),
+            stdin,
+            lines,
+            stderr_tail: Arc::default(),
+        };
+        (TestProcess(process), child)
+    }
+
+    async fn exits_within(child: &SharedChild, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.lock().unwrap().try_wait() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn kill_all_now_kills_a_process_held_by_a_running_turn() {
+        let pool = Pool::<TestProcess>::default();
+        let (process, child) = stubborn_process();
+        let mut lease = pool.lease("s1").await;
+        lease.put(process);
+
+        // The lease stays held, as by a turn that never ends.
+        pool.kill_all_now();
+        assert!(exits_within(&child, Duration::from_secs(2)).await);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn busy_slot_does_not_block_stopping_others_and_is_killed_after_timeout() {
+        let pool = Pool::<TestProcess>::default();
+        let (held, held_child) = stubborn_process();
+        let mut lease = pool.lease("busy").await;
+        lease.put(held);
+        let (idle, idle_child) = stubborn_process();
+        pool.lease("idle").await.put(idle);
+
+        // The busy slot is never released, so shutdown_all cannot finish; the
+        // idle process is still stopped (killed after its 3s grace).
+        let finished = tokio::time::timeout(Duration::from_secs(4), pool.shutdown_all()).await;
+        assert!(finished.is_err());
+        assert!(matches!(idle_child.lock().unwrap().try_wait(), Ok(Some(_))));
+        assert!(matches!(held_child.lock().unwrap().try_wait(), Ok(None)));
+
+        // What `stop_agents` does once its timeout expires.
+        pool.kill_all_now();
+        assert!(exits_within(&held_child, Duration::from_secs(2)).await);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_stops_processes_concurrently() {
+        let pool = Pool::<TestProcess>::default();
+        let mut children = Vec::new();
+        for sid in ["s1", "s2", "s3"] {
+            let (process, child) = stubborn_process();
+            pool.lease(sid).await.put(process);
+            children.push(child);
+        }
+
+        // Each process takes the full 3s grace period before it is killed;
+        // one after another that would be 9s or more.
+        let start = Instant::now();
+        pool.shutdown_all().await;
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "shutdown_all took {:?}",
+            start.elapsed()
+        );
+        for child in &children {
+            assert!(matches!(child.lock().unwrap().try_wait(), Ok(Some(_))));
         }
     }
 }

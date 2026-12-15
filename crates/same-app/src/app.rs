@@ -1,4 +1,5 @@
 use same_ext_quest::{QuestCrud, QuestRuntimeStore};
+mod app_runtime;
 mod approvals;
 mod chat_ui;
 mod command_palette;
@@ -737,7 +738,7 @@ enum NoteKind {
 }
 
 pub struct SameAppView {
-    rt: Arc<tokio::runtime::Runtime>,
+    rt: Arc<app_runtime::AppRuntime>,
     paths: AppPaths,
     config: AppConfig,
     storage: Arc<Storage>,
@@ -1031,11 +1032,53 @@ pub struct SameAppView {
     suppress_file_filter_reload: bool,
 }
 
+/// How long closing the app waits for agent processes to exit on their own
+/// (stdin closed, cancel sent) before killing whatever is left. Together with
+/// [`app_runtime::RUNTIME_SHUTDOWN_TIMEOUT`] this bounds how long the UI
+/// thread blocks when the window closes.
+const AGENT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
 impl Drop for SameAppView {
     fn drop(&mut self) {
         self.clear_attachments();
         self.selected_prompt_skills.clear();
+        // The view drops on the UI thread when its window closes, before (or
+        // without) `on_app_quit`. Stop the agents here, bounded, so none
+        // outlive the app and the runtime's teardown does not wait on reads
+        // from their pipes.
+        let stop = self.stop_agents();
+        let mgr = self.agent_manager.clone();
+        self.rt.run_before_drop(stop, move || mgr.kill_all_now());
     }
+}
+
+impl SameAppView {
+    /// Cancels pending and running prompts and shuts every agent process down,
+    /// killing any still running after [`AGENT_STOP_TIMEOUT`]. Safe to run
+    /// more than once.
+    fn stop_agents(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        for pending in self.pending_prompt_starts.values() {
+            pending.cancel();
+        }
+        stop_agents(
+            self.agent_manager.clone(),
+            self.live_drafts.keys().cloned().collect(),
+            AGENT_STOP_TIMEOUT,
+        )
+    }
+}
+
+/// Cancels `running` sessions and gives every agent `timeout` to stop on its
+/// own (all concurrently), then kills whatever is left.
+async fn stop_agents(mgr: AgentManager, running: Vec<String>, timeout: std::time::Duration) {
+    let graceful = async {
+        for sid in &running {
+            mgr.cancel_session(sid).await;
+        }
+        mgr.shutdown_all().await;
+    };
+    let _ = tokio::time::timeout(timeout, graceful).await;
+    mgr.kill_all_now();
 }
 
 fn load_prompt_quest(
@@ -1075,7 +1118,7 @@ impl SameAppView {
         font_names.sort_by_key(|n| n.to_lowercase());
         font_names.dedup();
 
-        let rt = Arc::new(tokio::runtime::Runtime::new()?);
+        let rt = Arc::new(app_runtime::AppRuntime::new()?);
         let events = EventBus::new(1024);
         let agent_manager = AgentManager::with_native_tools(
             events.clone(),
@@ -1341,18 +1384,10 @@ impl SameAppView {
         }));
 
         // Stop agent processes on quit so none outlive the app.
+        // Closing the window drops this view (and this subscription) before the
+        // app quits, so `Drop` stops them as well.
         subscriptions.push(cx.on_app_quit(|this: &mut Self, _| {
-            for pending in this.pending_prompt_starts.values() {
-                pending.cancel();
-            }
-            let mgr = this.agent_manager.clone();
-            let running: Vec<String> = this.live_drafts.keys().cloned().collect();
-            let task = this.rt.spawn(async move {
-                for sid in running {
-                    mgr.cancel_session(&sid).await;
-                }
-                mgr.shutdown_all().await;
-            });
+            let task = this.rt.spawn(this.stop_agents());
             async move {
                 let _ = task.await;
             }
@@ -13487,6 +13522,29 @@ fn extract_first_url(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_window_blocks_the_ui_thread_briefly() {
+        // Graceful agent stop plus runtime teardown, the most the UI thread
+        // waits in `SameAppView::drop`.
+        assert!(
+            AGENT_STOP_TIMEOUT + app_runtime::RUNTIME_SHUTDOWN_TIMEOUT
+                <= std::time::Duration::from_millis(1500)
+        );
+    }
+
+    #[test]
+    fn stop_agents_finishes_without_agents() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mgr = AgentManager::new(EventBus::new(16), rt.handle().clone());
+        let start = std::time::Instant::now();
+        rt.block_on(stop_agents(
+            mgr,
+            vec!["missing-session".to_string()],
+            AGENT_STOP_TIMEOUT,
+        ));
+        assert!(start.elapsed() < AGENT_STOP_TIMEOUT);
+    }
 
     #[test]
     fn prompt_quest_lookup_handles_deleted_quest_and_disabled_extension() -> anyhow::Result<()> {

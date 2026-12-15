@@ -747,18 +747,53 @@ impl AcpClient {
         .await
     }
 
+    /// Closes stdin so the agent can exit on its own, then kills it if it has
+    /// not after a grace period. The child stays in place meanwhile, so
+    /// [`Self::kill_now`] can still reach it if this is abandoned.
     pub async fn shutdown(&self) {
-        if let Some(mut child) = self.child.lock().await.take() {
-            // Bound both acquiring the stdin lock (in case a writer is blocked on
-            // a full pipe) and waiting for the child to exit cleanly.
-            let stdin_arc = self.stdin.clone();
-            let graceful = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                drop(stdin_arc.lock().await.take());
-                let _ = child.wait().await;
-            })
-            .await;
-            if graceful.is_err() {
-                let _ = child.kill().await;
+        let grace = std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + grace;
+        // Bound acquiring the stdin lock, in case a writer is blocked on a
+        // full pipe.
+        let _ = tokio::time::timeout(grace, async {
+            drop(self.stdin.lock().await.take());
+        })
+        .await;
+        loop {
+            {
+                let expired = std::time::Instant::now() >= deadline;
+                // Held only by the stdout reader, which reaps the child after
+                // stdout closed; retry until the deadline.
+                if let Ok(mut guard) = self.child.try_lock() {
+                    let Some(child) = guard.as_mut() else {
+                        return;
+                    };
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        guard.take();
+                        return;
+                    }
+                    if expired {
+                        let _ = child.start_kill();
+                        let _ = child.try_wait();
+                        return;
+                    }
+                } else if expired {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Kills the agent process right away without waiting for it to exit.
+    /// Needs no runtime. A no-op once the process has exited, or while the
+    /// stdout reader holds it to collect its exit code (it already exited).
+    pub fn kill_now(&self) {
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(child) = guard.as_mut() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.start_kill();
+                }
             }
         }
     }

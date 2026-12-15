@@ -388,6 +388,10 @@ pub struct AgentManager {
     /// which do not run inside a Tokio context.
     runtime: tokio::runtime::Handle,
     acp_sessions: Arc<Mutex<HashMap<String, AcpSessionHandle>>>,
+    /// Every prompt ACP client spawned, for [`Self::kill_all_now`], which
+    /// cannot wait for the `acp_sessions` lock. Weak, so closed clients drop
+    /// out on their own.
+    acp_clients: Arc<std::sync::Mutex<Vec<std::sync::Weak<AcpClient>>>>,
     /// Monotonic generation counter so an async `release_session` never shuts
     /// down a replacement ACP client created after the release was requested.
     acp_generation: Arc<AtomicU64>,
@@ -488,6 +492,7 @@ impl AgentManager {
             events,
             runtime,
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            acp_clients: Arc::default(),
             acp_generation: Arc::new(AtomicU64::new(1)),
             acp_pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             cancellers: Arc::new(Mutex::new(HashMap::new())),
@@ -2268,6 +2273,11 @@ impl AgentManager {
         .await?;
 
         let client = Arc::new(client);
+        {
+            let mut clients = self.acp_clients.lock().unwrap();
+            clients.retain(|c| c.strong_count() > 0);
+            clients.push(Arc::downgrade(&client));
+        }
         let model_state: SharedModelState = Arc::new(Mutex::new(None));
 
         // Forward ACP events into SAME EventBus
@@ -2693,15 +2703,43 @@ impl AgentManager {
         }
     }
 
+    /// Shuts every agent process down. ACP agents and both CLI pools stop
+    /// concurrently, so one slow agent does not hold up the others; bound the
+    /// call with a timeout and follow it with [`Self::kill_all_now`].
     pub async fn shutdown_all(&self) {
-        {
-            let mut guard = self.acp_sessions.lock().await;
-            for (_, handle) in guard.drain() {
-                handle.client.shutdown().await;
+        let acp = async {
+            let clients: Vec<Arc<AcpClient>> = self
+                .acp_sessions
+                .lock()
+                .await
+                .values()
+                .map(|h| h.client.clone())
+                .collect();
+            let mut stops = tokio::task::JoinSet::new();
+            for client in clients {
+                stops.spawn(async move { client.shutdown().await });
             }
+            while stops.join_next().await.is_some() {}
+            self.acp_sessions.lock().await.clear();
+        };
+        tokio::join!(
+            acp,
+            self.claude_pool.shutdown_all(),
+            self.codex_pool.shutdown_all()
+        );
+    }
+
+    /// Kills every agent process right away without waiting, including those
+    /// held by turns still running. Needs no runtime, so it can run after a
+    /// bounded [`Self::shutdown_all`] gave up or while the runtime is going
+    /// away.
+    pub fn kill_all_now(&self) {
+        let clients = std::mem::take(&mut *self.acp_clients.lock().unwrap());
+        for client in clients.iter().filter_map(std::sync::Weak::upgrade) {
+            client.kill_now();
         }
-        self.claude_pool.shutdown_all().await;
-        self.codex_pool.shutdown_all().await;
+        self.claude_pool.kill_all_now();
+        self.codex_pool.kill_all_now();
     }
 }
 
