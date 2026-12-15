@@ -2,6 +2,18 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Builds a `git` command that never flashes a console window on Windows.
+fn git_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeInfo {
     pub path: PathBuf,
@@ -13,7 +25,7 @@ pub struct WorktreeInfo {
 
 /// Returns true if `dir` is inside a Git working tree.
 pub fn is_git_repo(dir: &Path) -> bool {
-    Command::new("git")
+    git_command()
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(dir)
         .output()
@@ -23,7 +35,7 @@ pub fn is_git_repo(dir: &Path) -> bool {
 
 /// Returns the current checked-out branch name, if any.
 pub fn current_branch(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["branch", "--show-current"])
         .current_dir(dir)
         .output()
@@ -41,7 +53,7 @@ pub fn current_branch(dir: &Path) -> Option<String> {
 
 /// Returns the current HEAD commit SHA, if `dir` is a Git repository with at least one commit.
 pub fn current_head_commit(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(dir)
         .output()
@@ -59,7 +71,7 @@ pub fn current_head_commit(dir: &Path) -> Option<String> {
 
 /// Lists local branches in the repository.
 pub fn list_branches(dir: &Path) -> Result<Vec<String>> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
         .current_dir(dir)
         .output()
@@ -80,7 +92,7 @@ pub fn list_branches(dir: &Path) -> Result<Vec<String>> {
 
 /// Returns true if the working tree has uncommitted changes (staged, unstaged, or untracked).
 pub fn has_uncommitted_changes(dir: &Path) -> Result<bool> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["status", "--porcelain"])
         .current_dir(dir)
         .output()
@@ -99,7 +111,7 @@ pub fn list_worktrees(repo_dir: &Path) -> Result<Vec<WorktreeInfo>> {
     if !is_git_repo(repo_dir) {
         return Ok(Vec::new());
     }
-    let out = Command::new("git")
+    let out = git_command()
         .args(["worktree", "list", "--porcelain"])
         .current_dir(repo_dir)
         .output()
@@ -200,7 +212,7 @@ fn worktree_path_for_root(root: &Path, branch_slug: &str) -> PathBuf {
 
 /// Resolves the Git repository top-level directory for `dir`, if any.
 pub fn repo_root(dir: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dir)
         .output()
@@ -258,7 +270,7 @@ pub fn create_worktree(
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.args(["worktree", "add", "-b", branch_name])
         .arg(worktree_path);
     if let Some(base) = base_branch.filter(|b| !b.trim().is_empty()) {
@@ -289,7 +301,7 @@ pub fn create_worktree(
 
 /// Returns true if the Git worktree at `dir` is locked (`git worktree lock`).
 pub fn is_worktree_locked(dir: &Path) -> Result<bool> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["rev-parse", "--git-dir"])
         .current_dir(dir)
         .output()
@@ -319,7 +331,7 @@ pub fn remove_worktree(repo_dir: &Path, worktree_path: &Path, force: bool) -> Re
             worktree_path.display()
         );
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
@@ -348,7 +360,7 @@ pub fn merge_worktree_branch(repo_dir: &Path, branch_name: &str) -> Result<Strin
     if has_uncommitted_changes(repo_dir)? {
         bail!("Main working tree has uncommitted changes; commit or stash them before merging.");
     }
-    let out = Command::new("git")
+    let out = git_command()
         .args(["merge", "--no-ff", branch_name])
         .current_dir(repo_dir)
         .output()

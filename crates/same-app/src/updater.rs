@@ -525,7 +525,13 @@ fn validate_app_bundle(app: &Path, version: &str) -> Result<()> {
 
     // Run the new executable before touching the installed app (catches a
     // wrong architecture or a truncated download that still unzipped).
-    let probe = std::process::Command::new(&exe)
+    let mut probe_cmd = std::process::Command::new(&exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        probe_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let probe = probe_cmd
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .output()
@@ -726,7 +732,13 @@ fn extract_and_replace(archive_bytes: &[u8], asset_name: &str) -> Result<()> {
 
         // Verify the downloaded binary actually executes on this system
         // (catches glibc / loader mismatches before replacing the working app).
-        let probe = std::process::Command::new(&bin_path)
+        let mut probe_cmd = std::process::Command::new(&bin_path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            probe_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let probe = probe_cmd
             .arg("--version")
             .output()
             .context("Downloaded binary could not be executed on this system")?;

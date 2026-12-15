@@ -101,8 +101,14 @@ pub(in crate::app) fn inspect_member_worktree_summary(
     let is_dirty = has_uncommitted_changes(&path).unwrap_or(false);
 
     let (ahead_commits, diff_stat) = if let Some(base) = base_ref.filter(|b| !b.trim().is_empty()) {
+        let mut ahead_cmd = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            ahead_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         let rev_range = format!("{base}..HEAD");
-        let ahead = Command::new("git")
+        let ahead = ahead_cmd
             .args(["rev-list", "--count", &rev_range])
             .current_dir(&path)
             .output()
@@ -115,8 +121,14 @@ pub(in crate::app) fn inspect_member_worktree_summary(
                     .ok()
             })
             .unwrap_or(0);
+        let mut stat_cmd = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            stat_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         let diff_range = format!("{base}...HEAD");
-        let stat = Command::new("git")
+        let stat = stat_cmd
             .args(["diff", "--stat", &diff_range])
             .current_dir(&path)
             .output()

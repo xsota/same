@@ -176,8 +176,13 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
 fn worktree_dirty_key(member_id: &str, summary: &super::runtime::MemberWorktreeSummary) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let git_out = |args: &[&str]| -> Vec<u8> {
-        std::process::Command::new("git")
-            .args(args)
+        let mut cmd = std::process::Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.args(args)
             .current_dir(&summary.path)
             .output()
             .ok()
