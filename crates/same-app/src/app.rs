@@ -1030,6 +1030,42 @@ pub struct SameAppView {
     loaded_workspace_root: Option<PathBuf>,
     /// Prevents `file_filter_input` clearing during project switch from triggering a duplicate scan.
     suppress_file_filter_reload: bool,
+    /// Coordinates agent teardown between `on_app_quit` and `Drop`.
+    agent_stop_gate: AgentStopGate,
+}
+
+/// Coordinates agent shutdown between `on_app_quit` and `SameAppView::drop`
+/// so that quitting via Cmd+Q / menu does not start a second `stop_agents`
+/// call that immediately kills processes still inside their graceful window.
+#[derive(Default)]
+struct AgentStopGate {
+    done: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl AgentStopGate {
+    /// Starts `stop` on `rt` once and returns a receiver that becomes `true`
+    /// when it finishes. Subsequent calls share the in-flight run.
+    fn start(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        if let Some(rx) = &self.done {
+            return rx.clone();
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        rt.spawn(async move {
+            stop.await;
+            let _ = tx.send(true);
+        });
+        self.done = Some(rx.clone());
+        rx
+    }
+
+    /// Takes the in-flight completion receiver, if `start` was already called.
+    fn take_in_flight(&mut self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.done.take()
+    }
 }
 
 /// How long closing the app waits for agent processes to exit on their own
@@ -1043,19 +1079,32 @@ impl Drop for SameAppView {
         self.clear_attachments();
         self.selected_prompt_skills.clear();
         // The view drops on the UI thread when its window closes, before (or
-        // without) `on_app_quit`. Stop the agents here, bounded, so none
-        // outlive the app and the runtime's teardown does not wait on reads
-        // from their pipes.
-        let stop = self.stop_agents();
+        // without) `on_app_quit`. If `on_app_quit` already started stopping
+        // agents, wait for that run instead of starting a second one (which
+        // would see empty pools and kill still-stopping agents immediately).
         let mgr = self.agent_manager.clone();
-        self.rt.run_before_drop(stop, move || mgr.kill_all_now());
+        if let Some(mut done) = self.agent_stop_gate.take_in_flight() {
+            let mgr_fallback = mgr.clone();
+            self.rt.run_before_drop(
+                async move {
+                    if done.wait_for(|&finished| finished).await.is_err() {
+                        mgr_fallback.kill_all_now();
+                    }
+                },
+                move || mgr.kill_all_now(),
+            );
+        } else {
+            let stop = self.stop_agents();
+            self.rt.run_before_drop(stop, move || mgr.kill_all_now());
+        }
     }
 }
 
 impl SameAppView {
     /// Cancels pending and running prompts and shuts every agent process down,
-    /// killing any still running after [`AGENT_STOP_TIMEOUT`]. Safe to run
-    /// more than once.
+    /// killing any still running after [`AGENT_STOP_TIMEOUT`]. Callers should
+    /// coordinate via [`AgentStopGate`] so concurrent runs do not cut short
+    /// an in-flight graceful window.
     fn stop_agents(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         for pending in self.pending_prompt_starts.values() {
             pending.cancel();
@@ -1385,11 +1434,13 @@ impl SameAppView {
 
         // Stop agent processes on quit so none outlive the app.
         // Closing the window drops this view (and this subscription) before the
-        // app quits, so `Drop` stops them as well.
+        // app quits, so `Drop` stops them as well; `agent_stop_gate` ensures
+        // `Drop` waits for this in-flight run instead of starting a second one.
         subscriptions.push(cx.on_app_quit(|this: &mut Self, _| {
-            let task = this.rt.spawn(this.stop_agents());
+            let stop = this.stop_agents();
+            let mut done = this.agent_stop_gate.start(&this.rt, stop);
             async move {
-                let _ = task.await;
+                let _ = done.wait_for(|&finished| finished).await;
             }
         }));
 
@@ -1641,6 +1692,7 @@ impl SameAppView {
             worktrees_refresh_pending: false,
             loaded_workspace_root: None,
             suppress_file_filter_reload: false,
+            agent_stop_gate: AgentStopGate::default(),
         };
         app.agent_manager
             .set_max_concurrent_sessions(app.config.max_concurrent_sessions());
@@ -13544,6 +13596,55 @@ mod tests {
             AGENT_STOP_TIMEOUT,
         ));
         assert!(start.elapsed() < AGENT_STOP_TIMEOUT);
+    }
+
+    #[test]
+    fn agent_stop_gate_deduplicates_and_waits_for_first_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut gate = AgentStopGate::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let runs_first = runs.clone();
+        let mut quit_rx = gate.start(&rt, async move {
+            runs_first.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        });
+
+        // A second start shares the in-flight run without executing the future.
+        let runs_second = runs.clone();
+        let _dup_rx = gate.start(&rt, async move {
+            runs_second.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Simulates `SameAppView::drop` taking over right after `on_app_quit`.
+        let mut drop_rx = gate.take_in_flight().expect("in-flight stop handle");
+        assert!(gate.take_in_flight().is_none());
+
+        let start = std::time::Instant::now();
+        rt.block_on(async {
+            assert!(drop_rx.wait_for(|&finished| finished).await.is_ok());
+            assert!(quit_rx.wait_for(|&finished| finished).await.is_ok());
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(80),
+            "drop returned before the graceful stop finished: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn agent_stop_gate_unblocks_if_in_flight_task_panics() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut gate = AgentStopGate::default();
+        let _quit_rx = gate.start(&rt, async {
+            panic!("simulated stop panic");
+        });
+        let mut drop_rx = gate.take_in_flight().expect("in-flight stop handle");
+        let res = rt.block_on(drop_rx.wait_for(|&finished| finished));
+        assert!(res.is_err());
     }
 
     #[test]
