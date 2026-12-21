@@ -149,6 +149,15 @@ pub(super) enum Preparation {
 /// the UI thread and the one persisted now, so a switch made meanwhile can
 /// only ever narrow it (a widening is applied once the agent has started; see
 /// `on_prompt_start_finished`). A storage error keeps `validated`.
+fn approval_mode_rank(mode: ApprovalMode) -> u8 {
+    match mode {
+        ApprovalMode::Plan => 0,
+        ApprovalMode::Ask => 1,
+        ApprovalMode::AcceptEdits => 2,
+        ApprovalMode::FullAccess => 3,
+    }
+}
+
 fn start_mode(
     storage: &Storage,
     session_id: &str,
@@ -159,7 +168,6 @@ fn start_mode(
         Ok(Some(s)) => s.approval_mode.unwrap_or(default_mode),
         _ => return validated,
     };
-    use ext::quest::plan_review::approval_mode_rank;
     if approval_mode_rank(persisted) < approval_mode_rank(validated) {
         persisted
     } else {
@@ -183,22 +191,10 @@ impl PromptStartJob {
         }
         let _ = storage.append_message(&self.user_msg);
 
-        // Load the Quest attached to this session (if any) directly from SQLite so handover
-        // and MCP updates are always authoritative. When `same.quest` is disabled, omit
-        // Quest context and Quest MCP tools while letting the session continue normally.
-        let quest_enabled = storage
-            .is_extension_enabled(same_ext_quest::QUEST_EXTENSION_ID)
-            .unwrap_or(false);
-        let session_quest = load_prompt_quest(storage, session, &project.id, quest_enabled);
-        let active_leader_quest = session_quest
-            .as_ref()
-            .filter(|q| q.leader_session_id.as_deref() == Some(session.id.as_str()));
-        let is_party_leader = quest_enabled && active_leader_quest.is_some();
-        let consume_fresh = self.consume_fresh;
-
         // Resolve reusable ProviderSession for `(session, provider, exec_mode, workdir)`.
         // Only suppress reuse on the initial turn of an explicit Fresh handoff;
         // subsequent turns on the newly created native session continue normally.
+        let consume_fresh = self.consume_fresh;
         let active_ps = if consume_fresh {
             None
         } else {
@@ -235,15 +231,19 @@ impl PromptStartJob {
                 .and_then(|_| session.external_session_id.clone())
             });
 
+        let ext_contrib = ext::compose_prompt_extensions(
+            storage,
+            session,
+            project,
+            self.had_prior_messages,
+            external_session_id.is_some(),
+            consume_fresh,
+        );
+
         let text = &self.text;
         let mut base_prompt = text.clone();
-        if external_session_id.is_none() && !self.had_prior_messages {
-            if let Some(quest) = session_quest.as_ref().filter(|q| !q.goal.trim().is_empty()) {
-                base_prompt = format!(
-                    "[Quest: {}]\nGoal: {}\n\n{}",
-                    quest.title, quest.goal, base_prompt
-                );
-            }
+        if let Some(prefix) = ext_contrib.user_prompt_prefix.as_deref() {
+            base_prompt = format!("{prefix}{base_prompt}");
         }
 
         // Build Project/Global Memory context prefix (strictly scoped to the active project,
@@ -288,39 +288,10 @@ impl PromptStartJob {
             None
         };
 
-        let quest_state_snapshot: Option<String> = active_leader_quest.map(|q| {
-            let latest_plan = storage
-                .get_latest_quest_plan(&q.id, &q.project_id)
-                .ok()
-                .flatten();
-            let questions = storage
-                .list_quest_questions(&q.id, &q.project_id)
-                .unwrap_or_default();
-            same_ext_quest::QuestContextBuilder::build_leader_context(
-                q,
-                latest_plan.as_ref(),
-                &questions,
-            )
-        });
-        let quest_leader_prefix: Option<String> = quest_state_snapshot.as_ref().map(|state| {
-            if consume_fresh {
-                // On Fresh handoff, keep only the role skill and omit prior conversation-derived
-                // Quest snapshot data so sensitive history is not silently disclosed.
-                format!(
-                    "{}\n\n",
-                    same_ext_quest::same_party_leader_system_skill_md()
-                )
-            } else {
-                format!(
-                    "{}\n\n{}\n\n",
-                    same_ext_quest::same_party_leader_system_skill_md(),
-                    state
-                )
-            }
-        });
+        let ext_leader_prefix = ext_contrib.session_prefix;
 
         let session_prefix: Option<String> =
-            match (memory_prefix.as_deref(), quest_leader_prefix.as_deref()) {
+            match (memory_prefix.as_deref(), ext_leader_prefix.as_deref()) {
                 (Some(mp), Some(qp)) => Some(format!("{mp}{qp}")),
                 (Some(mp), None) => Some(mp.to_string()),
                 (None, Some(qp)) => Some(qp.to_string()),
@@ -472,12 +443,9 @@ impl PromptStartJob {
             }
         }
 
-        // On resumed Party Leader turns, always prepend the latest Quest state snapshot
-        // so structured question answers and approval changes entered in the UI are visible.
-        if external_session_id.is_some() && !consume_fresh {
-            if let Some(ref state) = quest_state_snapshot {
-                full_prompt = format!("{state}\n\n{full_prompt}");
-            }
+        // On resumed extension-managed turns, prepend any dynamic extension state snapshot.
+        if let Some(ref state_prefix) = ext_contrib.resume_snapshot_prefix {
+            full_prompt = format!("{state_prefix}{full_prompt}");
         }
 
         // An agent slash command must reach the agent as typed (it only runs
@@ -516,7 +484,7 @@ impl PromptStartJob {
         // start with a stale, wider one.
         let mode = start_mode(storage, &session.id, self.default_mode, self.mode);
         let native_mcp_enabled =
-            proj_mem_enabled || global_mem_enabled || (quest_enabled && is_party_leader);
+            proj_mem_enabled || global_mem_enabled || ext_contrib.force_native_mcp;
         let request = PromptRequest {
             session_id: session.id.clone(),
             external_session_id,
@@ -548,19 +516,7 @@ impl PromptStartJob {
                 db_path: self.db_path,
                 workspace_id: self.workspace_id,
                 project_id: self.project_id,
-                extension: Some(same_ext_quest::mcp::quest_mcp_context(
-                    if is_party_leader {
-                        same_ext_quest::mcp::PARTY_LEADER
-                    } else {
-                        same_mcp::NativeMcpRole::StandardSession
-                    },
-                    session_quest.as_ref().map(|quest| quest.id.clone()),
-                    None,
-                    None,
-                    false,
-                    false,
-                    quest_enabled,
-                )),
+                extension: ext_contrib.mcp_extension,
                 native_mcp_enabled,
                 allow_project_memory: proj_mem_enabled,
                 allow_personal_memory_read: global_mem_enabled,

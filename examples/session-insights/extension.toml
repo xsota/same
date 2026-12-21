@@ -1,0 +1,71 @@
+id = "community.session-insights"
+version = "1.0.0"
+kind = "wasm"
+official = false
+license = "MIT"
+
+[name]
+ja = "セッションインサイト"
+en = "Session Insights"
+
+[description]
+ja = "セッションの実行状況・ツール呼び出し回数・失敗通知を集計するサンプル Extension"
+en = "Sample extension tracking session metrics, tool completions, and failure alerts via Event Gateway"
+
+[author]
+name = "SAME Community Examples"
+
+[compatibility]
+same_version = ">=0.20.0"
+extension_api = "^1.0.0"
+
+[runtime]
+entrypoint = "extension.wasm"
+memory_limit_mb = 32
+timeout_ms = 500
+fuel_limit = 5000000
+storage_quota_kb = 4096
+
+[capabilities]
+ui = true
+storage = true
+events = [
+    "session.started",
+    "session.finished",
+    "tool.completed",
+    "project.switched",
+]
+mcp_tools = false
+session_metadata = true
+notifications = true
+settings = false
+
+[[contributions.views]]
+id = "dashboard"
+
+[contributions.views.label]
+ja = "セッションインサイト"
+en = "Session Insights"
+
+[[contributions.panels]]
+id = "live-metrics"
+
+[contributions.panels.label]
+ja = "統計"
+en = "Insights"
+
+[[contributions.commands]]
+id = "open"
+hint = "Open Session Insights dashboard"
+
+[contributions.commands.label]
+ja = "セッション統計ダッシュボードを開く"
+en = "Open Session Insights Dashboard"
+
+[[contributions.commands]]
+id = "reset"
+hint = "Reset collected metrics"
+
+[contributions.commands.label]
+ja = "セッション統計をリセット"
+en = "Reset Session Insights Counters"

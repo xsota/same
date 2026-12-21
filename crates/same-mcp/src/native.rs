@@ -129,8 +129,25 @@ pub trait NativeToolProvider: Send + Sync + 'static {
     }
 }
 
+pub trait DynamicToolProvider: Send + Sync + 'static {
+    fn has_any_tools(&self, storage: Option<&Storage>) -> bool;
+    fn owns_tool(&self, name: &str, storage: Option<&Storage>) -> bool;
+    fn extension_for(&self, name: &str, storage: Option<&Storage>) -> Option<String>;
+    fn list_tools(&self, read_only: bool, storage: Option<&Storage>) -> Vec<Tool>;
+    fn call_tool_blocking(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        read_only: bool,
+        storage: &Storage,
+    ) -> NativeToolOutcome;
+}
+
 #[derive(Clone, Default)]
-pub struct NativeToolRegistry(Vec<Arc<dyn NativeToolProvider>>);
+pub struct NativeToolRegistry {
+    providers: Vec<Arc<dyn NativeToolProvider>>,
+    dynamic: Vec<Arc<dyn DynamicToolProvider>>,
+}
 
 impl NativeToolRegistry {
     pub fn register(&mut self, provider: impl NativeToolProvider) {
@@ -141,18 +158,22 @@ impl NativeToolRegistry {
                 "Duplicate native MCP tool '{name}'"
             );
         }
-        self.0.push(Arc::new(provider));
+        self.providers.push(Arc::new(provider));
+    }
+
+    pub fn register_dynamic(&mut self, provider: impl DynamicToolProvider) {
+        self.dynamic.push(Arc::new(provider));
     }
 
     fn owner_of(&self, name: &str) -> Option<&dyn NativeToolProvider> {
-        self.0
+        self.providers
             .iter()
             .find(|provider| provider.tool_names().contains(&name))
             .map(AsRef::as_ref)
     }
 
     pub(crate) fn extension_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.iter().map(|provider| provider.extension_id())
+        self.providers.iter().map(|provider| provider.extension_id())
     }
 
     pub(crate) fn extension_for(&self, name: &str) -> Option<&'static str> {
@@ -163,20 +184,51 @@ impl NativeToolRegistry {
         is_memory_tool_name(name) || self.owner_of(name).is_some()
     }
 
+    pub fn contains_with_storage(&self, name: &str, storage: Option<&Storage>) -> bool {
+        self.contains(name)
+            || self
+                .dynamic
+                .iter()
+                .any(|provider| provider.owns_tool(name, storage))
+    }
+
+    pub fn has_dynamic_tools(&self, storage: Option<&Storage>) -> bool {
+        self.dynamic
+            .iter()
+            .any(|provider| provider.has_any_tools(storage))
+    }
+
     pub fn has_any_tools(&self, policy: &NativeMcpPolicy, read_only: bool) -> bool {
         policy.enabled
             && (policy.has_memory_tools(read_only)
-                || self.0.iter().any(|provider| provider.has_tools(policy)))
+                || self.providers.iter().any(|provider| provider.has_tools(policy)))
+    }
+
+    pub fn has_any_tools_with_storage(
+        &self,
+        policy: &NativeMcpPolicy,
+        read_only: bool,
+        storage: Option<&Storage>,
+    ) -> bool {
+        self.has_any_tools(policy, read_only) || self.has_dynamic_tools(storage)
     }
 
     pub fn list_tools(&self, policy: &NativeMcpPolicy, read_only: bool) -> Vec<Tool> {
         let mut tools = list_memory_tools(policy, read_only);
         if policy.enabled {
-            for provider in &self.0 {
+            for provider in &self.providers {
                 if provider.has_tools(policy) {
                     tools.extend(provider.list_tools(policy, read_only));
                 }
             }
+        }
+        tools
+    }
+
+    pub fn list_dynamic_tools(&self, read_only: bool, storage: Option<&Storage>) -> Vec<Tool> {
+        let mut tools = Vec::new();
+        for provider in &self.dynamic {
+            tools.extend(provider.list_tools(read_only, storage));
         }
         tools
     }
@@ -198,6 +250,11 @@ impl NativeToolRegistry {
         read_only: bool,
         storage: &Storage,
     ) -> NativeToolOutcome {
+        if !self.contains(name) {
+            if let Some(provider) = self.dynamic.iter().find(|p| p.owns_tool(name, Some(storage))) {
+                return provider.call_tool_blocking(name, args, read_only, storage);
+            }
+        }
         if let Some(msg) = self.policy_denial(name, policy) {
             return (err_text(&msg), "denied", Some(msg));
         }
@@ -458,8 +515,10 @@ pub(crate) async fn call_native_tool(
     read_only: bool,
     storage: Option<Arc<Storage>>,
 ) -> (CallToolResult, &'static str, Option<String>) {
-    if let Some(msg) = registry.policy_denial(tool_name, policy) {
-        return (err_text(&msg), "denied", Some(msg));
+    if registry.contains(tool_name) {
+        if let Some(msg) = registry.policy_denial(tool_name, policy) {
+            return (err_text(&msg), "denied", Some(msg));
+        }
     }
     let Some(storage) = storage else {
         let msg = "SAME storage is unavailable in this Gateway instance".to_string();

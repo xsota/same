@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+same-ext-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

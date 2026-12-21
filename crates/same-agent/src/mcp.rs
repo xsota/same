@@ -200,7 +200,7 @@ pub async fn prepare_mcp_delivery(
         project_id: ctx.project_id.clone(),
         session_id: Some(session_id.to_string()),
         read_only: false,
-        native_mcp_enabled: ctx.native_mcp_enabled,
+        native_mcp_enabled: ctx.native_mcp_enabled || tools.has_dynamic_tools(Some(&ctx.storage)),
         disable_project_memory: !ctx.allow_project_memory,
         allow_personal_memory_read: ctx.allow_personal_memory_read,
         extension: ctx.extension.clone(),
@@ -209,7 +209,8 @@ pub async fn prepare_mcp_delivery(
     policy.agent_target = Some(same_mcp::encode_exec_target(target));
     let mcp_hash = policy.fingerprint();
     let active_server_count = policy.servers.len();
-    let native_tools_enabled = tools.has_any_tools(&policy.native, false);
+    let native_tools_enabled =
+        tools.has_any_tools_with_storage(&policy.native, false, Some(&ctx.storage));
 
     if active_server_count == 0 && !native_tools_enabled {
         return Ok(McpDeliveryPlan {

@@ -1,7 +1,16 @@
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
-const KERNEL: &[&str] = &["same-core", "same-acp", "same-mcp", "same-agent"];
+const KERNEL: &[&str] = &[
+    "same-core",
+    "same-acp",
+    "same-mcp",
+    "same-agent",
+    "same-ext-api",
+    "same-ext-wasm",
+    "same-ext-sdk",
+    "same-ext-cli",
+];
 const QUEST_TABLES: &[&str] = &[
     "quests",
     "quest_plans",
@@ -97,6 +106,16 @@ const ALLOWLIST: &[Allowance] = &[
                 && (token.contains("UPDATE party_members") && token.contains("mode = 'read_only'")
                     || (token.contains("sqlite_schema")
                         && token.contains("name = 'party_members'")))
+        },
+    },
+    Allowance {
+        file: "same-ext-wasm/src/package.rs",
+        reason: "S-1: prevent third-party WASM tools from shadowing reserved native tool prefixes",
+        matches: |name, token, line, literal| {
+            literal
+                && line.contains("RESERVED_PREFIXES")
+                && matches!(name, "quest_" | "party_" | "task_")
+                && matches!(token, "quest_" | "party_" | "task_")
         },
     },
 ];

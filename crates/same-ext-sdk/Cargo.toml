@@ -1,0 +1,12 @@
+[package]
+name = "same-ext-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust guest SDK for developing sandboxed WebAssembly extensions for SAME without forking the host repository."
+
+[dependencies]
+same-ext-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wit-bindgen = "0.57.1"

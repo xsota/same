@@ -1,12 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/same-ext-api",
     "crates/same-core",
     "crates/same-ext-quest",
     "crates/same-acp",
     "crates/same-mcp",
     "crates/same-agent",
+    "crates/same-ext-wasm",
+    "crates/same-ext-sdk",
+    "crates/same-ext-cli",
     "crates/same-app",
+]
+exclude = [
+    "examples/quick-notes",
+    "examples/session-insights",
 ]
 
 [workspace.package]
@@ -31,6 +39,8 @@ gpui-platform = { package = "gpui-pre-platform", version = "0.3.14", features = 
 gpui-component = "0.11.0"
 gpui-kit-assets = "0.11.0"
 notify-rust = "4.19"
+same-ext-api = { path = "crates/same-ext-api" }
+same-ext-wasm = { path = "crates/same-ext-wasm" }
 same-core = { path = "crates/same-core" }
 same-ext-quest = { path = "crates/same-ext-quest" }
 same-acp = { path = "crates/same-acp" }

@@ -1,7 +1,9 @@
 pub mod config;
 pub mod consolidation;
 pub mod context;
+pub mod event_gateway;
 pub mod events;
+pub mod extension_storage;
 pub mod extensions;
 pub mod mcp;
 pub mod memory;
@@ -30,10 +32,13 @@ pub use context::{
     ContextManager, HandoffPayload, HandoffRequest, DEFAULT_FULL_BUDGET_TOKENS,
     DEFAULT_SMART_BUDGET_TOKENS,
 };
+pub use event_gateway::{EventGateway, ExtensionSubscriptionPolicy};
 pub use events::{EventBus, SameEvent};
+pub use extension_storage::{ExtensionStorageHandle, InstalledExtensionRecord};
 pub use extensions::{
-    ExtensionDescriptor, ExtensionEntry, ExtensionId, ExtensionKind, ExtensionRegistry,
-    ExtensionState, LocalizedText, OFFICIAL_EXTENSION_NAMESPACE,
+    CapabilityGrant, ExtensionDescriptor, ExtensionEntry, ExtensionId, ExtensionKind,
+    ExtensionLogEntry, ExtensionLogLevel, ExtensionManifest, ExtensionRegistry,
+    ExtensionRuntimeStatus, ExtensionState, LocalizedText, OFFICIAL_EXTENSION_NAMESPACE,
 };
 pub use mcp::{
     export_mcp_servers_json, looks_like_secret_key, parse_mcp_servers_json, McpAuthType,

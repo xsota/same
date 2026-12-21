@@ -36,6 +36,7 @@ pub(super) enum InboxKind {
     Worktree,
     Alert,
     Extension(ExtInboxKind),
+    Wasm { actionable: bool },
 }
 
 impl InboxKind {
@@ -46,6 +47,7 @@ impl InboxKind {
             InboxKind::Worktree => t(lang, "Worktree 確認", "Worktree"),
             InboxKind::Alert => t(lang, "通知", "Notice"),
             InboxKind::Extension(k) => t(lang, k.label_ja, k.label_en),
+            InboxKind::Wasm { .. } => t(lang, "拡張機能", "Extension"),
         }
     }
 
@@ -59,6 +61,7 @@ impl InboxKind {
                 Some(e) => e.inbox_icon(k.key),
                 None => Icon::new(IconName::Bell),
             },
+            InboxKind::Wasm { .. } => Icon::new(IconName::Bell),
         }
     }
 
@@ -68,6 +71,7 @@ impl InboxKind {
             InboxKind::Permission | InboxKind::UserInput | InboxKind::Worktree => true,
             InboxKind::Alert => false,
             InboxKind::Extension(k) => k.actionable,
+            InboxKind::Wasm { actionable } => actionable,
         }
     }
 }
@@ -86,6 +90,11 @@ pub(super) enum InboxTarget {
         session_id: String,
     },
     Extension(ExtNavTarget),
+    Wasm {
+        extension_id: String,
+        target_surface: String,
+        action_label: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,11 +108,18 @@ pub(super) struct InboxItem {
 }
 
 impl InboxItem {
-    pub(super) fn action_label(&self, lang: Language) -> &'static str {
+    pub(super) fn action_label(&self, lang: Language) -> &str {
         match &self.target {
             InboxTarget::Session { .. } | InboxTarget::Alert { .. } => t(lang, "開く", "Open"),
             InboxTarget::WorktreeBanner => t(lang, "確認…", "Review…"),
             InboxTarget::Extension(target) => t(lang, target.action_ja, target.action_en),
+            InboxTarget::Wasm { action_label, .. } => {
+                if action_label.is_empty() {
+                    t(lang, "開く", "Open")
+                } else {
+                    action_label.as_str()
+                }
+            }
         }
     }
 }
@@ -313,11 +329,37 @@ impl SameAppView {
                 Language::En => format!("Remove worktree '{}'", path.display()),
             },
         });
-        let ext_items: Vec<InboxItem> = self
+        let mut ext_items: Vec<InboxItem> = self
             .enabled_ui_extensions()
             .into_iter()
             .flat_map(|e| e.inbox_items(self, &sessions, lang))
             .collect();
+        for witem in self.wasm_ui.manager.inbox_items() {
+            if !self
+                .wasm_ui
+                .is_active_ui_extension(&witem.extension_id, &self.extensions_ui.enabled)
+            {
+                continue;
+            }
+            let severity = match witem.severity.as_str() {
+                "critical" => InboxSeverity::Critical,
+                "warning" => InboxSeverity::Warning,
+                _ => InboxSeverity::Info,
+            };
+            ext_items.push(InboxItem {
+                severity,
+                kind: InboxKind::Wasm {
+                    actionable: witem.actionable,
+                },
+                text: witem.title,
+                context: witem.context,
+                target: InboxTarget::Wasm {
+                    extension_id: witem.extension_id,
+                    target_surface: witem.target_surface,
+                    action_label: witem.action_label,
+                },
+            });
+        }
         let src = InboxSources {
             permissions: self
                 .pending_permissions
@@ -422,6 +464,23 @@ impl SameAppView {
             e.extension_id().hash(&mut state);
             e.hash_inbox_inputs(self, &mut state);
         }
+        let wasm_items = self.wasm_ui.manager.inbox_items();
+        wasm_items.len().hash(&mut state);
+        for witem in &wasm_items {
+            (
+                &witem.extension_id,
+                &witem.id,
+                &witem.severity,
+                &witem.title,
+                &witem.context,
+                &witem.target_surface,
+                &witem.action_label,
+                witem.actionable,
+                self.wasm_ui
+                    .is_active_ui_extension(&witem.extension_id, &self.extensions_ui.enabled),
+            )
+                .hash(&mut state);
+        }
         state.finish()
     }
 
@@ -484,6 +543,51 @@ impl SameAppView {
                     return;
                 };
                 focus_root = ext.open_inbox_target(self, target, window, cx);
+            }
+            InboxTarget::Wasm {
+                extension_id,
+                target_surface,
+                ..
+            } => {
+                if !self
+                    .wasm_ui
+                    .is_active_ui_extension(extension_id, &self.extensions_ui.enabled)
+                {
+                    return;
+                }
+                let resolved = self
+                    .wasm_ui
+                    .installed
+                    .iter()
+                    .find(|(r, _)| r.id == *extension_id)
+                    .map(|(_, manifest)| {
+                        let view_id = manifest
+                            .contributions
+                            .views
+                            .iter()
+                            .find(|v| v.id == *target_surface)
+                            .or_else(|| manifest.contributions.views.first())
+                            .map(|v| v.id.clone());
+                        let panel_id = manifest
+                            .contributions
+                            .panels
+                            .first()
+                            .map(|p| p.id.clone());
+                        (view_id, panel_id)
+                    });
+                if let Some((view_id, panel_id)) = resolved {
+                    if let Some(vid) = view_id {
+                        self.open_wasm_view(extension_id, &vid);
+                    } else if let Some(pid) = panel_id {
+                        self.active_view = MainView::Chat;
+                        self.show_right_panel = true;
+                        self.right_tab = RightTab::Extension {
+                            extension_id: extension_id.clone(),
+                            panel_id: pid.clone(),
+                        };
+                        self.request_wasm_surface(extension_id, "panel", &pid);
+                    }
+                }
             }
             InboxTarget::Session {
                 project_id,
@@ -613,7 +717,7 @@ impl SameAppView {
                     InboxSeverity::Warning => status_amber().into(),
                     InboxSeverity::Info => theme.muted_foreground,
                 };
-                let action = item.action_label(lang);
+                let action = item.action_label(lang).to_string();
                 let kind_label = item.kind.label(lang);
                 let item_click = item.clone();
                 div()

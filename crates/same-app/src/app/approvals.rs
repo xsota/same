@@ -445,20 +445,8 @@ impl SameAppView {
             .iter()
             .position(|p| p.request_id == request_id)
             .map(|pos| self.pending_permissions.remove(pos));
-        if let Some(cache_key) = self.quest_ui.escalated_permission_keys.remove(request_id) {
-            if let (Some(req), Some(chosen_id)) = (answered.as_ref(), option_id.as_deref()) {
-                if let Some(opt) = req.options.iter().find(|o| o.id == chosen_id) {
-                    // Only cache explicit persistent grants (`allow_always` that are not
-                    // turn-scoped); never cache single-use/turn approvals or denials.
-                    if opt.kind == "allow_always" && !opt.name.to_ascii_lowercase().contains("turn")
-                    {
-                        self.quest_ui.cached_member_permissions.insert(
-                            cache_key,
-                            super::ext::quest::chat_strip::QuestPermissionCacheDecision::Approve,
-                        );
-                    }
-                }
-            }
+        for ext in super::ext::NATIVE_UI_EXTENSIONS {
+            ext.on_permission_answered(self, request_id, answered.as_ref(), option_id.as_deref());
         }
         self.mark_feed_tail_dirty();
         let mgr = self.agent_manager.clone();

@@ -508,6 +508,154 @@ impl SameAppView {
             RAIL_COLLAPSED_WIDTH
         }
     }
+    pub(in crate::app) fn toggle_quest_pinned(&mut self, quest_id: &str) {
+        let Some(pinned) = self
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .map(|q| !q.pinned)
+        else {
+            return;
+        };
+        if let Err(e) = self.storage.set_quest_pinned(quest_id, pinned) {
+            self.note(NoteKind::Error, format!("{e:#}"));
+            return;
+        }
+        for q in self
+            .quests
+            .iter_mut()
+            .chain(self.quest_board_ui.quests.iter_mut())
+            .filter(|q| q.id == quest_id)
+        {
+            q.pinned = pinned;
+        }
+    }
+
+    pub(in crate::app) fn render_quests_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let lang = self.config.language;
+        div()
+            .v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(section_label(t(lang, "クエスト", "QUESTS"), &theme))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                Button::new("btn-open-quest-board")
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(lang, "クエストボードを開く", "Open Quest Board"))
+                                    .label(t(lang, "ボード", "Board"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let qid =
+                                            this.selected_quest_filter.clone().or_else(|| {
+                                                this.current_session()
+                                                    .and_then(|s| s.group_id.clone())
+                                            });
+                                        this.open_quest_board(qid, None);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-new-quest")
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t(lang, "クエストを作成", "New quest"))
+                                    .label("+")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_new_quest_form = !this.show_new_quest_form;
+                                        if this.show_new_quest_form {
+                                            this.new_quest_title
+                                                .update(cx, |i, cx| i.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when(self.show_new_quest_form, |el| {
+                el.child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(Input::new(&self.new_quest_title).xsmall())
+                        .child(Input::new(&self.new_quest_goal).xsmall())
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_1()
+                                .justify_end()
+                                .child(
+                                    Button::new("cancel-new-quest")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(t(lang, "キャンセル", "Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_new_quest_form = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("confirm-new-quest")
+                                        .xsmall()
+                                        .primary()
+                                        .label(t(lang, "作成", "Create"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.create_quest_from_form(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("quests-scroll")
+                    .v_flex()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .child(
+                        list_row("quest-all", self.selected_quest_filter.is_none(), &theme)
+                            .child(div().text_xs().child("☰"))
+                            .child(div().flex_1().truncate().child(t(
+                                lang,
+                                "すべてのセッション",
+                                "All sessions",
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(self.sessions.len().to_string()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_quest_filter = None;
+                                this.active_view = MainView::Chat;
+                                cx.notify();
+                            })),
+                    )
+                    .children(self.render_grouped_quest_rows(
+                        QuestRowSurface::Sidebar,
+                        &self.project_digests(self.selected_project_id.as_deref()),
+                        self.selected_quest_filter.as_deref(),
+                        false,
+                        cx,
+                    )),
+            )
+    }
 }
 
 #[cfg(test)]

@@ -123,6 +123,75 @@ fn migrate_session_groups(conn: &mut Connection) -> Result<()> {
     guard.restore()
 }
 
+fn migrate_extensions_v11(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= 11 {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current_ver < 11 {
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS installed_extensions (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                version TEXT NOT NULL,
+                manifest_toml TEXT NOT NULL,
+                package_dir TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                runtime_status TEXT NOT NULL DEFAULT 'disabled',
+                fault_reason TEXT,
+                installed_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                previous_version TEXT,
+                previous_backup_dir TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS extension_capabilities (
+                extension_id TEXT NOT NULL,
+                capability TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT '',
+                granted INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (extension_id, capability, scope)
+            );
+
+            CREATE TABLE IF NOT EXISTS extension_kv (
+                extension_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value BLOB NOT NULL,
+                byte_size INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (extension_id, key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_extension_kv_ext ON extension_kv(extension_id);
+
+            CREATE TABLE IF NOT EXISTS extension_settings (
+                extension_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (extension_id, key)
+            );
+
+            CREATE TABLE IF NOT EXISTS extension_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                extension_id TEXT NOT NULL,
+                level TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_extension_logs_ext ON extension_logs(extension_id, id DESC);
+
+            PRAGMA user_version = 11;
+            ",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub struct Storage {
     pub(crate) conn: Mutex<Connection>,
     pub(crate) group_hooks: Vec<Arc<dyn SessionGroupHooks>>,
@@ -692,6 +761,7 @@ impl Storage {
         }
         tx.commit()?;
         migrate_session_groups(&mut conn)?;
+        migrate_extensions_v11(&mut conn)?;
         Ok(())
     }
 
@@ -1210,6 +1280,14 @@ impl Storage {
             [],
         )?;
         Ok(n)
+    }
+
+    pub fn list_group_session_ids(&self, group_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM sessions WHERE quest_id = ?1")?;
+        let rows = stmt.query_map(params![group_id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     /// Lists all active (running or waiting) sessions across all projects.

@@ -16,7 +16,15 @@ fn snapshot(conn: &Connection, omit_session_quest_id: bool) -> Result<Snapshot> 
     let mut result = Snapshot::new();
     for table in tables.query_map([], |row| row.get::<_, String>(0))? {
         let table = table?;
-        if table == "extension_session_links" {
+        if matches!(
+            table.as_str(),
+            "extension_session_links"
+                | "installed_extensions"
+                | "extension_capabilities"
+                | "extension_kv"
+                | "extension_settings"
+                | "extension_logs"
+        ) {
             continue;
         }
         let mut columns = conn.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY name")?;
@@ -134,7 +142,7 @@ fn upgrades_v8_with_only_the_expected_read_only_changes() -> Result<()> {
             same_ext_quest::storage_extensions(),
         )?);
         let conn = fixture.connect()?;
-        assert_eq!(user_version(&conn)?, 10);
+        assert_eq!(user_version(&conn)?, 11);
         assert_eq!(
             conn.prepare("SELECT count(*) FROM pragma_foreign_key_list('sessions')")?
                 .query_row([], |row| row.get::<_, i64>(0))?,
@@ -337,7 +345,7 @@ fn upgrades_v9_preserving_session_children_and_associations() -> Result<()> {
         same_ext_quest::storage_extensions(),
     )?);
     let conn = fixture.connect()?;
-    assert_eq!(user_version(&conn)?, 10);
+    assert_eq!(user_version(&conn)?, 11);
     assert_preserved_with_quest_v2(expected, snapshot(&conn, false)?);
     assert_eq!(child_counts(&conn)?, counts);
     assert_eq!(indexes, session_indexes(&conn)?);
@@ -473,7 +481,7 @@ fn rolled_back_quest_delete_detaches_sessions_via_trigger() -> Result<()> {
     // Simulate a rolled-back v0.19.0 client deleting a Quest directly via SQL
     // (relying on database-level detachment rather than set_session_group_tx).
     let conn = fixture.connect()?;
-    assert_eq!(user_version(&conn)?, 10);
+    assert_eq!(user_version(&conn)?, 11);
     let deleted = conn.execute("DELETE FROM quests WHERE id = 'q'", [])?;
     assert_eq!(deleted, 1);
 
