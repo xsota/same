@@ -94,7 +94,13 @@ fn cmd_init(args: &[String]) -> Result<()> {
         .unwrap_or("my-extension")
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect::<String>();
     let ext_id = ext_id.unwrap_or_else(|| format!("community.{folder_slug}"));
     let title = name.unwrap_or_else(|| folder_slug.clone());
@@ -278,11 +284,14 @@ fn validate_dir(dir: &Path) -> Result<(ExtensionManifest, PathBuf, Vec<u8>)> {
             .components()
             .any(|c| matches!(c, Component::ParentDir))
     {
-        bail!("invalid runtime.entrypoint {:?}", manifest.runtime.entrypoint);
+        bail!(
+            "invalid runtime.entrypoint {:?}",
+            manifest.runtime.entrypoint
+        );
     }
     let wasm_path = dir.join(wasm_rel);
-    let wasm_bytes =
-        fs::read(&wasm_path).with_context(|| format!("missing WASM artifact {}", wasm_path.display()))?;
+    let wasm_bytes = fs::read(&wasm_path)
+        .with_context(|| format!("missing WASM artifact {}", wasm_path.display()))?;
     let engine = same_ext_wasm::host::make_wasm_engine()?;
     validate_wasm_component(&engine, &wasm_bytes)
         .with_context(|| format!("component validation failed for {}", wasm_path.display()))?;
@@ -453,9 +462,8 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     let (manifest, _, _) = validate_dir(&dir)?;
 
-    let out_path = out.unwrap_or_else(|| {
-        dir.join(format!("{}-{}.tar.gz", manifest.id, manifest.version))
-    });
+    let out_path =
+        out.unwrap_or_else(|| dir.join(format!("{}-{}.tar.gz", manifest.id, manifest.version)));
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -467,8 +475,8 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     if out_name.ends_with(".zip") {
         let file = File::create(&out_path)?;
         let mut zw = zip::ZipWriter::new(file);
-        let opts = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (rel, full) in &files {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             zw.start_file(rel_str, opts)?;
@@ -491,7 +499,10 @@ fn cmd_pack(args: &[String]) -> Result<()> {
 
     let archive_bytes = fs::read(&out_path)?;
     let digest = Sha256::digest(&archive_bytes);
-    let sha_hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let sha_hex = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     let sha_path = PathBuf::from(format!("{}.sha256", out_path.display()));
     fs::write(
         &sha_path,
@@ -512,7 +523,10 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn collect_package_files(dir: &Path, manifest: &ExtensionManifest) -> Result<Vec<(PathBuf, PathBuf)>> {
+fn collect_package_files(
+    dir: &Path,
+    manifest: &ExtensionManifest,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     let mut list = vec![
         (PathBuf::from("extension.toml"), dir.join("extension.toml")),
         (
@@ -562,7 +576,8 @@ fn cmd_install(args: &[String]) -> Result<()> {
             "--data-dir" => {
                 i += 1;
                 data_dir = Some(PathBuf::from(
-                    args.get(i).context("--data-dir requires a directory path")?,
+                    args.get(i)
+                        .context("--data-dir requires a directory path")?,
                 ));
             }
             "--enable" => enable = true,
@@ -577,7 +592,8 @@ fn cmd_install(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    let source_raw = source_raw.context("usage: same-ext install <source> [--data-dir <dir>] [--enable]")?;
+    let source_raw =
+        source_raw.context("usage: same-ext install <source> [--data-dir <dir>] [--enable]")?;
     let source = InstallSource::from_input(&source_raw)?;
 
     let root = match data_dir {
@@ -599,11 +615,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
     };
     println!(
         "Installed {} v{} (sha256: {}, capabilities: {}, enabled: {})",
-        res.record.id,
-        res.manifest.version,
-        res.record.sha256,
-        res.requested_capabilities,
-        enable
+        res.record.id, res.manifest.version, res.record.sha256, res.requested_capabilities, enable
     );
     Ok(())
 }
@@ -635,9 +647,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
         for entry in tar.entries()? {
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
-            if path.is_absolute()
-                || path.components().any(|c| matches!(c, Component::ParentDir))
-            {
+            if path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
                 bail!("unsafe tar entry {:?}", path);
             }
             let target = dest.join(&path);

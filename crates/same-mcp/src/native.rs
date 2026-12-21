@@ -173,7 +173,9 @@ impl NativeToolRegistry {
     }
 
     pub(crate) fn extension_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.providers.iter().map(|provider| provider.extension_id())
+        self.providers
+            .iter()
+            .map(|provider| provider.extension_id())
     }
 
     pub(crate) fn extension_for(&self, name: &str) -> Option<&'static str> {
@@ -201,7 +203,10 @@ impl NativeToolRegistry {
     pub fn has_any_tools(&self, policy: &NativeMcpPolicy, read_only: bool) -> bool {
         policy.enabled
             && (policy.has_memory_tools(read_only)
-                || self.providers.iter().any(|provider| provider.has_tools(policy)))
+                || self
+                    .providers
+                    .iter()
+                    .any(|provider| provider.has_tools(policy)))
     }
 
     pub fn has_any_tools_with_storage(
@@ -251,7 +256,11 @@ impl NativeToolRegistry {
         storage: &Storage,
     ) -> NativeToolOutcome {
         if !self.contains(name) {
-            if let Some(provider) = self.dynamic.iter().find(|p| p.owns_tool(name, Some(storage))) {
+            if let Some(provider) = self
+                .dynamic
+                .iter()
+                .find(|p| p.owns_tool(name, Some(storage)))
+            {
                 return provider.call_tool_blocking(name, args, read_only, storage);
             }
         }

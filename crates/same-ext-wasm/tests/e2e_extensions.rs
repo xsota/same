@@ -88,16 +88,18 @@ fn install_grant_and_start(
     source: InstallSource,
 ) -> same_ext_wasm::InstallResult {
     let res = pkg.install_and_grant_all(source).unwrap();
-    storage
-        .set_extension_enabled(&res.record.id, true)
-        .unwrap();
+    storage.set_extension_enabled(&res.record.id, true).unwrap();
     manager.start_extension(&res.record.id).unwrap();
     res
 }
 
 fn synthetic_component(init_loop: bool, migrate_fail: bool, mcp_loop: bool) -> Vec<u8> {
     let init_target = if init_loop { "$loop_err" } else { "$ok_unit" };
-    let migrate_target = if migrate_fail { "$fail_unit" } else { "$ok_unit" };
+    let migrate_target = if migrate_fail {
+        "$fail_unit"
+    } else {
+        "$ok_unit"
+    };
     let mcp_target = if mcp_loop { "$loop_str" } else { "$ok_str" };
 
     let wat_src = format!(
@@ -187,15 +189,33 @@ fn synthetic_component(init_loop: bool, migrate_fail: bool, mcp_loop: bool) -> V
     (canon lift (core func $i "{mcp_fn}") (memory $mem) (realloc $realloc)))
   (export "call-mcp-tool" (func $f_mcp))
 )"#,
-        init_fn = if init_target == "$loop_err" { "loop_unit" } else { "ok_unit" },
-        migrate_fn = if migrate_target == "$fail_unit" { "fail_unit" } else { "ok_unit_2u" },
-        mcp_fn = if mcp_target == "$loop_str" { "loop_str_2s" } else { "ok_str_2s" },
+        init_fn = if init_target == "$loop_err" {
+            "loop_unit"
+        } else {
+            "ok_unit"
+        },
+        migrate_fn = if migrate_target == "$fail_unit" {
+            "fail_unit"
+        } else {
+            "ok_unit_2u"
+        },
+        mcp_fn = if mcp_target == "$loop_str" {
+            "loop_str_2s"
+        } else {
+            "ok_str_2s"
+        },
     );
 
     wat::parse_str(&wat_src).expect("synthetic component WAT must parse cleanly")
 }
 
-fn setup_env() -> (TempDir, Arc<Storage>, same_core::EventBus, WasmExtensionManager, ExtensionPackageManager) {
+fn setup_env() -> (
+    TempDir,
+    Arc<Storage>,
+    same_core::EventBus,
+    WasmExtensionManager,
+    ExtensionPackageManager,
+) {
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("same.db");
     let storage = Arc::new(Storage::open(&db).unwrap());
@@ -331,7 +351,9 @@ fn sample_quick_notes_e2e_capabilities_ui_storage_and_mcp_gateway() {
     // Install WITHOUT granting capabilities first (fail-closed default).
     let res = pkg.install(InstallSource::Directory(sample_dir)).unwrap();
     assert_eq!(res.record.id, "community.quick-notes");
-    assert!(!storage.is_extension_enabled("community.quick-notes").unwrap());
+    assert!(!storage
+        .is_extension_enabled("community.quick-notes")
+        .unwrap());
     let grants = storage
         .get_extension_capabilities("community.quick-notes")
         .unwrap();
@@ -415,7 +437,10 @@ fn sample_quick_notes_e2e_capabilities_ui_storage_and_mcp_gateway() {
         extension: BTreeMap::new(),
     };
     let mut add_args = Map::new();
-    add_args.insert("text".to_string(), Value::String("Note from AI MCP".to_string()));
+    add_args.insert(
+        "text".to_string(),
+        Value::String("Note from AI MCP".to_string()),
+    );
     add_args.insert("pinned".to_string(), Value::Bool(true));
     let (_call_res, status, err) =
         registry.call_blocking("quick_notes_add", &add_args, &policy, false, &storage);
@@ -433,11 +458,18 @@ fn sample_quick_notes_e2e_capabilities_ui_storage_and_mcp_gateway() {
     storage
         .set_extension_enabled("community.quick-notes", false)
         .unwrap();
-    assert!(registry.list_dynamic_tools(false, Some(&storage)).is_empty());
+    assert!(registry
+        .list_dynamic_tools(false, Some(&storage))
+        .is_empty());
     let (_, denied_status, _) =
         registry.call_blocking("quick_notes_list", &Map::new(), &policy, true, &storage);
     assert_eq!(denied_status, "denied");
-    assert!(storage.extension_kv_usage_bytes("community.quick-notes").unwrap() > 0);
+    assert!(
+        storage
+            .extension_kv_usage_bytes("community.quick-notes")
+            .unwrap()
+            > 0
+    );
 
     manager.stop_all();
 }
@@ -477,10 +509,21 @@ fn sample_session_insights_archive_install_event_gateway_and_storage_isolation()
     // Install creates project + session metadata so `sessions::list` returns sanitized meta.
     let ws = storage.ensure_default_workspace().unwrap();
     let project = storage
-        .create_project(&ws.id, "Demo Project", tmp.path().to_string_lossy().as_ref(), "")
+        .create_project(
+            &ws.id,
+            "Demo Project",
+            tmp.path().to_string_lossy().as_ref(),
+            "",
+        )
         .unwrap();
     let session = storage
-        .create_session(&project.id, None, "Secret prompt should never leak", "claude", None)
+        .create_session(
+            &project.id,
+            None,
+            "Secret prompt should never leak",
+            "claude",
+            None,
+        )
         .unwrap();
 
     // Secret-bearing SameEvent::ToolCallUpdated & MessageDelta sanitization check:
@@ -531,7 +574,9 @@ fn sample_session_insights_archive_install_event_gateway_and_storage_isolation()
 
     // Failed session posted a Global Inbox item in manager.
     let inbox = manager.inbox_items();
-    assert!(inbox.iter().any(|i| i.extension_id == insights_res.record.id));
+    assert!(inbox
+        .iter()
+        .any(|i| i.extension_id == insights_res.record.id));
 
     // Storage namespace isolation: write key under quick-notes; session-insights cannot see it.
     let h_quick = storage.storage_handle_for_extension(&quick_res.record.id, 1024 * 1024);
@@ -542,7 +587,10 @@ fn sample_session_insights_archive_install_event_gateway_and_storage_isolation()
     // Storage quota enforcement: exceeding quota_bytes fails cleanly without corrupting valid keys.
     h_insights.set("small", b"ok").unwrap();
     assert!(h_insights.set("huge", &[b'x'; 5000]).is_err());
-    assert_eq!(h_insights.get("small").unwrap().as_deref(), Some(b"ok".as_slice()));
+    assert_eq!(
+        h_insights.get("small").unwrap().as_deref(),
+        Some(b"ok".as_slice())
+    );
 
     // EventTopic rate limit check in EventGateway (burst=20, allow_session_metadata=true).
     let mut gw = EventGateway::new();
@@ -553,7 +601,10 @@ fn sample_session_insights_archive_install_event_gateway_and_storage_isolation()
             accepted += 1;
         }
     }
-    assert!((1..=21).contains(&accepted), "rate limiter allowed {accepted}");
+    assert!(
+        (1..=21).contains(&accepted),
+        "rate limiter allowed {accepted}"
+    );
 
     manager.stop_all();
 }
@@ -870,7 +921,9 @@ fn cli_init_pack_zip_tar_validate_and_install_with_isolated_data_dir() {
         .unwrap();
     assert!(inst_status.success());
     let db = Storage::open(&data_dir.join("same.db")).unwrap();
-    assert!(db.is_extension_enabled("community.session-insights").unwrap());
+    assert!(db
+        .is_extension_enabled("community.session-insights")
+        .unwrap());
 }
 
 fn synthetic_component_mutating_setting_then_failing_migrate() -> Vec<u8> {
@@ -1061,4 +1114,3 @@ storage = true
 
     manager.stop_all();
 }
-

@@ -4,9 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use flate2::read::GzDecoder;
 use same_core::{InstalledExtensionRecord, Storage};
-use same_ext_api::{
-    CapabilityGrant, ExtensionLogLevel, ExtensionManifest, ExtensionRuntimeStatus,
-};
+use same_ext_api::{CapabilityGrant, ExtensionLogLevel, ExtensionManifest, ExtensionRuntimeStatus};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -123,7 +121,10 @@ impl ExtensionPackageManager {
             .ok_or_else(|| anyhow!("extension '{extension_id}' is not installed"))?;
         let old_manifest = ExtensionManifest::from_third_party_toml_str(&existing.manifest_toml)?;
         let old_grants = self.storage.get_extension_capabilities(extension_id)?;
-        let was_enabled = self.storage.is_extension_enabled(extension_id).unwrap_or(false);
+        let was_enabled = self
+            .storage
+            .is_extension_enabled(extension_id)
+            .unwrap_or(false);
 
         let staged = self.stage_source(&source)?;
         if staged.manifest.id.as_str() != extension_id {
@@ -168,7 +169,9 @@ impl ExtensionPackageManager {
         // pointing at a new package directory.
         let (state_snap, old_schema_ver) = match (|| -> Result<_> {
             let snap = self.storage.snapshot_extension_state(extension_id)?;
-            let schema_ver = self.storage.current_extension_schema_version(extension_id)?;
+            let schema_ver = self
+                .storage
+                .current_extension_schema_version(extension_id)?;
             Ok((snap, schema_ver))
         })() {
             Ok(v) => v,
@@ -245,7 +248,8 @@ impl ExtensionPackageManager {
                 previous_backup_dir: Some(backup_dir.to_string_lossy().to_string()),
             };
             self.storage.upsert_installed_extension(&updated_rec)?;
-            self.storage.set_extension_enabled(extension_id, next_enabled)?;
+            self.storage
+                .set_extension_enabled(extension_id, next_enabled)?;
             Ok(())
         })();
 
@@ -262,7 +266,9 @@ impl ExtensionPackageManager {
                 .storage
                 .set_extension_capabilities(extension_id, &old_grants);
             let _ = self.storage.upsert_installed_extension(&existing);
-            let _ = self.storage.set_extension_enabled(extension_id, was_enabled);
+            let _ = self
+                .storage
+                .set_extension_enabled(extension_id, was_enabled);
             let _ = self.storage.append_extension_log(
                 extension_id,
                 ExtensionLogLevel::Error,
@@ -313,7 +319,11 @@ impl ExtensionPackageManager {
         Ok(())
     }
 
-    fn commit_install(&self, staged: &StagedPackage, allow_overwrite: bool) -> Result<InstallResult> {
+    fn commit_install(
+        &self,
+        staged: &StagedPackage,
+        allow_overwrite: bool,
+    ) -> Result<InstallResult> {
         let id = staged.manifest.id.as_str();
         if !allow_overwrite && self.storage.get_installed_extension(id)?.is_some() {
             bail!("extension '{id}' is already installed (use update instead)");
@@ -376,10 +386,7 @@ impl ExtensionPackageManager {
                 .iter()
                 .any(|prefix| tool.name.starts_with(prefix))
             {
-                bail!(
-                    "MCP tool '{}' uses reserved SAME prefix",
-                    tool.name
-                );
+                bail!("MCP tool '{}' uses reserved SAME prefix", tool.name);
             }
         }
         let installed = self.storage.list_installed_extensions()?;

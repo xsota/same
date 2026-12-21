@@ -109,17 +109,17 @@ impl EventGateway {
             } => Some(PublicExtensionEvent::SessionFinished {
                 session_id: session_id.clone(),
                 outcome: SessionOutcome::Completed,
-                stop_reason: stop_reason
-                    .as_deref()
-                    .map(|s| sanitize_summary(s, 120)),
+                stop_reason: stop_reason.as_deref().map(|s| sanitize_summary(s, 120)),
                 timestamp,
             }),
-            SameEvent::SessionCancelled { session_id } => Some(PublicExtensionEvent::SessionFinished {
-                session_id: session_id.clone(),
-                outcome: SessionOutcome::Cancelled,
-                stop_reason: None,
-                timestamp,
-            }),
+            SameEvent::SessionCancelled { session_id } => {
+                Some(PublicExtensionEvent::SessionFinished {
+                    session_id: session_id.clone(),
+                    outcome: SessionOutcome::Cancelled,
+                    stop_reason: None,
+                    timestamp,
+                })
+            }
             SameEvent::SessionFailed { session_id, error } => {
                 Some(PublicExtensionEvent::SessionFinished {
                     session_id: session_id.clone(),
@@ -235,11 +235,13 @@ mod tests {
         })
         .is_none());
 
-        assert!(EventGateway::sanitize_same_event(&SameEvent::ThinkingDelta {
-            session_id: "s1".into(),
-            text: "internal reasoning".into(),
-        })
-        .is_none());
+        assert!(
+            EventGateway::sanitize_same_event(&SameEvent::ThinkingDelta {
+                session_id: "s1".into(),
+                text: "internal reasoning".into(),
+            })
+            .is_none()
+        );
 
         let tool_ev = SameEvent::ToolCallUpdated {
             session_id: "s1".into(),

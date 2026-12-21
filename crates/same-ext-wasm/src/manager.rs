@@ -329,9 +329,7 @@ impl WasmExtensionManager {
         {
             stop_flag.store(true, Ordering::Release);
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            let sent = tx
-                .try_send(WorkerCmd::Shutdown { reply: reply_tx })
-                .is_ok();
+            let sent = tx.try_send(WorkerCmd::Shutdown { reply: reply_tx }).is_ok();
             // Always drop the sender before waiting/joining so rx.recv() unblocks even if the queue was full.
             drop(tx);
             if sent {
@@ -541,8 +539,8 @@ impl WasmExtensionManager {
         let manifest = ExtensionManifest::from_third_party_toml_str(&rec.manifest_toml)?;
         let wasm_path = PathBuf::from(&rec.package_dir).join(&manifest.runtime.entrypoint);
         let wasm_bytes = std::fs::read(&wasm_path)?;
-        let component = Component::from_binary(&self.engine, &wasm_bytes)
-            .map_err(|e| anyhow!("{e:#}"))?;
+        let component =
+            Component::from_binary(&self.engine, &wasm_bytes).map_err(|e| anyhow!("{e:#}"))?;
         let linker = make_component_linker(&self.engine)?;
         let mut store = Store::new(
             &self.engine,
@@ -589,8 +587,8 @@ impl WasmExtensionManager {
         from_version: u32,
         to_version: u32,
     ) -> Result<()> {
-        let component = Component::from_binary(&self.engine, wasm_bytes)
-            .map_err(|e| anyhow!("{e:#}"))?;
+        let component =
+            Component::from_binary(&self.engine, wasm_bytes).map_err(|e| anyhow!("{e:#}"))?;
         let linker = make_component_linker(&self.engine)?;
         let mut store = Store::new(
             &self.engine,
@@ -628,7 +626,13 @@ impl WasmExtensionManager {
             .lock()
             .unwrap()
             .remove_subscription(extension_id);
-        if self.inbox_items.lock().unwrap().remove(extension_id).is_some() {
+        if self
+            .inbox_items
+            .lock()
+            .unwrap()
+            .remove(extension_id)
+            .is_some()
+        {
             let _ = self.host_tx.send(WasmHostEvent::InboxChanged);
         }
         let _ = self.storage.set_extension_runtime_status(

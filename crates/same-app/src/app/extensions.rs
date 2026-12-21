@@ -4,9 +4,9 @@ use super::{
 };
 use crate::i18n::t;
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, SharedString,
-    StatefulInteractiveElement as _, Styled, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement as _,
+    Styled, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
@@ -126,7 +126,12 @@ impl SameAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.wasm_ui.installed.iter().any(|(r, _)| r.id == extension_id) {
+        if self
+            .wasm_ui
+            .installed
+            .iter()
+            .any(|(r, _)| r.id == extension_id)
+        {
             self.set_extension_enabled(extension_id, false, window, cx);
             return;
         }
@@ -174,7 +179,11 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) {
         let native_ext = super::ext::registered(extension_id);
-        let is_wasm = self.wasm_ui.installed.iter().any(|(r, _)| r.id == extension_id);
+        let is_wasm = self
+            .wasm_ui
+            .installed
+            .iter()
+            .any(|(r, _)| r.id == extension_id);
 
         let mut prepared_note: Option<String> = None;
         if !enabled {
@@ -344,9 +353,11 @@ impl SameAppView {
         let lang = self.config.language;
         match manager.restart_extension(&ext_id) {
             Ok(()) => {
-                let _ = tx.send(UiAsyncMsg::WasmHost(same_ext_wasm::WasmHostEvent::UiDirty {
-                    extension_id: ext_id.clone(),
-                }));
+                let _ = tx.send(UiAsyncMsg::WasmHost(
+                    same_ext_wasm::WasmHostEvent::UiDirty {
+                        extension_id: ext_id.clone(),
+                    },
+                ));
                 self.refresh_extensions_state();
                 self.note(
                     NoteKind::Success,
@@ -372,12 +383,10 @@ impl SameAppView {
         granted: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Err(err) = self.storage.set_extension_capability_granted(
-            extension_id,
-            capability,
-            scope,
-            granted,
-        ) {
+        if let Err(err) =
+            self.storage
+                .set_extension_capability_granted(extension_id, capability, scope, granted)
+        {
             self.note(NoteKind::Error, format!("{err:#}"));
             return;
         }
@@ -491,12 +500,7 @@ impl SameAppView {
         let mut list = div().v_flex().gap_2p5();
 
         // Install Sandboxed Extension Card
-        let url_val = self
-            .wasm_ui
-            .install_url_input
-            .read(cx)
-            .value()
-            .to_string();
+        let url_val = self.wasm_ui.install_url_input.read(cx).value().to_string();
         let url_non_empty = !url_val.trim().is_empty();
         list = list.child(
             div()
@@ -604,7 +608,11 @@ impl SameAppView {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.muted_foreground)
                     .mt_1()
-                    .child(t(lang, "同梱 Extension (Native)", "Built-in Extensions (Native)")),
+                    .child(t(
+                        lang,
+                        "同梱 Extension (Native)",
+                        "Built-in Extensions (Native)",
+                    )),
             );
         }
 
@@ -708,10 +716,7 @@ impl SameAppView {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "ID: {} · v{}",
-                                            desc.id, desc.version
-                                        )),
+                                        .child(format!("ID: {} · v{}", desc.id, desc.version)),
                                 ),
                         )
                         .child(
@@ -894,24 +899,20 @@ impl SameAppView {
                                             .child(description),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!(
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            format!(
                                                 "ID: {} · v{} · {}: {}/{}",
                                                 rec.id,
                                                 rec.version,
                                                 t(lang, "許可済み権限", "Permissions"),
                                                 granted_count,
                                                 grants.len(),
-                                            )),
+                                            ),
+                                        ),
                                     )
                                     .when_some(rec.fault_reason.clone(), |d, reason| {
                                         d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(status_red())
-                                                .child(reason),
+                                            div().text_xs().text_color(status_red()).child(reason),
                                         )
                                     }),
                             )
@@ -946,7 +947,11 @@ impl SameAppView {
                                             })
                                             .disabled(is_enabled)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.request_enable_wasm_extension(&eid_toggle, window, cx);
+                                                this.request_enable_wasm_extension(
+                                                    &eid_toggle,
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -956,7 +961,11 @@ impl SameAppView {
                                             .label(t(lang, "無効にする", "Disable"))
                                             .disabled(!is_enabled)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.request_disable_extension(&eid_disable, window, cx);
+                                                this.request_disable_extension(
+                                                    &eid_disable,
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -1106,15 +1115,13 @@ impl SameAppView {
                                     })),
                             )
                             .child(
-                                Button::new(SharedString::from(format!(
-                                    "wasm-uninstall-{ext_id}"
-                                )))
-                                .xsmall()
-                                .danger()
-                                .label(t(lang, "アンインストール", "Uninstall"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_uninstall_wasm_extension(&eid_uninst, cx);
-                                })),
+                                Button::new(SharedString::from(format!("wasm-uninstall-{ext_id}")))
+                                    .xsmall()
+                                    .danger()
+                                    .label(t(lang, "アンインストール", "Uninstall"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.request_uninstall_wasm_extension(&eid_uninst, cx);
+                                    })),
                             ),
                     ),
             );
@@ -1124,15 +1131,18 @@ impl SameAppView {
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(t(lang, "要求権限と許可状態", "Requested & Granted Capabilities")),
+                .child(t(
+                    lang,
+                    "要求権限と許可状態",
+                    "Requested & Granted Capabilities",
+                )),
         );
         if grants.is_empty() {
-            perm_col = perm_col.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(t(lang, "追加権限なし", "No special capabilities requested")),
-            );
+            perm_col = perm_col.child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                lang,
+                "追加権限なし",
+                "No special capabilities requested",
+            )));
         } else {
             for (gix, grant) in grants.iter().enumerate() {
                 let eid_g = ext_id.clone();
@@ -1156,21 +1166,19 @@ impl SameAppView {
                         .bg(theme.secondary)
                         .child(div().text_xs().child(label))
                         .child(
-                            Button::new(SharedString::from(format!(
-                                "wasm-cap-{ext_id}-{gix}"
-                            )))
-                            .xsmall()
-                            .toggled(grant.granted)
-                            .when(grant.granted, |b| b.primary())
-                            .when(!grant.granted, |b| b.outline())
-                            .label(if grant.granted {
-                                t(lang, "許可済み", "Granted")
-                            } else {
-                                t(lang, "未許可", "Denied")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_wasm_capability(&eid_g, &cap, &scope, next, cx);
-                            })),
+                            Button::new(SharedString::from(format!("wasm-cap-{ext_id}-{gix}")))
+                                .xsmall()
+                                .toggled(grant.granted)
+                                .when(grant.granted, |b| b.primary())
+                                .when(!grant.granted, |b| b.outline())
+                                .label(if grant.granted {
+                                    t(lang, "許可済み", "Granted")
+                                } else {
+                                    t(lang, "未許可", "Denied")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_wasm_capability(&eid_g, &cap, &scope, next, cx);
+                                })),
                         ),
                 );
             }
@@ -1228,19 +1236,20 @@ impl SameAppView {
                             let key_o = field.key.clone();
                             let val_json = serde_json::to_string(&opt.value)
                                 .unwrap_or_else(|_| "\"\"".to_string());
-                            row = row.child(
-                                Button::new(SharedString::from(format!(
-                                    "wasm-setting-sel-{ext_id}-{six}-{oix}"
-                                )))
-                                .xsmall()
-                                .toggled(is_sel)
-                                .when(is_sel, |b| b.primary())
-                                .when(!is_sel, |b| b.outline())
-                                .label(opt_label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_wasm_setting_value(&eid_o, &key_o, &val_json, cx);
-                                })),
-                            );
+                            row =
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "wasm-setting-sel-{ext_id}-{six}-{oix}"
+                                    )))
+                                    .xsmall()
+                                    .toggled(is_sel)
+                                    .when(is_sel, |b| b.primary())
+                                    .when(!is_sel, |b| b.outline())
+                                    .label(opt_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_wasm_setting_value(&eid_o, &key_o, &val_json, cx);
+                                    })),
+                                );
                         }
                         row.into_any_element()
                     }
@@ -1294,12 +1303,11 @@ impl SameAppView {
         );
 
         if logs.is_empty() {
-            logs_col = logs_col.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(t(lang, "ログはまだありません", "No logs recorded")),
-            );
+            logs_col = logs_col.child(div().text_xs().text_color(theme.muted_foreground).child(t(
+                lang,
+                "ログはまだありません",
+                "No logs recorded",
+            )));
         } else {
             let mut entries_box = div()
                 .id(SharedString::from(format!("wasm-logs-box-{ext_id}")))
@@ -1316,16 +1324,12 @@ impl SameAppView {
                     ExtensionLogLevel::Warn => status_amber().into(),
                     _ => theme.muted_foreground,
                 };
-                entries_box = entries_box.child(
-                    div()
-                        .text_xs()
-                        .text_color(lvl_color)
-                        .child(format!(
-                            "[{}] {}",
-                            entry.level.as_str(),
-                            entry.message
-                        )),
-                );
+                entries_box =
+                    entries_box.child(div().text_xs().text_color(lvl_color).child(format!(
+                        "[{}] {}",
+                        entry.level.as_str(),
+                        entry.message
+                    )));
             }
             logs_col = logs_col.child(entries_box);
         }
@@ -1410,14 +1414,12 @@ impl SameAppView {
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(
-                            div().text_base().font_weight(gpui::FontWeight::BOLD).child(
-                                match lang {
-                                    Language::Ja => format!("{name} を無効にしますか？"),
-                                    Language::En => format!("Disable {name}?"),
-                                },
-                            ),
-                        )
+                        .child(div().text_base().font_weight(gpui::FontWeight::BOLD).child(
+                            match lang {
+                                Language::Ja => format!("{name} を無効にしますか？"),
+                                Language::En => format!("Disable {name}?"),
+                            },
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -1426,12 +1428,15 @@ impl SameAppView {
                         )
                         .when(!bullets.is_empty(), |d| {
                             d.child(
-                                div().v_flex().gap_1().children(bullets.into_iter().map(|b| {
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("• {b}"))
-                                })),
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .children(bullets.into_iter().map(|b| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("• {b}"))
+                                    })),
                             )
                         })
                         .child(

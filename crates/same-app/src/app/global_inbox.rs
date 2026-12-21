@@ -568,11 +568,7 @@ impl SameAppView {
                             .find(|v| v.id == *target_surface)
                             .or_else(|| manifest.contributions.views.first())
                             .map(|v| v.id.clone());
-                        let panel_id = manifest
-                            .contributions
-                            .panels
-                            .first()
-                            .map(|p| p.id.clone());
+                        let panel_id = manifest.contributions.panels.first().map(|p| p.id.clone());
                         (view_id, panel_id)
                     });
                 if let Some((view_id, panel_id)) = resolved {

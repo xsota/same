@@ -4,8 +4,8 @@
 //! the GPUI thread only renders cached `DeclarativeUiTree` snapshots and dispatches async actions.
 
 use super::super::{
-    accent_text, status_amber, status_green, status_red, MainView, NoteKind, RightTab,
-    SameAppView, SettingsSection, UiAsyncMsg,
+    accent_text, status_amber, status_green, status_red, MainView, NoteKind, RightTab, SameAppView,
+    SettingsSection, UiAsyncMsg,
 };
 use crate::i18n::t;
 use gpui::{
@@ -19,8 +19,7 @@ use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme};
 use same_core::{InstalledExtensionRecord, Language, ThemeMode};
 use same_ext_api::{
     CapabilityGrant, DeclarativeUiTree, ExtensionLogEntry, ExtensionManifest,
-    ExtensionRuntimeStatus, UiActionResponse, UiAlign, UiButtonVariant, UiNode, UiTextSize,
-    UiTone,
+    ExtensionRuntimeStatus, UiActionResponse, UiAlign, UiButtonVariant, UiNode, UiTextSize, UiTone,
 };
 use same_ext_wasm::{
     ActiveContextSnapshot, ExtensionPackageManager, InstallSource, UpdateOutcome,
@@ -65,8 +64,7 @@ impl WasmUiState {
         let package_manager =
             ExtensionPackageManager::new(Arc::clone(&storage), extensions_root, manager.clone());
         let install_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://... or github:owner/repo[@tag]")
+            InputState::new(window, cx).placeholder("https://... or github:owner/repo[@tag]")
         });
         let mut state = Self {
             manager,
@@ -117,7 +115,11 @@ impl WasmUiState {
         self.installed = installed;
     }
 
-    pub(in crate::app) fn is_active_ui_extension(&self, ext_id: &str, enabled_map: &HashMap<String, bool>) -> bool {
+    pub(in crate::app) fn is_active_ui_extension(
+        &self,
+        ext_id: &str,
+        enabled_map: &HashMap<String, bool>,
+    ) -> bool {
         let Some((rec, _)) = self.installed.iter().find(|(r, _)| r.id == ext_id) else {
             return false;
         };
@@ -154,12 +156,14 @@ impl SameAppView {
             ThemeMode::Dark => "dark",
             ThemeMode::Light => "light",
         };
-        self.wasm_ui.manager.set_active_context(ActiveContextSnapshot {
-            project_id: self.selected_project_id.clone(),
-            session_id: self.selected_session_id.clone(),
-            language: lang.to_string(),
-            theme_mode: theme_mode.to_string(),
-        });
+        self.wasm_ui
+            .manager
+            .set_active_context(ActiveContextSnapshot {
+                project_id: self.selected_project_id.clone(),
+                session_id: self.selected_session_id.clone(),
+                language: lang.to_string(),
+                theme_mode: theme_mode.to_string(),
+            });
     }
 
     pub(in crate::app) fn active_wasm_ui_manifests(&self) -> Vec<&ExtensionManifest> {
@@ -400,9 +404,14 @@ impl SameAppView {
             Ok(resp) => {
                 if let Some(tree) = resp.tree {
                     self.collect_tree_control_defaults(&extension_id, &tree.root);
-                    self.wasm_ui
-                        .cached_trees
-                        .insert((extension_id.clone(), surface_kind.clone(), surface_id.clone()), tree);
+                    self.wasm_ui.cached_trees.insert(
+                        (
+                            extension_id.clone(),
+                            surface_kind.clone(),
+                            surface_id.clone(),
+                        ),
+                        tree,
+                    );
                 } else {
                     self.request_wasm_surface(&extension_id, &surface_kind, &surface_id);
                 }
@@ -430,10 +439,7 @@ impl SameAppView {
     ) {
         match ev {
             WasmHostEvent::Notify {
-                level,
-                title,
-                body,
-                ..
+                level, title, body, ..
             } => {
                 let kind = match level.as_str() {
                     "success" => NoteKind::Success,
@@ -578,7 +584,12 @@ impl SameAppView {
                             .h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_base().font_weight(gpui::FontWeight::BOLD).child(title))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(title),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -605,12 +616,7 @@ impl SameAppView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_4()
-                    .child(self.render_wasm_surface_body(
-                        extension_id,
-                        "view",
-                        view_id,
-                        cx,
-                    )),
+                    .child(self.render_wasm_surface_body(extension_id, "view", view_id, cx)),
             )
             .into_any_element()
     }
@@ -641,12 +647,7 @@ impl SameAppView {
                 .border_1()
                 .border_color(Hsla::from(status_red()).opacity(0.4))
                 .bg(Hsla::from(status_red()).opacity(0.08))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(status_red())
-                        .child(err.clone()),
-                )
+                .child(div().text_xs().text_color(status_red()).child(err.clone()))
                 .child(
                     Button::new(SharedString::from(format!(
                         "wasm-retry-{extension_id}-{surface_kind}-{surface_id}"
@@ -662,14 +663,7 @@ impl SameAppView {
                 .into_any_element();
         }
         if let Some(tree) = self.wasm_ui.cached_trees.get(&key) {
-            return self.render_ui_node(
-                extension_id,
-                surface_kind,
-                surface_id,
-                &tree.root,
-                0,
-                cx,
-            );
+            return self.render_ui_node(extension_id, surface_kind, surface_id, &tree.root, 0, cx);
         }
         let eid = extension_id.to_string();
         let sk = surface_kind.to_string();
@@ -682,16 +676,13 @@ impl SameAppView {
             .p_3()
             .rounded(px(6.0))
             .bg(theme.muted.opacity(0.4))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if self.wasm_ui.loading_surfaces.contains(&key) {
-                        t(lang, "読み込み中…", "Loading…")
-                    } else {
-                        t(lang, "表示を読み込む", "Load extension surface")
-                    }),
-            )
+            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                if self.wasm_ui.loading_surfaces.contains(&key) {
+                    t(lang, "読み込み中…", "Loading…")
+                } else {
+                    t(lang, "表示を読み込む", "Load extension surface")
+                },
+            ))
             .child(
                 Button::new(SharedString::from(format!(
                     "wasm-load-{extension_id}-{surface_kind}-{surface_id}"
@@ -912,7 +903,11 @@ impl SameAppView {
                     )
                 })
                 .into_any_element(),
-            UiNode::Divider => div().h(px(1.0)).w_full().bg(theme.border).into_any_element(),
+            UiNode::Divider => div()
+                .h(px(1.0))
+                .w_full()
+                .bg(theme.border)
+                .into_any_element(),
             UiNode::Spacer => div().flex_1().into_any_element(),
             UiNode::Button {
                 id,
@@ -958,9 +953,11 @@ impl SameAppView {
                     let sk = surface_kind.to_string();
                     let sid = surface_id.to_string();
                     let aid = submit_action_id.clone();
-                    let mut row = div().h_flex().gap_1().w_full().child(
-                        div().flex_1().min_w_0().child(Input::new(entity).small()),
-                    );
+                    let mut row = div()
+                        .h_flex()
+                        .gap_1()
+                        .w_full()
+                        .child(div().flex_1().min_w_0().child(Input::new(entity).small()));
                     if let Some(action_id) = aid {
                         row = row.child(
                             Button::new(SharedString::from(format!(
@@ -969,9 +966,11 @@ impl SameAppView {
                             .small()
                             .outline()
                             .label("↵")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch_wasm_ui_action(&eid, &sk, &sid, &action_id, cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dispatch_wasm_ui_action(&eid, &sk, &sid, &action_id, cx);
+                                },
+                            )),
                         );
                     }
                     row.into_any_element()
@@ -979,11 +978,7 @@ impl SameAppView {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(
-                            placeholder
-                                .clone()
-                                .unwrap_or_else(|| value.clone()),
-                        )
+                        .child(placeholder.clone().unwrap_or_else(|| value.clone()))
                         .into_any_element()
                 }
             }
@@ -1103,7 +1098,13 @@ impl SameAppView {
                                 .v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).truncate().child(item.title.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .truncate()
+                                        .child(item.title.clone()),
+                                )
                                 .when_some(item.subtitle.clone(), |d, sub| {
                                     d.child(
                                         div()
@@ -1126,9 +1127,11 @@ impl SameAppView {
                             )
                         });
                     if let Some(aid) = action_id {
-                        row = row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            this.dispatch_wasm_ui_action(&eid, &sk, &sid, &aid, cx);
-                        }));
+                        row = row
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch_wasm_ui_action(&eid, &sk, &sid, &aid, cx);
+                            }));
                     }
                     list = list.child(row);
                 }
@@ -1147,7 +1150,13 @@ impl SameAppView {
         self.rt.spawn_blocking(move || {
             let result = pkg
                 .install(source)
-                .map(|res| (res.record.id, res.manifest.version, res.requested_capabilities))
+                .map(|res| {
+                    (
+                        res.record.id,
+                        res.manifest.version,
+                        res.requested_capabilities,
+                    )
+                })
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiAsyncMsg::WasmInstallCompleted { result });
         });

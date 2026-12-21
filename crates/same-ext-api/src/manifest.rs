@@ -508,14 +508,13 @@ impl ExtensionManifest {
         // Compatibility checks.
         let host_ver = Version::parse(host_same_version)
             .with_context(|| format!("invalid host SAME version {host_same_version:?}"))?;
-        let same_req = VersionReq::parse(self.compatibility.same_version.trim()).with_context(
-            || {
+        let same_req =
+            VersionReq::parse(self.compatibility.same_version.trim()).with_context(|| {
                 format!(
                     "extension {} has invalid compatibility.same_version {:?}",
                     self.id, self.compatibility.same_version
                 )
-            },
-        )?;
+            })?;
         if !same_req.matches(&host_ver) {
             bail!(
                 "extension {} requires SAME {}, but current SAME is {}",
@@ -526,14 +525,13 @@ impl ExtensionManifest {
         }
 
         let api_ver = Version::parse(EXTENSION_API_VERSION)?;
-        let api_req = VersionReq::parse(self.compatibility.extension_api.trim()).with_context(
-            || {
+        let api_req =
+            VersionReq::parse(self.compatibility.extension_api.trim()).with_context(|| {
                 format!(
                     "extension {} has invalid compatibility.extension_api {:?}",
                     self.id, self.compatibility.extension_api
                 )
-            },
-        )?;
+            })?;
         if !api_req.matches(&api_ver) {
             bail!(
                 "extension {} requires Extension API {}, but current host supports {}",
@@ -573,7 +571,12 @@ impl ExtensionManifest {
             }
         }
         if !self.capabilities.unknown.is_empty() {
-            let keys: Vec<&str> = self.capabilities.unknown.keys().map(String::as_str).collect();
+            let keys: Vec<&str> = self
+                .capabilities
+                .unknown
+                .keys()
+                .map(String::as_str)
+                .collect();
             bail!(
                 "extension {} declares unknown capabilities: {}",
                 self.id,
@@ -616,7 +619,10 @@ impl ExtensionManifest {
             );
         }
 
-        validate_unique_ids("view", self.contributions.views.iter().map(|v| v.id.as_str()))?;
+        validate_unique_ids(
+            "view",
+            self.contributions.views.iter().map(|v| v.id.as_str()),
+        )?;
         validate_unique_ids(
             "sidebar",
             self.contributions.sidebar.iter().map(|s| s.id.as_str()),
@@ -717,7 +723,10 @@ fn validate_unique_ids<'a>(kind: &str, ids: impl Iterator<Item = &'a str>) -> Re
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            bail!("{kind} contribution id {:?} contains invalid characters", id);
+            bail!(
+                "{kind} contribution id {:?} contains invalid characters",
+                id
+            );
         }
         if !seen.insert(id) {
             bail!("duplicate {kind} contribution id {:?}", id);
@@ -734,10 +743,7 @@ fn validate_mcp_tool_name(name: &str) -> Result<()> {
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     {
-        bail!(
-            "MCP tool name {:?} must match ^[a-z0-9_]+$",
-            name
-        );
+        bail!("MCP tool name {:?} must match ^[a-z0-9_]+$", name);
     }
     // Protect Kernel built-in tool prefixes.
     if name.starts_with("memory_") {
@@ -805,7 +811,10 @@ description = "Add a note"
         let bad_fs = toml.replace("mcp_tools = true", "mcp_tools = true\nfilesystem = true");
         assert!(ExtensionManifest::from_third_party_toml_str(&bad_fs).is_err());
 
-        let bad_body = toml.replace("mcp_tools = true", "mcp_tools = true\nconversation_body = true");
+        let bad_body = toml.replace(
+            "mcp_tools = true",
+            "mcp_tools = true\nconversation_body = true",
+        );
         assert!(ExtensionManifest::from_third_party_toml_str(&bad_body).is_err());
 
         // Official namespace spoof must fail.

@@ -1208,11 +1208,8 @@ impl SameAppView {
         native_tools.register_dynamic(same_ext_wasm::WasmMcpBridge::with_manager(
             wasm_manager.clone(),
         ));
-        let agent_manager = AgentManager::with_native_tools(
-            events.clone(),
-            rt.handle().clone(),
-            native_tools,
-        );
+        let agent_manager =
+            AgentManager::with_native_tools(events.clone(), rt.handle().clone(), native_tools);
 
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
 
@@ -10018,16 +10015,14 @@ impl SameAppView {
                     if fold_promote {
                         if let (Some(ext), Some((label, _))) = (promote_ext, promote_copy) {
                             let v = view.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(label)
-                                    .disabled(running)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = v.update(cx, |this, cx| {
-                                            ext.on_promote_session(this, window, cx);
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
+                            menu = menu.item(PopupMenuItem::new(label).disabled(running).on_click(
+                                move |_, window, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        ext.on_promote_session(this, window, cx);
+                                        cx.notify();
+                                    });
+                                },
+                            ));
                         }
                     }
                     if fold_extract {

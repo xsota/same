@@ -117,13 +117,7 @@ impl ExtensionStorageHandle {
                  value = excluded.value,
                  byte_size = excluded.byte_size,
                  updated_at = excluded.updated_at",
-            params![
-                self.extension_id,
-                key,
-                value,
-                value.len() as i64,
-                now
-            ],
+            params![self.extension_id, key, value, value.len() as i64, now],
         )?;
         tx.commit()?;
         Ok(())
@@ -160,9 +154,8 @@ impl ExtensionStorageHandle {
                 keys.push(row?);
             }
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT key FROM extension_kv WHERE extension_id = ?1 ORDER BY key ASC",
-            )?;
+            let mut stmt = conn
+                .prepare("SELECT key FROM extension_kv WHERE extension_id = ?1 ORDER BY key ASC")?;
             let rows = stmt.query_map(params![self.extension_id], |r| r.get(0))?;
             for row in rows {
                 keys.push(row?);
@@ -552,9 +545,8 @@ impl Storage {
     /// Snapshots an extension's KV, migration, and settings rows in memory for rollback on failed updates.
     pub fn snapshot_extension_state(&self, extension_id: &str) -> Result<ExtensionDataSnapshot> {
         let conn = self.conn.lock().unwrap();
-        let mut kv_stmt = conn.prepare(
-            "SELECT key, value, updated_at FROM extension_kv WHERE extension_id = ?1",
-        )?;
+        let mut kv_stmt = conn
+            .prepare("SELECT key, value, updated_at FROM extension_kv WHERE extension_id = ?1")?;
         let kv = kv_stmt
             .query_map(params![extension_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))

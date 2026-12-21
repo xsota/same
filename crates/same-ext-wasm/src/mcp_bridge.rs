@@ -161,7 +161,11 @@ impl DynamicToolProvider for WasmMcpBridge {
         let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
         let outcome = self.manager.call_mcp_tool(&ext_id, name, &args_json);
         match outcome {
-            Ok(text) => (CallToolResult::success(vec![ContentBlock::text(text)]), "ok", None),
+            Ok(text) => (
+                CallToolResult::success(vec![ContentBlock::text(text)]),
+                "ok",
+                None,
+            ),
             Err(err) => {
                 let msg = format!("Extension tool '{name}' failed: {err:#}");
                 (err_text(&msg), "error", Some(msg))

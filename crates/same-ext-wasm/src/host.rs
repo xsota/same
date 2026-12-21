@@ -171,14 +171,16 @@ pub fn make_component_linker(engine: &Engine) -> Result<ComponentLinker<HostStat
 /// Compiles and statically verifies a WASM component against the capability-only
 /// `same:extension@1.0.0` linker (zero WASI imports allowed).
 pub fn validate_wasm_component(engine: &Engine, wasm_bytes: &[u8]) -> Result<()> {
-    let component = Component::from_binary(engine, wasm_bytes)
-        .map_err(|e| anyhow!("invalid WebAssembly Component binary (must be a Component Model .wasm): {e:#}"))?;
+    let component = Component::from_binary(engine, wasm_bytes).map_err(|e| {
+        anyhow!("invalid WebAssembly Component binary (must be a Component Model .wasm): {e:#}")
+    })?;
     let linker = make_component_linker(engine)?;
-    let instance_pre = linker
-        .instantiate_pre(&component)
-        .map_err(|e| anyhow!("component imports unsupported or forbidden interfaces (such as WASI): {e:#}"))?;
-    SameExtensionPre::new(instance_pre)
-        .map_err(|e| anyhow!("component does not implement all required exports of same:extension@1.0.0: {e:#}"))?;
+    let instance_pre = linker.instantiate_pre(&component).map_err(|e| {
+        anyhow!("component imports unsupported or forbidden interfaces (such as WASI): {e:#}")
+    })?;
+    SameExtensionPre::new(instance_pre).map_err(|e| {
+        anyhow!("component does not implement all required exports of same:extension@1.0.0: {e:#}")
+    })?;
     Ok(())
 }
 

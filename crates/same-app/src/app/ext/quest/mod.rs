@@ -416,9 +416,8 @@ impl NativeUiExtension for QuestUi {
             )
             .to_string(),
         ];
-        let confirm_label = (active_runs > 0).then(|| {
-            t(lang, "一時停止して無効化", "Pause & Disable").to_string()
-        });
+        let confirm_label =
+            (active_runs > 0).then(|| t(lang, "一時停止して無効化", "Pause & Disable").to_string());
         super::ExtensionDisableDialogCopy {
             active_warning,
             bullets,
@@ -427,10 +426,11 @@ impl NativeUiExtension for QuestUi {
     }
 
     fn on_startup(&self, app: &mut SameAppView) {
-        let startup_recovery = same_ext_quest::QuestRuntimeStore::recover_interrupted_runs_detailed(
-            app.storage.as_ref(),
-        )
-        .ok();
+        let startup_recovery =
+            same_ext_quest::QuestRuntimeStore::recover_interrupted_runs_detailed(
+                app.storage.as_ref(),
+            )
+            .ok();
         app.apply_startup_recovery_report(startup_recovery);
 
         let scratch_dir = app.paths.data_dir.join("scratch");
@@ -454,10 +454,12 @@ impl NativeUiExtension for QuestUi {
         cx: &mut Context<SameAppView>,
     ) {
         let lang = app.config.language;
-        let set_input =
-            |input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut Context<SameAppView>| {
-                input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
-            };
+        let set_input = |input: &Entity<InputState>,
+                         text: &str,
+                         window: &mut Window,
+                         cx: &mut Context<SameAppView>| {
+            input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
+        };
         set_input(
             &app.new_quest_title,
             t(lang, "クエスト名", "Quest title"),
@@ -543,8 +545,7 @@ impl NativeUiExtension for QuestUi {
     }
 
     fn on_project_deleted(&self, app: &mut SameAppView, project_id: &str) {
-        app.quest_digests
-            .retain(|_, d| d.project_id != project_id);
+        app.quest_digests.retain(|_, d| d.project_id != project_id);
         if app.quest_board_ui.viewing_project_id.as_deref() == Some(project_id) {
             app.quest_board_ui.viewing_project_id = None;
             app.quest_board_ui.selected_quest_id = None;
@@ -616,10 +617,7 @@ impl NativeUiExtension for QuestUi {
         session.group_id.is_none()
     }
 
-    fn promote_session_action_label(
-        &self,
-        lang: Language,
-    ) -> Option<(&'static str, &'static str)> {
+    fn promote_session_action_label(&self, lang: Language) -> Option<(&'static str, &'static str)> {
         Some((
             t(lang, "クエスト化", "Create Quest"),
             t(
@@ -658,11 +656,7 @@ impl NativeUiExtension for QuestUi {
         app.render_disabled_quest_session_banner(session, cx)
     }
 
-    fn render_overlays(
-        &self,
-        app: &SameAppView,
-        cx: &mut Context<SameAppView>,
-    ) -> Vec<AnyElement> {
+    fn render_overlays(&self, app: &SameAppView, cx: &mut Context<SameAppView>) -> Vec<AnyElement> {
         app.render_quest_delete_dialog(cx).into_iter().collect()
     }
 
@@ -729,10 +723,9 @@ impl NativeUiExtension for QuestUi {
                 if let Some(opt) = req.options.iter().find(|o| o.id == chosen_id) {
                     if opt.kind == "allow_always" && !opt.name.to_ascii_lowercase().contains("turn")
                     {
-                        app.quest_ui.cached_member_permissions.insert(
-                            cache_key,
-                            chat_strip::QuestPermissionCacheDecision::Approve,
-                        );
+                        app.quest_ui
+                            .cached_member_permissions
+                            .insert(cache_key, chat_strip::QuestPermissionCacheDecision::Approve);
                     }
                 }
             }
@@ -773,16 +766,15 @@ pub(in crate::app) fn compose_quest_prompt_extension(
     has_external_session: bool,
     consume_fresh: bool,
 ) -> super::PromptExtensionResult {
-    let quest_enabled = storage.is_extension_enabled(QUEST_EXTENSION_ID).unwrap_or(false);
+    let quest_enabled = storage
+        .is_extension_enabled(QUEST_EXTENSION_ID)
+        .unwrap_or(false);
     let session_quest = if quest_enabled {
-        session
-            .group_id
-            .as_deref()
-            .and_then(|gid| {
-                same_ext_quest::QuestCrud::get_quest_scoped(storage, gid, &project.id)
-                    .ok()
-                    .flatten()
-            })
+        session.group_id.as_deref().and_then(|gid| {
+            same_ext_quest::QuestCrud::get_quest_scoped(storage, gid, &project.id)
+                .ok()
+                .flatten()
+        })
     } else {
         None
     };
@@ -817,7 +809,10 @@ pub(in crate::app) fn compose_quest_prompt_extension(
 
     let session_prefix = quest_state_snapshot.as_ref().map(|state| {
         if consume_fresh {
-            format!("{}\n\n", same_ext_quest::same_party_leader_system_skill_md())
+            format!(
+                "{}\n\n",
+                same_ext_quest::same_party_leader_system_skill_md()
+            )
         } else {
             format!(
                 "{}\n\n{}\n\n",
