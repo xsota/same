@@ -1,0 +1,30 @@
+[package]
+name = "same-ext-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wasmtime Component Model runtime, capability enforcement, resource/fault isolation, and package manager for SAME sandboxed extensions."
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+flate2 = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp.workspace = true
+same-core.workspace = true
+same-ext-api.workspace = true
+same-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tar = "0.4"
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+wat = "1.264.0"

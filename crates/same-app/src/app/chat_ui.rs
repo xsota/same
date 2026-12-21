@@ -206,7 +206,7 @@ impl SameAppView {
             .child(bar)
     }
 
-    /// Opens the full chat on `session_id` (from the Board) and shows the
+    /// Opens the full chat on `session_id` (from an extension view) and shows the
     /// tool details of turn `msg_id` in the right pane.
     pub(super) fn open_session_tools_from_board(
         &mut self,
@@ -221,30 +221,16 @@ impl SameAppView {
             .find(|s| s.id == session_id)
             .cloned()
             .or_else(|| {
-                self.quest_board_ui
-                    .leader_session
-                    .as_ref()
-                    .filter(|s| s.id == session_id)
-                    .cloned()
+                super::ext::NATIVE_UI_EXTENSIONS
+                    .iter()
+                    .find_map(|ext| ext.find_session_in_view(self, session_id))
             })
             .or_else(|| self.storage.get_session(session_id).ok().flatten())
         else {
             return;
         };
-        let project_id = session.project_id.clone();
-        if self.on_quest_board() {
-            if let Some(qid) = session.group_id.clone() {
-                self.open_quest_session_from_board(
-                    &project_id,
-                    &qid,
-                    Some(session.id.clone()),
-                    window,
-                    cx,
-                );
-            } else {
-                self.close_quest_board(window, cx);
-                self.jump_to_session(Some(project_id), session.id.clone(), window, cx);
-            }
+        if let Some((ext, view)) = self.active_extension_view() {
+            ext.open_session_from_view(self, view, &session, window, cx);
         }
         self.open_tools_for_turn(msg_id);
         cx.notify();

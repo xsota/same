@@ -1,0 +1,87 @@
+id = "community.quick-notes"
+version = "1.0.0"
+kind = "wasm"
+official = false
+license = "MIT"
+
+[name]
+ja = "クイックノート"
+en = "Quick Notes"
+
+[description]
+ja = "プロジェクトメモの保存・ピン留めと AI ツール連携を提供するサンプル Extension"
+en = "Sample extension for persistent pinned notes and AI MCP tool integration"
+
+[author]
+name = "SAME Community Examples"
+
+[compatibility]
+same_version = ">=0.20.0"
+extension_api = "^1.0.0"
+
+[runtime]
+entrypoint = "extension.wasm"
+memory_limit_mb = 32
+timeout_ms = 500
+fuel_limit = 5000000
+storage_quota_kb = 4096
+
+[capabilities]
+ui = true
+storage = true
+events = []
+mcp_tools = true
+session_metadata = false
+notifications = true
+settings = true
+
+[[contributions.views]]
+id = "notes"
+
+[contributions.views.label]
+ja = "クイックノート"
+en = "Quick Notes"
+
+[[contributions.sidebar]]
+id = "pinned"
+
+[contributions.sidebar.label]
+ja = "ピン留めメモ"
+en = "Pinned Notes"
+
+[[contributions.commands]]
+id = "open"
+hint = "Open Quick Notes view"
+
+[contributions.commands.label]
+ja = "クイックノートを開く"
+en = "Open Quick Notes"
+
+[[contributions.commands]]
+id = "add-sample"
+hint = "Add a sample note"
+
+[contributions.commands.label]
+ja = "サンプルメモを追加"
+en = "Add Sample Note"
+
+[[contributions.mcp_tools]]
+name = "quick_notes_list"
+description = "List saved notes from Quick Notes extension storage."
+read_only = true
+input_schema = { type = "object", properties = {} }
+
+[[contributions.mcp_tools]]
+name = "quick_notes_add"
+description = "Save a new note to Quick Notes extension storage."
+read_only = false
+input_schema = { type = "object", properties = { text = { type = "string" }, pinned = { type = "boolean" } }, required = ["text"] }
+
+[[contributions.settings]]
+key = "default_tag"
+kind = "string"
+default = "general"
+
+[contributions.settings.label]
+ja = "デフォルトタグ"
+en = "Default Tag"

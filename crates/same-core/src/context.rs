@@ -51,6 +51,14 @@ pub struct HandoffPayload {
 pub struct ContextManager;
 
 impl ContextManager {
+    /// Best-effort line-by-line secret redaction.
+    pub fn redact_secrets(text: &str) -> String {
+        text.lines()
+            .map(redact_line_secrets)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Rough token count estimate that works reasonably for both English and CJK text.
     pub fn estimate_tokens(text: &str) -> usize {
         let mut ascii_chars = 0usize;

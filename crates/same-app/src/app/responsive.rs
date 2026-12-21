@@ -318,12 +318,12 @@ impl super::SameAppView {
         let Some(drag) = self.active_sidebar_resize else {
             return false;
         };
-        let right_pane_open = match self.active_view {
+        let right_pane_open = match &self.active_view {
             super::MainView::Extension(_) => self
                 .active_extension_view()
                 .is_some_and(|(ext, view)| ext.view_right_pane_open(self, view)),
             super::MainView::Chat => self.show_right_panel,
-            super::MainView::Settings => false,
+            super::MainView::Settings | super::MainView::WasmExtension { .. } => false,
         };
         let next = drag.resized_width(current_x, self.viewport_width, right_pane_open);
         match drag.side {

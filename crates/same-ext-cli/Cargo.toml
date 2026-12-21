@@ -1,0 +1,23 @@
+[package]
+name = "same-ext-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Developer CLI (same-ext) for scaffolding, validating, building, packaging, and installing SAME WASM extensions."
+
+[[bin]]
+name = "same-ext"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+flate2 = "1.0"
+same-core.workspace = true
+same-ext-api.workspace = true
+same-ext-wasm.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tar = "0.4"
+toml.workspace = true
+wit-component = "0.263.0"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

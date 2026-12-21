@@ -29,6 +29,7 @@ use std::any::Any;
 use std::collections::hash_map::DefaultHasher;
 
 pub(in crate::app) mod quest;
+pub(in crate::app) mod wasm_ui;
 
 /// A main view contributed by an extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +107,23 @@ pub(in crate::app) enum SessionFinish {
 pub(in crate::app) struct DisablePrepared {
     /// Shown after the extension was disabled.
     pub note: String,
+}
+
+/// Extension-provided copy for the Settings → Extensions disable confirmation dialog.
+pub(in crate::app) struct ExtensionDisableDialogCopy {
+    pub active_warning: Option<String>,
+    pub bullets: Vec<String>,
+    pub confirm_label: Option<String>,
+}
+
+/// Prompt and MCP contributions produced by enabled Native Extensions for a turn.
+#[derive(Default)]
+pub(in crate::app) struct PromptExtensionResult {
+    pub user_prompt_prefix: Option<String>,
+    pub session_prefix: Option<String>,
+    pub resume_snapshot_prefix: Option<String>,
+    pub mcp_extension: Option<same_mcp::ExtensionMcpContext>,
+    pub force_native_mcp: bool,
 }
 
 /// The same-app side of an Official Native Extension. Every method takes the app view
@@ -256,6 +274,177 @@ pub(in crate::app) trait NativeUiExtension: Sync {
     );
     /// Restores caches after `enabled = true` was persisted.
     fn after_enable(&self, app: &mut SameAppView);
+
+    // ---- Shell integration hooks (with safe defaults) ---------------------------------
+
+    /// Copy shown in the Settings → Extensions disable confirmation dialog.
+    fn disable_dialog_copy(
+        &self,
+        lang: Language,
+        _active_runs: usize,
+        _active_tasks: usize,
+    ) -> ExtensionDisableDialogCopy {
+        ExtensionDisableDialogCopy {
+            active_warning: None,
+            bullets: vec![
+                t(
+                    lang,
+                    "• 拡張機能の保存データは削除されません。",
+                    "• Saved extension data will NOT be deleted.",
+                )
+                .to_string(),
+                t(
+                    lang,
+                    "• 無効化中は UI・イベント購読・MCP ツールが停止されます。",
+                    "• While disabled, its UI, event subscriptions, and MCP tools are stopped.",
+                )
+                .to_string(),
+                t(
+                    lang,
+                    "• いつでも「設定 → 拡張機能」から再有効化できます。",
+                    "• You can re-enable it anytime from Settings → Extensions.",
+                )
+                .to_string(),
+            ],
+            confirm_label: None,
+        }
+    }
+
+    fn on_startup(&self, _app: &mut SameAppView) {}
+    fn on_language_changed(
+        &self,
+        _app: &mut SameAppView,
+        _window: &mut Window,
+        _cx: &mut Context<SameAppView>,
+    ) {
+    }
+    fn on_render_viewport(&self, _app: &mut SameAppView) {}
+    fn on_project_deleted(&self, _app: &mut SameAppView, _project_id: &str) {}
+    fn on_project_selected(&self, _app: &mut SameAppView) {}
+    fn on_retention_changed(&self, _app: &mut SameAppView) {}
+    fn sidebar_sections(
+        &self,
+        _app: &SameAppView,
+        _collapsed: bool,
+        _cx: &mut Context<SameAppView>,
+    ) -> Vec<AnyElement> {
+        Vec::new()
+    }
+    fn session_visible(&self, _app: &SameAppView, _session: &Session) -> bool {
+        true
+    }
+    fn new_session_group_id(&self, _app: &SameAppView) -> Option<String> {
+        None
+    }
+    fn can_delete_session(&self, _app: &SameAppView, _session_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn can_promote_session(&self, _app: &SameAppView, _session: &Session) -> bool {
+        false
+    }
+    fn promote_session_action_label(
+        &self,
+        _lang: Language,
+    ) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    fn on_promote_session(
+        &self,
+        _app: &mut SameAppView,
+        _window: &mut Window,
+        _cx: &mut Context<SameAppView>,
+    ) {
+    }
+    fn chat_top_banner(
+        &self,
+        _app: &SameAppView,
+        _session: &Session,
+        _running: bool,
+        _cx: &mut Context<SameAppView>,
+    ) -> Option<AnyElement> {
+        None
+    }
+    /// **Ungated**: notice banner shown when this extension is disabled on a session linked to it.
+    fn disabled_session_banner(
+        &self,
+        _app: &SameAppView,
+        _session: &Session,
+        _cx: &mut Context<SameAppView>,
+    ) -> Option<AnyElement> {
+        None
+    }
+    fn render_overlays(
+        &self,
+        _app: &SameAppView,
+        _cx: &mut Context<SameAppView>,
+    ) -> Vec<AnyElement> {
+        Vec::new()
+    }
+    fn has_blocking_overlay(&self, _app: &SameAppView) -> bool {
+        false
+    }
+    fn dismiss_overlay(&self, _app: &mut SameAppView) -> bool {
+        false
+    }
+    fn dismiss_inline_editors(&self, _app: &mut SameAppView) -> bool {
+        false
+    }
+    fn find_session_in_view(&self, _app: &SameAppView, _session_id: &str) -> Option<Session> {
+        None
+    }
+    fn open_session_from_view(
+        &self,
+        _app: &mut SameAppView,
+        _view: ExtViewId,
+        _session: &Session,
+        _window: &mut Window,
+        _cx: &mut Context<SameAppView>,
+    ) -> bool {
+        false
+    }
+    fn on_permission_answered(
+        &self,
+        _app: &mut SameAppView,
+        _request_id: &str,
+        _request: Option<&PermissionRequest>,
+        _option_id: Option<&str>,
+    ) {
+    }
+    fn restore_archived_group(
+        &self,
+        _storage: &Storage,
+        _group_id: &str,
+        _now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn delete_archived_group(&self, _storage: &Storage, _group_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn archived_group_label(&self, _lang: Language) -> Option<&'static str> {
+        None
+    }
+    fn retention_archive_groups_enabled(&self, _storage: &Storage) -> bool {
+        false
+    }
+}
+
+pub(in crate::app) fn compose_prompt_extensions(
+    storage: &Storage,
+    session: &Session,
+    project: &Project,
+    had_prior_messages: bool,
+    has_external_session: bool,
+    consume_fresh: bool,
+) -> PromptExtensionResult {
+    quest::compose_quest_prompt_extension(
+        storage,
+        session,
+        project,
+        had_prior_messages,
+        has_external_session,
+        consume_fresh,
+    )
 }
 
 /// Every statically linked Official Native Extension with a GUI part.
@@ -317,21 +506,25 @@ impl SameAppView {
     pub(in crate::app) fn active_extension_view(
         &self,
     ) -> Option<(&'static dyn NativeUiExtension, ExtViewId)> {
-        match self.active_view {
+        match &self.active_view {
             MainView::Extension(view) => self
                 .enabled_ui_extension(view.extension_id)
-                .map(|ext| (ext, view)),
+                .map(|ext| (ext, *view)),
             _ => None,
         }
     }
 
     /// Leaves the current extension view or Settings for Chat.
     pub(in crate::app) fn close_main_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_view {
+        match self.active_view.clone() {
             MainView::Extension(view) => match registered(view.extension_id) {
                 Some(ext) => ext.close_view(self, view, window, cx),
                 None => self.active_view = MainView::Chat,
             },
+            MainView::WasmExtension { .. } => {
+                self.active_view = MainView::Chat;
+                window.focus(&self.focus_handle, cx);
+            }
             MainView::Settings => self.close_settings(window, cx),
             MainView::Chat => {}
         }

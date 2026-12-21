@@ -1,4 +1,4 @@
-use same_ext_quest::{QuestCrud, QuestRuntimeStore};
+use same_ext_quest::QuestCrud;
 mod app_runtime;
 mod approvals;
 mod chat_ui;
@@ -609,6 +609,27 @@ enum UiAsyncMsg {
     ExtensionsLoaded(extensions::ExtensionsReload),
     /// Files tab: the file being opened, or the open file re-read from disk.
     OpenFileLoaded(open_file::FileLoad),
+    /// Sandboxed (WASM) extension runtime events & async UI results.
+    WasmHost(same_ext_wasm::WasmHostEvent),
+    WasmSurfaceLoaded {
+        extension_id: String,
+        surface_kind: String,
+        surface_id: String,
+        result: Result<same_ext_api::DeclarativeUiTree, String>,
+    },
+    WasmActionCompleted {
+        extension_id: String,
+        surface_kind: String,
+        surface_id: String,
+        result: Result<same_ext_api::UiActionResponse, String>,
+    },
+    WasmInstallCompleted {
+        result: Result<(String, String, usize), String>,
+    },
+    WasmUpdateCompleted {
+        extension_id: String,
+        result: Result<same_ext_wasm::UpdateOutcome, String>,
+    },
 }
 
 enum UpdateState {
@@ -625,12 +646,17 @@ enum UpdateState {
 /// so the picker is complete right after launch.
 const MODELS_CACHE_FILE: &str = "models_cache.json";
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 enum MainView {
     Chat,
     Settings,
-    /// A view contributed by an extension (registration table in `ext`).
+    /// A view contributed by a Native UI extension (registration table in `ext`).
     Extension(ext::ExtViewId),
+    /// A declarative view contributed by a Sandboxed (WASM) extension.
+    WasmExtension {
+        extension_id: String,
+        view_id: String,
+    },
 }
 
 /// A page of the settings screen.
@@ -721,12 +747,16 @@ impl SettingsSection {
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone)]
 enum RightTab {
     Files,
     Git,
     Tools,
     Logs,
+    Extension {
+        extension_id: String,
+        panel_id: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -983,6 +1013,8 @@ pub struct SameAppView {
     skills_ui: skills::SkillsUiState,
     // Extensions Manager
     extensions_ui: extensions::ExtensionsUiState,
+    // Sandboxed (WASM) Extension Runtime & Declarative UI
+    wasm_ui: ext::wasm_ui::WasmUiState,
     // MCP Gateway Manager
     mcp_ui: mcp::McpUiState,
     // Project / Personal Memory Manager
@@ -1078,6 +1110,7 @@ impl Drop for SameAppView {
     fn drop(&mut self) {
         self.clear_attachments();
         self.selected_prompt_skills.clear();
+        self.wasm_ui.manager.stop_all();
         // The view drops on the UI thread when its window closes, before (or
         // without) `on_app_quit`. If `on_app_quit` already started stopping
         // agents, wait for that run instead of starting a second one (which
@@ -1130,6 +1163,7 @@ async fn stop_agents(mgr: AgentManager, running: Vec<String>, timeout: std::time
     mgr.kill_all_now();
 }
 
+#[cfg(test)]
 fn load_prompt_quest(
     storage: &Storage,
     session: &Session,
@@ -1159,7 +1193,6 @@ impl SameAppView {
         // No agent process survives a restart: sessions persisted as running
         // would otherwise show a Stop button that can never do anything.
         let _ = storage.reset_active_sessions();
-        let startup_recovery = storage.recover_interrupted_runs_detailed().ok();
 
         apply_gpui_theme(&config, Some(window), cx);
         // Installed font families, for the font pickers in Settings.
@@ -1169,13 +1202,33 @@ impl SameAppView {
 
         let rt = Arc::new(app_runtime::AppRuntime::new()?);
         let events = EventBus::new(1024);
+        let wasm_manager =
+            same_ext_wasm::WasmExtensionManager::new(Arc::clone(&storage), events.clone())?;
+        let mut native_tools = same_ext_quest::mcp::native_tools();
+        native_tools.register_dynamic(same_ext_wasm::WasmMcpBridge::with_manager(
+            wasm_manager.clone(),
+        ));
         let agent_manager = AgentManager::with_native_tools(
             events.clone(),
             rt.handle().clone(),
-            same_ext_quest::mcp::native_tools(),
+            native_tools,
         );
 
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+
+        // Forward WasmHostEvent -> UI async channel
+        if let Some(host_rx) = wasm_manager.take_host_event_receiver() {
+            let ui_tx = ui_tx.clone();
+            std::thread::Builder::new()
+                .name("same-wasm-host-events".to_string())
+                .spawn(move || {
+                    while let Ok(ev) = host_rx.recv() {
+                        if ui_tx.send(UiAsyncMsg::WasmHost(ev)).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+        }
 
         // Forward EventBus -> UI async channel
         {
@@ -1274,19 +1327,6 @@ impl SameAppView {
         let scratch_dir = paths.data_dir.join("scratch");
         std::fs::create_dir_all(&scratch_dir)?;
         let scratch = storage.ensure_scratch_project(&workspace.id, &scratch_dir)?;
-        // Copies left by a promotion that SAME quit during belong to no
-        // Quest: reclaim the space (only day-old ones, never a live copy).
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let abandoned = same_ext_quest::scratch::abandoned_promotion_dirs(&scratch_dir, now_secs);
-        if !abandoned.is_empty() {
-            std::thread::spawn(move || {
-                for dir in abandoned {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-            });
-        }
         let mut projects = storage.list_projects(&workspace.id)?;
 
         // Without an explicit folder (`same <dir>`), start in the most recent
@@ -1502,6 +1542,15 @@ impl SameAppView {
         ));
 
         let extensions_ui = extensions::ExtensionsUiState::new(&storage);
+        let extensions_root = paths.data_dir.join("extensions");
+        let wasm_ui = ext::wasm_ui::WasmUiState::new(
+            Arc::clone(&storage),
+            events.clone(),
+            extensions_root,
+            wasm_manager.clone(),
+            window,
+            cx,
+        );
         let provider_version_cache = paths.data_dir.join("provider_version_cache.json");
         let initial_submit_key = config.submit_key;
         let left_sidebar_width = responsive::resolve_left_sidebar_width(config.left_sidebar_width);
@@ -1666,6 +1715,7 @@ impl SameAppView {
             font_search,
             skills_ui,
             extensions_ui,
+            wasm_ui,
             mcp_ui,
             memory_ui,
             quest_ui: ext::quest::chat_strip::QuestUiState::new(window, cx),
@@ -1696,7 +1746,20 @@ impl SameAppView {
         };
         app.agent_manager
             .set_max_concurrent_sessions(app.config.max_concurrent_sessions());
-        app.apply_startup_recovery_report(startup_recovery);
+        for ext in ext::NATIVE_UI_EXTENSIONS {
+            ext.on_startup(&mut app);
+        }
+        app.sync_wasm_active_context();
+        {
+            let wm = wasm_manager.clone();
+            let ui_tx_boot = app.ui_tx.clone();
+            app.rt.spawn_blocking(move || {
+                wm.start_all_enabled();
+                let _ = ui_tx_boot.send(UiAsyncMsg::WasmHost(
+                    same_ext_wasm::WasmHostEvent::InboxChanged,
+                ));
+            });
+        }
 
         if app.config.migrated_auto_approve {
             // Saved without the old key from now on.
@@ -1809,80 +1872,9 @@ impl SameAppView {
             window,
             cx,
         );
-        set_input(
-            &self.new_quest_title,
-            t(lang, "クエスト名", "Quest title"),
-            window,
-            cx,
-        );
-        set_input(
-            &self.new_quest_goal,
-            t(
-                lang,
-                "ゴール (省略可・プロンプトに付与)",
-                "Goal (optional, sent with prompts)",
-            ),
-            window,
-            cx,
-        );
-        set_input(
-            &self.quest_ui.question_answer_input,
-            t(
-                lang,
-                "回答を入力（Enter で送信）…",
-                "Type your answer (Enter to send)…",
-            ),
-            window,
-            cx,
-        );
-        let board = &self.quest_board_ui;
-        for (input, text) in [
-            (
-                &board.question_answer_input,
-                t(
-                    lang,
-                    "回答を入力（Enter で送信）…",
-                    "Type your answer (Enter to send)…",
-                ),
-            ),
-            (
-                &board.instruction_input,
-                t(lang, "追加指示を入力…", "Type additional instruction…"),
-            ),
-            (
-                &board.member_model_input,
-                t(lang, "モデル名 (空で既定)", "Model (empty = default)"),
-            ),
-            (
-                &board.clear_summary_input,
-                t(
-                    lang,
-                    "最終完了サマリーを入力・編集…",
-                    "Edit final completion summary…",
-                ),
-            ),
-            (
-                &board.inherit_title_input,
-                t(lang, "新しいクエスト名", "New Quest title"),
-            ),
-            (
-                &board.inherit_request_input,
-                t(
-                    lang,
-                    "今回の目的・初期依頼（任意）",
-                    "New goal or initial request (optional)",
-                ),
-            ),
-        ] {
-            set_input(input, text, window, cx);
+        for ext in ext::NATIVE_UI_EXTENSIONS {
+            ext.on_language_changed(self, window, cx);
         }
-        self.quest_board_ui.leader_chat_input.update(cx, |s, cx| {
-            s.set_placeholder(
-                t(lang, "Party Leader へメッセージ…", "Message Party Leader…"),
-                window,
-                cx,
-            )
-        });
         set_input(&self.edit_provider_cmd, "e.g. opencode", window, cx);
         set_input(&self.edit_provider_args, "e.g. acp", window, cx);
         set_input(
@@ -2456,6 +2448,7 @@ impl SameAppView {
             self.reload_workspace_files(cx);
         }
         self.refresh_active_quest_state_for_selection();
+        self.sync_wasm_active_context();
         self.prompt_input.update(cx, |s, cx| s.focus(window, cx));
     }
 
@@ -2471,11 +2464,15 @@ impl SameAppView {
             );
             return;
         };
+        let default_group_id = self
+            .enabled_ui_extensions()
+            .into_iter()
+            .find_map(|ext| ext.new_session_group_id(self));
         // Reuse the current session if it is still untouched.
         if let Some(cur) = self.current_session() {
             if cur.title == DEFAULT_SESSION_TITLE
                 && self.messages.is_empty()
-                && cur.group_id.as_deref() == self.selected_quest_filter.as_deref()
+                && cur.group_id.as_deref() == default_group_id.as_deref()
             {
                 self.active_view = MainView::Chat;
                 self.prompt_input.update(cx, |s, cx| s.focus(window, cx));
@@ -2490,7 +2487,7 @@ impl SameAppView {
             .unwrap_or_else(|| (self.config.default_provider_id.clone(), None, None));
         match self.storage.create_session(
             &pid,
-            self.selected_quest_filter.as_deref(),
+            default_group_id.as_deref(),
             DEFAULT_SESSION_TITLE,
             &provider_id,
             model.as_deref(),
@@ -3131,13 +3128,15 @@ impl SameAppView {
     }
 
     fn start_rename(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = self.sessions.iter().find(|s| s.id == session_id) else {
+        let Some(s) = self.sessions.iter().find(|s| s.id == session_id).cloned() else {
             return;
         };
-        let title = self.session_title(s);
+        let title = self.session_title(&s);
         // The rename box lives in the sidebar row; make sure it is listed.
-        if self.selected_quest_filter.is_some() && s.group_id != self.selected_quest_filter {
-            self.selected_quest_filter = None;
+        for ext in self.enabled_ui_extensions() {
+            if !ext.session_visible(self, &s) {
+                ext.on_project_selected(self);
+            }
         }
         self.renaming_session_id = Some(session_id.to_string());
         self.rename_input.update(cx, |i, cx| {
@@ -3187,18 +3186,11 @@ impl SameAppView {
     }
 
     fn delete_session(&mut self, sid: String, window: &mut Window, cx: &mut Context<Self>) {
-        // Its folder is being copied into a new Quest; deleting it now would
-        // remove the files mid-copy.
-        if self.quest_ui.promoting_session_ids.contains(&sid) {
-            self.note(
-                NoteKind::Info,
-                t(
-                    self.config.language,
-                    "クエストへのファイルのコピー中は削除できません。完了後にもう一度お試しください",
-                    "Cannot delete while its files are being copied to the Quest. Try again when it is done",
-                ),
-            );
-            return;
+        for ext in ext::NATIVE_UI_EXTENSIONS {
+            if let Err(msg) = ext.can_delete_session(self, &sid) {
+                self.note(NoteKind::Info, msg);
+                return;
+            }
         }
         if self.is_session_running(&sid) {
             self.cancel_pending_prompt_start(&sid);
@@ -3277,8 +3269,13 @@ impl SameAppView {
         if let Some(old_sid) = self.selected_session_id.clone() {
             self.save_session_ui_state(&old_sid, cx);
         }
-        self.selected_project_id = Some(pid);
-        self.selected_quest_filter = None;
+        self.selected_project_id = Some(pid.clone());
+        for ext in ext::NATIVE_UI_EXTENSIONS {
+            ext.on_project_selected(self);
+        }
+        self.wasm_ui
+            .manager
+            .dispatch_public_event(&same_core::EventGateway::project_switched_event(&pid));
         self.selected_session_id = target_session_id;
         self.pending_provider_switch = None;
         self.pending_worktree_confirm = None;
@@ -3304,6 +3301,7 @@ impl SameAppView {
         self.refresh_provider_checks();
         self.invalidate_token_stats();
         self.on_provider_context_changed();
+        self.sync_wasm_active_context();
     }
 
     fn create_project_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3843,6 +3841,7 @@ impl SameAppView {
         self.refresh_provider_checks();
         self.invalidate_token_stats();
         self.on_provider_context_changed();
+        self.sync_wasm_active_context();
     }
 
     fn test_provider_connection(&self, provider: ProviderConfig, scope: ProviderEnvScope) {
@@ -4329,6 +4328,45 @@ impl SameAppView {
             UiAsyncMsg::OpenFileLoaded(load) => {
                 return (self.on_file_loaded(load), false);
             }
+            UiAsyncMsg::WasmHost(ev) => {
+                self.handle_wasm_host_event(ev, cx);
+                return (true, false);
+            }
+            UiAsyncMsg::WasmSurfaceLoaded {
+                extension_id,
+                surface_kind,
+                surface_id,
+                result,
+            } => {
+                self.apply_wasm_surface_loaded(extension_id, surface_kind, surface_id, result);
+                return (true, false);
+            }
+            UiAsyncMsg::WasmActionCompleted {
+                extension_id,
+                surface_kind,
+                surface_id,
+                result,
+            } => {
+                self.apply_wasm_action_completed(
+                    extension_id,
+                    surface_kind,
+                    surface_id,
+                    result,
+                    cx,
+                );
+                return (true, false);
+            }
+            UiAsyncMsg::WasmInstallCompleted { result } => {
+                self.apply_wasm_install_completed(result);
+                return (true, false);
+            }
+            UiAsyncMsg::WasmUpdateCompleted {
+                extension_id,
+                result,
+            } => {
+                self.apply_wasm_update_completed(extension_id, result);
+                return (true, false);
+            }
             UiAsyncMsg::UpdateChecked { result, manual } => {
                 let lang = self.config.language;
                 match result {
@@ -4659,6 +4697,9 @@ impl SameAppView {
 
     /// Returns `(needs_notify, live_markdown_dirty)`.
     fn handle_same_event(&mut self, ev: SameEvent, cx: &mut Context<Self>) -> (bool, bool) {
+        if let Some(pub_ev) = same_core::EventGateway::sanitize_same_event(&ev) {
+            self.wasm_ui.manager.dispatch_public_event(&pub_ev);
+        }
         match ev {
             SameEvent::SessionStarted { session_id, .. } => {
                 self.live_drafts.entry(session_id.clone()).or_default();
@@ -5157,6 +5198,16 @@ impl SameAppView {
                 self.refresh_memory_state(cx);
             }
             SameEvent::ExtensionStateChanged { .. } => {
+                self.refresh_extensions_state_async();
+            }
+            SameEvent::ExtensionFaulted {
+                extension_id,
+                reason,
+            } => {
+                self.note(
+                    NoteKind::Error,
+                    format!("Extension {extension_id} faulted: {reason}"),
+                );
                 self.refresh_extensions_state_async();
             }
         }
@@ -6274,6 +6325,7 @@ impl SameAppView {
         self.config.language = lang;
         self.save_config();
         self.apply_placeholders(window, cx);
+        self.sync_wasm_active_context();
         self.feed.remeasure();
     }
 
@@ -6283,6 +6335,7 @@ impl SameAppView {
         }
         self.config.theme = mode;
         apply_gpui_theme(&self.config, Some(window), cx);
+        self.sync_wasm_active_context();
         self.save_config();
     }
 
@@ -6748,10 +6801,47 @@ impl SameAppView {
                 el.child(sec)
             })
             .child(self.render_projects_section(cx))
-            .when(self.is_quest_enabled(), |el| {
-                el.child(div().h(px(1.0)).bg(theme.border))
-                    .child(self.render_quests_section(cx))
-            })
+            .children(
+                self.enabled_ui_extensions()
+                    .into_iter()
+                    .flat_map(|ext| ext.sidebar_sections(self, false, cx))
+                    .flat_map(|sec| [div().h(px(1.0)).bg(theme.border).into_any_element(), sec]),
+            )
+            .children(
+                self.active_wasm_ui_manifests()
+                    .into_iter()
+                    .flat_map(|m| {
+                        let ext_id = m.id.as_str().to_string();
+                        m.contributions
+                            .sidebar
+                            .iter()
+                            .map(move |sb| (ext_id.clone(), sb.clone()))
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .flat_map(|(ext_id, sb)| {
+                        let title = match lang {
+                            Language::Ja => sb.label.ja.clone(),
+                            Language::En => sb.label.en.clone(),
+                        };
+                        let body = self.render_wasm_surface_body(&ext_id, "sidebar", &sb.id, cx);
+                        [
+                            div().h(px(1.0)).bg(theme.border).into_any_element(),
+                            div()
+                                .v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted_foreground)
+                                        .child(title),
+                                )
+                                .child(body)
+                                .into_any_element(),
+                        ]
+                    }),
+            )
             .child(div().h(px(1.0)).bg(theme.border))
             .child(self.render_sessions_section(cx))
             .child(div().h(px(1.0)).bg(theme.border))
@@ -7013,13 +7103,8 @@ impl SameAppView {
                                 move |this, window, cx| {
                                     let _ = this.storage.delete_project(&pid_del);
                                     this.projects.retain(|p| p.id != pid_del);
-                                    this.quest_digests.retain(|_, d| d.project_id != pid_del);
-                                    if this.quest_board_ui.viewing_project_id.as_deref()
-                                        == Some(pid_del.as_str())
-                                    {
-                                        this.quest_board_ui.viewing_project_id = None;
-                                        this.quest_board_ui.selected_quest_id = None;
-                                        this.quest_board_ui.quests.clear();
+                                    for ext in ext::NATIVE_UI_EXTENSIONS {
+                                        ext.on_project_deleted(this, &pid_del);
                                     }
                                     if this.selected_project_id.as_deref() == Some(pid_del.as_str())
                                     {
@@ -7049,145 +7134,14 @@ impl SameAppView {
             )
     }
 
-    fn render_quests_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let lang = self.config.language;
-        div()
-            .v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(section_label(t(lang, "クエスト", "QUESTS"), &theme))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_0p5()
-                            .child(
-                                Button::new("btn-open-quest-board")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(t(lang, "クエストボードを開く", "Open Quest Board"))
-                                    .label(t(lang, "ボード", "Board"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let qid =
-                                            this.selected_quest_filter.clone().or_else(|| {
-                                                this.current_session()
-                                                    .and_then(|s| s.group_id.clone())
-                                            });
-                                        this.open_quest_board(qid, None);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-new-quest")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(t(lang, "クエストを作成", "New quest"))
-                                    .label("+")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_new_quest_form = !this.show_new_quest_form;
-                                        if this.show_new_quest_form {
-                                            this.new_quest_title
-                                                .update(cx, |i, cx| i.focus(window, cx));
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .when(self.show_new_quest_form, |el| {
-                el.child(
-                    div()
-                        .v_flex()
-                        .gap_1()
-                        .p_2()
-                        .rounded(px(6.0))
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(Input::new(&self.new_quest_title).xsmall())
-                        .child(Input::new(&self.new_quest_goal).xsmall())
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_1()
-                                .justify_end()
-                                .child(
-                                    Button::new("cancel-new-quest")
-                                        .xsmall()
-                                        .ghost()
-                                        .label(t(lang, "キャンセル", "Cancel"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_new_quest_form = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("confirm-new-quest")
-                                        .xsmall()
-                                        .primary()
-                                        .label(t(lang, "作成", "Create"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.create_quest_from_form(window, cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("quests-scroll")
-                    .v_flex()
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .child(
-                        list_row("quest-all", self.selected_quest_filter.is_none(), &theme)
-                            .child(div().text_xs().child("☰"))
-                            .child(div().flex_1().truncate().child(t(
-                                lang,
-                                "すべてのセッション",
-                                "All sessions",
-                            )))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.sessions.len().to_string()),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_quest_filter = None;
-                                this.active_view = MainView::Chat;
-                                cx.notify();
-                            })),
-                    )
-                    .children(self.render_grouped_quest_rows(
-                        ext::quest::nav::QuestRowSurface::Sidebar,
-                        &self.project_digests(self.selected_project_id.as_deref()),
-                        self.selected_quest_filter.as_deref(),
-                        false,
-                        cx,
-                    )),
-            )
-    }
-
     fn render_sessions_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
+        let enabled_exts = self.enabled_ui_extensions();
         let visible: Vec<&Session> = self
             .sessions
             .iter()
-            .filter(|s| {
-                !self.is_quest_enabled()
-                    || self
-                        .selected_quest_filter
-                        .as_deref()
-                        .is_none_or(|qf| s.group_id.as_deref() == Some(qf))
-            })
+            .filter(|s| enabled_exts.iter().all(|ext| ext.session_visible(self, s)))
             .collect();
 
         div()
@@ -10035,7 +9989,12 @@ impl SameAppView {
         let lang = self.config.language;
         let sid_title = session.id.clone();
         // Auxiliary header actions in priority order; those that do not fit fold into ⋯.
-        let can_promote = self.is_quest_enabled() && session.group_id.is_none();
+        let promote_ext = self
+            .enabled_ui_extensions()
+            .into_iter()
+            .find(|ext| ext.can_promote_session(self, session));
+        let promote_copy = promote_ext.and_then(|ext| ext.promote_session_action_label(lang));
+        let can_promote = promote_ext.is_some() && promote_copy.is_some();
         let can_extract =
             !self.messages.is_empty() && self.is_project_memory_enabled(&session.project_id);
         let aux_count = usize::from(can_promote) + usize::from(can_extract);
@@ -10057,17 +10016,19 @@ impl SameAppView {
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     if fold_promote {
-                        let v = view.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(t(lang, "クエスト化", "Create Quest"))
-                                .disabled(running)
-                                .on_click(move |_, window, cx| {
-                                    let _ = v.update(cx, |this, cx| {
-                                        this.promote_current_session_to_quest(window, cx);
-                                        cx.notify();
-                                    });
-                                }),
-                        );
+                        if let (Some(ext), Some((label, _))) = (promote_ext, promote_copy) {
+                            let v = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .disabled(running)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = v.update(cx, |this, cx| {
+                                            ext.on_promote_session(this, window, cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
                     }
                     if fold_extract {
                         let v = view.clone();
@@ -10129,23 +10090,25 @@ impl SameAppView {
                             .gap_1()
                             .flex_shrink_0()
                             .when(promote_inline, |el| {
-                                el.child(
-                                    Button::new("session-promote-quest-btn")
-                                        .xsmall()
-                                        .ghost()
-                                        .disabled(running)
-                                        .icon(Icon::new(gpui_kit_assets::IconName::Target))
-                                        .label(t(lang, "クエスト化", "Create Quest"))
-                                        .tooltip(t(
-                                            lang,
-                                            "このセッションの文脈を引き継いで新しいクエストと Party Leader セッションを作成します",
-                                            "Promote this conversation into a new Quest with a dedicated Party Leader session",
-                                        ))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.promote_current_session_to_quest(window, cx);
-                                            cx.notify();
-                                        })),
-                                )
+                                if let (Some(ext), Some((label, tip))) =
+                                    (promote_ext, promote_copy)
+                                {
+                                    el.child(
+                                        Button::new("session-promote-quest-btn")
+                                            .xsmall()
+                                            .ghost()
+                                            .disabled(running)
+                                            .icon(Icon::new(gpui_kit_assets::IconName::Target))
+                                            .label(label)
+                                            .tooltip(tip)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                ext.on_promote_session(this, window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                } else {
+                                    el
+                                }
                             })
                             .when(
                                 extract_inline,
@@ -10997,7 +10960,16 @@ impl SameAppView {
 
         let running = self.is_session_running(&session.id);
 
-        let quest_panel = self.render_quest_panel(&session, running, cx);
+        let ext_top_banners: Vec<AnyElement> = self
+            .enabled_ui_extensions()
+            .into_iter()
+            .filter_map(|ext| ext.chat_top_banner(self, &session, running, cx))
+            .collect();
+        let disabled_ext_banners: Vec<AnyElement> = ext::NATIVE_UI_EXTENSIONS
+            .iter()
+            .filter(|ext| !self.is_extension_enabled_cached(ext.extension_id()))
+            .filter_map(|ext| ext.disabled_session_banner(self, &session, cx))
+            .collect();
 
         let slash_cmds = if self.prompt_is_command {
             self.agent_slash_commands(&session)
@@ -11096,12 +11068,8 @@ impl SameAppView {
                         ),
                 )
             })
-            // Quest Overview, Structured Questions & Plan Approval panel (or Fail-Closed Read Only banner when disabled)
-            .when_some(quest_panel, |el, panel| el.child(panel))
-            .when_some(
-                self.render_disabled_quest_session_banner(&session, cx),
-                |el, banner| el.child(banner),
-            )
+            .children(ext_top_banners)
+            .children(disabled_ext_banners)
             // Message feed (virtualized)
             .child({
                 let (tail_min_height, _) = self.sync_turn_anchor_tail_height();
@@ -11672,20 +11640,29 @@ impl SameAppView {
         if self.right_split {
             if top {
                 if self.right_bottom_tab == target {
-                    self.right_bottom_tab = self.right_tab;
+                    self.right_bottom_tab = self.right_tab.clone();
                 }
-                self.right_tab = target;
+                self.right_tab = target.clone();
             } else {
                 if self.right_tab == target {
-                    self.right_tab = self.right_bottom_tab;
+                    self.right_tab = self.right_bottom_tab.clone();
                 }
-                self.right_bottom_tab = target;
+                self.right_bottom_tab = target.clone();
             }
         } else {
-            self.right_tab = target;
+            self.right_tab = target.clone();
         }
-        if target == RightTab::Git {
-            self.reload_git_and_worktrees_async(true);
+        match target {
+            RightTab::Git => {
+                self.reload_git_and_worktrees_async(true);
+            }
+            RightTab::Extension {
+                extension_id,
+                panel_id,
+            } => {
+                self.request_wasm_surface(&extension_id, "panel", &panel_id);
+            }
+            _ => {}
         }
     }
 
@@ -11943,19 +11920,31 @@ impl SameAppView {
     fn render_right_tab_bar(
         &self,
         top: bool,
-        active_tab: RightTab,
+        active_tab: &RightTab,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.config.language;
         let prefix = if top { "top" } else { "bottom" };
         let tool_count = self.session_tool_call_count();
-        let tab = |suffix: &'static str, label: String, active: bool| {
+        let tab = |suffix: &str, label: String, active: bool| {
             Button::new(SharedString::from(format!("tab-{prefix}-{suffix}")))
                 .xsmall()
                 .when(active, |b| b.primary())
                 .when(!active, |b| b.ghost())
                 .label(label)
         };
+
+        let wasm_panels: Vec<(String, same_ext_api::PanelContribution)> = self
+            .active_wasm_ui_manifests()
+            .into_iter()
+            .flat_map(|m| {
+                let ext_id = m.id.as_str().to_string();
+                m.contributions
+                    .panels
+                    .iter()
+                    .map(move |p| (ext_id.clone(), p.clone()))
+            })
+            .collect();
 
         div()
             .h_flex()
@@ -11971,7 +11960,7 @@ impl SameAppView {
                         tab(
                             "files",
                             t(lang, "ファイル", "Files").into(),
-                            active_tab == RightTab::Files,
+                            *active_tab == RightTab::Files,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_right_tab(top, RightTab::Files, cx);
@@ -11993,7 +11982,7 @@ impl SameAppView {
                                 } else {
                                     "Git".to_string()
                                 },
-                                active_tab == RightTab::Git,
+                                *active_tab == RightTab::Git,
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
@@ -12014,7 +12003,7 @@ impl SameAppView {
                             } else {
                                 t(lang, "ツール", "Tools").into()
                             },
-                            active_tab == RightTab::Tools,
+                            *active_tab == RightTab::Tools,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_right_tab(top, RightTab::Tools, cx);
@@ -12025,13 +12014,31 @@ impl SameAppView {
                         tab(
                             "logs",
                             t(lang, "ログ", "Logs").into(),
-                            active_tab == RightTab::Logs,
+                            *active_tab == RightTab::Logs,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_right_tab(top, RightTab::Logs, cx);
                             cx.notify();
                         })),
-                    ),
+                    )
+                    .children(wasm_panels.into_iter().map(|(ext_id, panel)| {
+                        let target = RightTab::Extension {
+                            extension_id: ext_id.clone(),
+                            panel_id: panel.id.clone(),
+                        };
+                        let label = match lang {
+                            Language::Ja => panel.label.ja.clone(),
+                            Language::En => panel.label.en.clone(),
+                        };
+                        let suffix = format!("ext-{ext_id}-{}", panel.id);
+                        let is_active = *active_tab == target;
+                        tab(&suffix, label, is_active).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.select_right_tab(top, target.clone(), cx);
+                                cx.notify();
+                            },
+                        ))
+                    })),
             )
             .child(if top {
                 div()
@@ -12081,12 +12088,25 @@ impl SameAppView {
             .into_any_element()
     }
 
-    fn render_right_tab_content(&self, tab: RightTab, cx: &mut Context<Self>) -> AnyElement {
+    fn render_right_tab_content(&self, tab: &RightTab, cx: &mut Context<Self>) -> AnyElement {
         match tab {
             RightTab::Files => self.render_files_tab(cx).into_any_element(),
             RightTab::Git => self.render_git_tab(cx).into_any_element(),
             RightTab::Tools => self.render_tools_tab(cx).into_any_element(),
             RightTab::Logs => self.render_logs_tab(cx).into_any_element(),
+            RightTab::Extension {
+                extension_id,
+                panel_id,
+            } => div()
+                .id(SharedString::from(format!(
+                    "right-wasm-panel-{extension_id}-{panel_id}"
+                )))
+                .v_flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(self.render_wasm_surface_body(extension_id, "panel", panel_id, cx))
+                .into_any_element(),
         }
     }
 
@@ -12312,8 +12332,8 @@ impl SameAppView {
                     .flex_1()
                     .min_h_0()
                     .gap_2()
-                    .child(self.render_right_tab_bar(true, self.right_tab, cx))
-                    .child(self.render_right_tab_content(self.right_tab, cx)),
+                    .child(self.render_right_tab_bar(true, &self.right_tab, cx))
+                    .child(self.render_right_tab_content(&self.right_tab, cx)),
             )
             .when(self.right_split, |el| {
                 el.child(div().h(px(1.0)).bg(theme.border)).child(
@@ -12322,8 +12342,8 @@ impl SameAppView {
                         .flex_1()
                         .min_h_0()
                         .gap_2()
-                        .child(self.render_right_tab_bar(false, self.right_bottom_tab, cx))
-                        .child(self.render_right_tab_content(self.right_bottom_tab, cx)),
+                        .child(self.render_right_tab_bar(false, &self.right_bottom_tab, cx))
+                        .child(self.render_right_tab_content(&self.right_bottom_tab, cx)),
                 )
             })
     }
@@ -12946,18 +12966,43 @@ impl SameAppView {
         // Breadcrumb: the current project (the session title is already the
         // chat header), or the current settings page.
         let mut crumbs: Vec<String> = Vec::new();
-        match self.active_view {
+        match &self.active_view {
             MainView::Chat => {
                 if let Some(p) = self.current_project() {
                     crumbs.push(self.project_label(p));
                 }
             }
             MainView::Extension(view) => {
+                let view = *view;
                 if let Some((ext, view)) = self
                     .active_extension_view()
                     .filter(|(_, active)| *active == view)
                 {
                     crumbs.extend(ext.view_breadcrumbs(self, view, lang));
+                }
+            }
+            MainView::WasmExtension {
+                extension_id,
+                view_id,
+            } => {
+                if let Some((_, m)) = self
+                    .wasm_ui
+                    .installed
+                    .iter()
+                    .find(|(r, _)| r.id == *extension_id)
+                {
+                    crumbs.push(match lang {
+                        Language::Ja => m.name.ja.clone(),
+                        Language::En => m.name.en.clone(),
+                    });
+                    if let Some(v) = m.contributions.views.iter().find(|v| v.id == *view_id) {
+                        crumbs.push(match lang {
+                            Language::Ja => v.label.ja.clone(),
+                            Language::En => v.label.en.clone(),
+                        });
+                    }
+                } else {
+                    crumbs.push(extension_id.clone());
                 }
             }
             MainView::Settings => {
@@ -13068,10 +13113,15 @@ impl SameAppView {
                         })
                     })
                     .child(self.render_inbox_indicator(inbox_items, cx))
-                    .when(self.is_quest_enabled(), |el| {
-                        el.child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(theme.border))
-                            .child(self.render_view_segment(&theme, cx))
-                    })
+                    .when(
+                        self.enabled_ui_extensions()
+                            .iter()
+                            .any(|ext| !ext.view_segments().is_empty()),
+                        |el| {
+                            el.child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(theme.border))
+                                .child(self.render_view_segment(&theme, cx))
+                        },
+                    )
                     .when(self.active_view == MainView::Chat, |el| {
                         el.child(
                             title_icon_button(
@@ -13146,11 +13196,9 @@ impl Render for SameAppView {
         // Side panes that would float over (and hide) the content collapse once when the
         // window gets narrow; explicit opens afterwards still show them as drawers.
         // Skip auto-collapsing mid-drag so resizing a sidebar never closes the opposite pane.
-        let board_overlay = self.board_right_pane_layout().1;
-        if self.active_sidebar_resize.is_none() && board_overlay && !self.board_pane_was_overlay {
-            self.quest_board_ui.right_pane_open = false;
+        for ext in ext::NATIVE_UI_EXTENSIONS {
+            ext.on_render_viewport(self);
         }
-        self.board_pane_was_overlay = board_overlay;
         let chat_overlay = self.chat_right_panel_layout().1;
         if self.active_sidebar_resize.is_none() && chat_overlay && !self.chat_panel_was_overlay {
             self.show_right_panel = false;
@@ -13160,6 +13208,8 @@ impl Render for SameAppView {
         self.apply_pending_skill_draft(window, cx);
         self.apply_pending_skill_editor_content(window, cx);
         self.ensure_input_fields(window, cx);
+        self.ensure_wasm_input_fields(window, cx);
+        self.ensure_active_wasm_surfaces_requested();
         if std::mem::take(&mut self.focus_settings_root) && self.active_view == MainView::Settings {
             self.commit_rename(cx);
             if !self.settings_nav_focus.contains_focused(window, cx) {
@@ -13175,8 +13225,12 @@ impl Render for SameAppView {
         // Take keyboard answers on a new card, unless the user is typing or a modal overlay is open.
         let overlay_open = self.global_inbox.open
             || self.command_palette.open
-            || self.pending_quest_delete.is_some()
-            || self.extensions_ui.pending_disable_id.is_some();
+            || ext::NATIVE_UI_EXTENSIONS
+                .iter()
+                .any(|ext| ext.has_blocking_overlay(self))
+            || self.extensions_ui.pending_disable_id.is_some()
+            || self.wasm_ui.pending_permission_enable_id.is_some()
+            || self.wasm_ui.pending_uninstall_id.is_some();
         if !overlay_open
             && self.active_view == MainView::Chat
             && std::mem::take(&mut self.focus_approval)
@@ -13311,10 +13365,21 @@ impl Render for SameAppView {
                         this.close_global_inbox(window, cx);
                         cx.notify();
                     } else if this.extensions_ui.pending_disable_id.is_some() {
-                        this.cancel_disable_extension();
+                        this.cancel_disable_extension(cx);
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
-                    } else if this.pending_quest_delete.take().is_some() {
+                    } else if this.wasm_ui.pending_permission_enable_id.is_some() {
+                        this.cancel_permission_enable(cx);
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    } else if this.wasm_ui.pending_uninstall_id.is_some() {
+                        this.cancel_uninstall_wasm_extension(cx);
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    } else if ext::NATIVE_UI_EXTENSIONS
+                        .iter()
+                        .any(|ext| ext.dismiss_overlay(this))
+                    {
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     } else if this.show_skill_picker {
@@ -13326,13 +13391,17 @@ impl Render for SameAppView {
                     {
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
-                    } else if this.dismiss_quest_inline_editors() {
-                        // Esc cancels a free-text Quest answer or a pending
-                        // destructive-action confirmation before anything else.
+                    } else if ext::NATIVE_UI_EXTENSIONS
+                        .iter()
+                        .any(|ext| ext.dismiss_inline_editors(this))
+                    {
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     } else if let Some((ext, view)) = this.active_extension_view() {
                         ext.on_view_escape(this, view, window, cx);
+                        cx.notify();
+                    } else if matches!(this.active_view, MainView::WasmExtension { .. }) {
+                        this.close_main_view(window, cx);
                         cx.notify();
                     } else if this.active_view == MainView::Chat
                         && this.show_right_panel
@@ -13395,13 +13464,17 @@ impl Render for SameAppView {
                     .when(self.active_view == MainView::Chat, |el| {
                         el.child(self.render_sidebar(cx))
                     })
-                    .child(match self.active_view {
+                    .child(match &self.active_view {
                         MainView::Chat => self.render_chat_view(cx).into_any_element(),
                         MainView::Extension(_) => match self.active_extension_view() {
                             Some((ext, view)) => ext.render_view(self, view, cx),
                             // Disabled while shown: fall back to Chat (Phase 1 behaviour).
                             None => self.render_chat_view(cx).into_any_element(),
                         },
+                        MainView::WasmExtension {
+                            extension_id,
+                            view_id,
+                        } => self.render_wasm_main_view(extension_id, view_id, cx),
                         MainView::Settings => self.render_settings_view(cx).into_any_element(),
                     })
                     .when(
@@ -13432,7 +13505,17 @@ impl Render for SameAppView {
             .when_some(self.render_extension_disable_dialog(cx), |el, d| {
                 el.child(d)
             })
-            .when_some(self.render_quest_delete_dialog(cx), |el, d| el.child(d))
+            .when_some(self.render_extension_permission_dialog(cx), |el, d| {
+                el.child(d)
+            })
+            .when_some(self.render_extension_uninstall_dialog(cx), |el, d| {
+                el.child(d)
+            })
+            .children(
+                ext::NATIVE_UI_EXTENSIONS
+                    .iter()
+                    .flat_map(|ext| ext.render_overlays(self, cx)),
+            )
             .when_some(self.render_inbox_panel(&inbox_items, cx), |el, p| {
                 el.child(p)
             })

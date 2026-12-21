@@ -366,10 +366,11 @@ impl ServerHandler for McpGatewayServer {
     ) -> Result<ListToolsResult, McpError> {
         let needs_initial = !self.inner.discovered_once.load(Ordering::Acquire)
             && (!self.inner.pool.server_entries().is_empty()
-                || self
-                    .inner
-                    .tools
-                    .has_any_tools(&self.inner.native, self.inner.read_only));
+                || self.inner.tools.has_any_tools_with_storage(
+                    &self.inner.native,
+                    self.inner.read_only,
+                    self.inner.storage.as_deref(),
+                ));
         let should_retry_failed = {
             let failed = self.inner.failed_servers.read().await;
             failed
@@ -385,6 +386,16 @@ impl ServerHandler for McpGatewayServer {
         for id in self.inner.tools.extension_ids() {
             if !self.is_extension_live_enabled(id).await {
                 all_tools.retain(|tool| self.inner.tools.extension_for(&tool.name) != Some(id));
+            }
+        }
+        // Append live dynamic tools from enabled sandboxed extensions.
+        let dynamic_tools = self
+            .inner
+            .tools
+            .list_dynamic_tools(self.inner.read_only, self.inner.storage.as_deref());
+        for tool in dynamic_tools {
+            if !all_tools.iter().any(|existing| existing.name == tool.name) {
+                all_tools.push(tool);
             }
         }
 
@@ -432,7 +443,11 @@ impl ServerHandler for McpGatewayServer {
     ) -> Result<CallToolResponse, McpError> {
         let exposed_name = request.name.to_string();
 
-        if self.inner.tools.contains(&exposed_name) {
+        if self
+            .inner
+            .tools
+            .contains_with_storage(&exposed_name, self.inner.storage.as_deref())
+        {
             let started = Instant::now();
             let (result, status, err_msg) = call_native_tool(
                 &self.inner.tools,

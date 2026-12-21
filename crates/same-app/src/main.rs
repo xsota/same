@@ -157,10 +157,13 @@ fn run_mcp_serve_cli(args: &[String]) -> anyhow::Result<()> {
         None => same_core::AppPaths::resolve()?.db_file,
     };
     let rt = tokio::runtime::Runtime::new()?;
-    let storage = same_core::Storage::open_with(&db_path, same_ext_quest::storage_extensions())?;
-    rt.block_on(same_mcp::serve_profile_stdio(
-        &profile_id,
-        std::sync::Arc::new(storage),
-        same_ext_quest::mcp::native_tools(),
-    ))
+    let storage = std::sync::Arc::new(same_core::Storage::open_with(
+        &db_path,
+        same_ext_quest::storage_extensions(),
+    )?);
+    let mut tools = same_ext_quest::mcp::native_tools();
+    if let Ok(bridge) = same_ext_wasm::WasmMcpBridge::for_storage(std::sync::Arc::clone(&storage)) {
+        tools.register_dynamic(bridge);
+    }
+    rt.block_on(same_mcp::serve_profile_stdio(&profile_id, storage, tools))
 }

@@ -8,7 +8,7 @@
 use super::ext::ExtCommandId;
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PaletteCommand {
     OpenInbox,
     NewSession,
@@ -16,6 +16,10 @@ pub(super) enum PaletteCommand {
     ToggleRightPane,
     OpenSettings(SettingsSection),
     Extension(ExtCommandId),
+    WasmCommand {
+        extension_id: String,
+        command_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,11 +162,28 @@ impl SameAppView {
         let ctx = PaletteContext {
             inbox_count: global_inbox::actionable_count(&self.inbox_items_peek()),
         };
-        let ext_entries = self
+        let mut ext_entries: Vec<PaletteEntry> = self
             .enabled_ui_extensions()
             .into_iter()
             .flat_map(|e| e.palette_entries(self, lang))
             .collect();
+        for manifest in self.active_wasm_ui_manifests() {
+            let ext_id = manifest.id.as_str().to_string();
+            for cmd in &manifest.contributions.commands {
+                ext_entries.push(PaletteEntry {
+                    command: PaletteCommand::WasmCommand {
+                        extension_id: ext_id.clone(),
+                        command_id: cmd.id.clone(),
+                    },
+                    label: match lang {
+                        Language::Ja => cmd.label.ja.clone(),
+                        Language::En => cmd.label.en.clone(),
+                    },
+                    hint: cmd.hint.clone(),
+                    enabled: true,
+                });
+            }
+        }
         let query = self.command_palette.input.read(cx).value().to_string();
         filter_palette(palette_entries(&ctx, ext_entries, lang), &query)
     }
@@ -202,7 +223,7 @@ impl SameAppView {
             .selected
             .min(entries.len().saturating_sub(1));
         if let Some(entry) = entries.get(ix).filter(|e| e.enabled) {
-            let command = entry.command;
+            let command = entry.command.clone();
             self.run_palette_command(command, window, cx);
         }
     }
@@ -220,6 +241,28 @@ impl SameAppView {
                 // Gate: a stale entry of a now-disabled extension does nothing.
                 if let Some(ext) = self.enabled_ui_extension(id.extension_id) {
                     ext.run_palette_command(self, id, window, cx);
+                }
+            }
+            PaletteCommand::WasmCommand {
+                extension_id,
+                command_id,
+            } => {
+                if self
+                    .wasm_ui
+                    .is_active_ui_extension(&extension_id, &self.extensions_ui.enabled)
+                {
+                    let manager = self.wasm_ui.manager.clone();
+                    let tx = self.ui_tx.clone();
+                    let eid = extension_id.clone();
+                    self.rt.spawn_blocking(move || {
+                        if let Err(err) = manager.invoke_command(&eid, &command_id) {
+                            tracing::warn!(extension_id = %eid, "command failed: {err:#}");
+                        } else {
+                            let _ = tx.send(UiAsyncMsg::WasmHost(
+                                same_ext_wasm::WasmHostEvent::UiDirty { extension_id: eid },
+                            ));
+                        }
+                    });
                 }
             }
             PaletteCommand::NewSession => {
@@ -298,7 +341,7 @@ impl SameAppView {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if enabled {
-                            this.run_palette_command(command, window, cx);
+                            this.run_palette_command(command.clone(), window, cx);
                             cx.notify();
                         }
                     }))

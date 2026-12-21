@@ -188,6 +188,10 @@ pub enum SameEvent {
         extension_id: String,
         enabled: bool,
     },
+    ExtensionFaulted {
+        extension_id: String,
+        reason: String,
+    },
 }
 
 #[derive(Clone)]

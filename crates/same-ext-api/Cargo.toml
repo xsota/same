@@ -1,0 +1,13 @@
+[package]
+name = "same-ext-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Versioned public Extension API, manifest schema, capabilities, declarative UI tree, and public events for SAME."
+
+[dependencies]
+anyhow.workspace = true
+semver = "1.0"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

@@ -3,8 +3,6 @@
 //! where the archive period is set and archived items are restored or deleted
 //! manually (never deleted automatically).
 
-use same_ext_quest::QuestCrud;
-
 use super::{
     settings_card, settings_header, settings_row, NoteKind, SameAppView, SettingsSection,
     UiAsyncMsg,
@@ -24,7 +22,6 @@ use same_core::worktree::{
     repo_root,
 };
 use same_core::{ArchivedItem, ArchivedKind, Language, RetentionReport, MAX_RETENTION_DAYS};
-use same_ext_quest::QuestStore;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -130,12 +127,12 @@ impl SameAppView {
         let protected = self.retention_protected();
         let storage = self.storage.clone();
         let task = cx.background_spawn(async move {
-            // Fail-Closed: on DB read error, treat Quest as disabled so retention never sweeps
-            // Quest data while extension state is unknown.
-            let include_quests = storage
-                .is_extension_enabled(same_ext_quest::QUEST_EXTENSION_ID)
-                .unwrap_or(false);
-            storage.apply_retention(Utc::now(), Some(archive_after), &protected, include_quests)
+            // Fail-Closed: on DB read error, treat group archiving as disabled so retention
+            // never sweeps extension-owned groups while extension state is unknown.
+            let include_groups = super::ext::NATIVE_UI_EXTENSIONS
+                .iter()
+                .any(|ext| ext.retention_archive_groups_enabled(&storage));
+            storage.apply_retention(Utc::now(), Some(archive_after), &protected, include_groups)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -159,9 +156,12 @@ impl SameAppView {
                             match sess.and_then(|s| s.group_id) {
                                 Some(qid) => {
                                     if restored_quests.insert(qid.clone()) {
-                                        if unarchived_by_pin
-                                            || view.storage.restore_quest(&qid, now).is_ok()
-                                        {
+                                        let restored = unarchived_by_pin
+                                            || super::ext::NATIVE_UI_EXTENSIONS.iter().any(|ext| {
+                                                ext.restore_archived_group(&view.storage, &qid, now)
+                                                    .unwrap_or(false)
+                                            });
+                                        if restored {
                                             report.archived_groups =
                                                 report.archived_groups.saturating_sub(1);
                                         }
@@ -218,7 +218,6 @@ impl SameAppView {
     /// Reloads what an archive, restore or delete may have changed.
     fn after_retention_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pid) = self.selected_project_id.clone() {
-            self.quests = self.storage.list_quests(&pid).unwrap_or_default();
             self.sessions = self.storage.list_sessions(&pid).unwrap_or_default();
             self.session_workdirs = self
                 .storage
@@ -227,11 +226,6 @@ impl SameAppView {
                 .into_iter()
                 .map(|sw| (sw.session_id.clone(), sw))
                 .collect();
-            if let Some(qf) = self.selected_quest_filter.clone() {
-                if !self.quests.iter().any(|q| q.id == qf) {
-                    self.selected_quest_filter = None;
-                }
-            }
             let selected_gone = self
                 .selected_session_id
                 .as_deref()
@@ -240,8 +234,9 @@ impl SameAppView {
                 self.reload_project_state(window, cx);
             }
         }
-        self.refresh_quest_board_state();
-        self.refresh_quest_digests();
+        for ext in self.enabled_ui_extensions() {
+            ext.on_retention_changed(self);
+        }
         if self.is_viewing_section(SettingsSection::Archive) {
             self.reload_archived_items_async();
         }
@@ -281,12 +276,15 @@ impl SameAppView {
     }
 
     fn set_archived_items(&mut self, result: Result<Vec<ArchivedItem>, String>) {
-        let quest_enabled = self.is_quest_enabled();
+        let groups_enabled = self
+            .enabled_ui_extensions()
+            .iter()
+            .any(|ext| ext.archived_group_label(self.config.language).is_some());
         match result {
             Ok(items) => {
                 self.archived_items = items
                     .into_iter()
-                    .filter(|item| quest_enabled || item.kind != ArchivedKind::Group)
+                    .filter(|item| groups_enabled || item.kind != ArchivedKind::Group)
                     .collect();
             }
             Err(e) => self.note(NoteKind::Error, e),
@@ -301,7 +299,20 @@ impl SameAppView {
     ) {
         let result = match item.kind {
             ArchivedKind::Session => self.storage.restore_session(&item.id, Utc::now()),
-            ArchivedKind::Group => self.storage.restore_quest(&item.id, Utc::now()),
+            ArchivedKind::Group => {
+                let mut restored = Ok(());
+                for ext in super::ext::NATIVE_UI_EXTENSIONS {
+                    match ext.restore_archived_group(&self.storage, &item.id, Utc::now()) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => {
+                            restored = Err(e);
+                            break;
+                        }
+                    }
+                }
+                restored
+            }
         };
         if let Err(e) = result {
             self.note(NoteKind::Error, format!("{e:#}"));
@@ -494,10 +505,11 @@ impl SameAppView {
         };
         // "No project" folders go with the item, once its rows are gone.
         let scratch_root = self.scratch_root_of_project(&item.project_id);
-        let quest_session_ids: Vec<String> = match (&scratch_root, item.kind) {
-            (Some(_), ArchivedKind::Group) => {
-                self.storage.quest_session_ids(&item.id).unwrap_or_default()
-            }
+        let group_session_ids: Vec<String> = match (&scratch_root, item.kind) {
+            (Some(_), ArchivedKind::Group) => self
+                .storage
+                .list_group_session_ids(&item.id)
+                .unwrap_or_default(),
             _ => Vec::new(),
         };
         let recorded_workdir = match (&scratch_root, item.kind) {
@@ -514,7 +526,23 @@ impl SameAppView {
                 self.agent_manager.release_session(&item.id);
                 self.storage.delete_archived_session(&item.id)
             }
-            ArchivedKind::Group => self.storage.delete_archived_quest(&item.id),
+            ArchivedKind::Group => {
+                let mut deleted = Ok(false);
+                for ext in super::ext::NATIVE_UI_EXTENSIONS {
+                    match ext.delete_archived_group(&self.storage, &item.id) {
+                        Ok(true) => {
+                            deleted = Ok(true);
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            deleted = Err(e);
+                            break;
+                        }
+                    }
+                }
+                deleted
+            }
         };
         match result {
             Ok(true) => {
@@ -526,7 +554,7 @@ impl SameAppView {
                             recorded_workdir.as_deref(),
                         ),
                         ArchivedKind::Group => {
-                            for sid in &quest_session_ids {
+                            for sid in &group_session_ids {
                                 self.remove_scratch_session_dir(root, sid);
                             }
                             self.remove_scratch_quest_dir_if_unused(root, &item.id);
@@ -579,29 +607,6 @@ impl SameAppView {
         match self.storage.set_session_pinned(session_id, pinned) {
             Ok(()) => s.pinned = pinned,
             Err(e) => self.note(NoteKind::Error, format!("{e:#}")),
-        }
-    }
-
-    pub(super) fn toggle_quest_pinned(&mut self, quest_id: &str) {
-        let Some(pinned) = self
-            .quests
-            .iter()
-            .find(|q| q.id == quest_id)
-            .map(|q| !q.pinned)
-        else {
-            return;
-        };
-        if let Err(e) = self.storage.set_quest_pinned(quest_id, pinned) {
-            self.note(NoteKind::Error, format!("{e:#}"));
-            return;
-        }
-        for q in self
-            .quests
-            .iter_mut()
-            .chain(self.quest_board_ui.quests.iter_mut())
-            .filter(|q| q.id == quest_id)
-        {
-            q.pinned = pinned;
         }
     }
 
@@ -785,7 +790,11 @@ impl SameAppView {
         let lang = self.config.language;
         let kind = match item.kind {
             ArchivedKind::Session => t(lang, "セッション", "Session"),
-            ArchivedKind::Group => t(lang, "クエスト", "Quest"),
+            ArchivedKind::Group => self
+                .enabled_ui_extensions()
+                .into_iter()
+                .find_map(|ext| ext.archived_group_label(lang))
+                .unwrap_or_else(|| t(lang, "グループ", "Group")),
         };
         let title = if item.title == super::DEFAULT_SESSION_TITLE {
             t(lang, "新しいセッション", "New Session").to_string()

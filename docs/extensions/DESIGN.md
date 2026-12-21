@@ -995,3 +995,35 @@ env HOME="$sandbox/home" XDG_CONFIG_HOME="$sandbox/config" \
 - [ ] Palette の Start/Pause/Resume と、操作後の Board・Chat・Inbox 表示の同期を確認する。Inbox と Palette のレビュー項目から画面を開き、承認・却下・完了確認・回答はいずれもレビュー画面で行う。
 - [ ] Settings → Extensions で `same.quest` の無効化を確認し、Run の一時停止、Quest UI の非表示、Chat への復帰、既存セッションへのアクセスを確認する。再起動して設定が保持され、再有効化で画面は戻るが Run は自動再開しないことを確認する。
 - [ ] Phase 2 のアプリを終了し、移行済み DB を別の隔離 XDG ディレクトリへ複製する。同じ起動コマンドで公式 v0.19.0 ビルドを指定し、セッション一覧表示、新規セッションの作成・保存、Quest Board の表示を確認する。実施済みの Linux 結果は §9.3 を参照。
+
+---
+
+## 10. Phase 3–5 実装結果 / As-built
+
+### 10.1 Phase 3（Quest 残存結合の解消・Event Gateway・Storage API・共通 Extension API）
+
+- **`same-ext-api`**: `ExtensionId`（`same.*` 公式予約名前空間ルール含む）、`ExtensionManifest`（`extension.toml` v1 フルスキーマ、ライセンス、互換性 semver、リソース上限、必須/禁止 Capability 検証、6種の拡張ポイント定義）、`PublicExtensionEvent` / `EventTopic`、`DeclarativeUiTree` / `UiNode`（WebView 不使用の JSON 宣言的 UI ツリー）を切り出した共通クレートを構築。
+- **`same-core`**:
+  - **SQLite スキーマ v11 (`storage.rs`, `extension_storage.rs`)**: `installed_extensions`, `extension_capabilities`, `extension_kv`, `extension_settings`, `extension_logs` を追加。Extension ごとの完全名前空間分離・`storage_quota_kb` 上限・秘密情報リダクション付き診断ログ・更新失敗時の KV/マイグレーションスナップショット復元・アンインストール時のデータ保持/削除選択を実装。
+  - **Event Gateway (`event_gateway.rs`)**: `SameEvent` から機密情報（`MessageDelta`, `ThinkingDelta`, ツール入出力 `input`/`output`, 承認/認証詳細）を除去・サニタイズして `PublicExtensionEvent` へ変換し、`extension_capabilities` のトピック別許可およびトークンバケットによるレート制限をホスト側で強制。
+  - **イベント拡張**: `SameEvent::ExtensionFaulted` を追加。
+- **`same-app`**: `nav.rs`, `chat_ui.rs`, `retention.rs`, `prompt_start.rs`, `approvals.rs`, `extensions.rs`, `app.rs` に残っていた Quest 直接呼び出し・文言を `NativeUiExtension` フックへ整理し、`same.quest` 無効時に Shell が一切 Quest に依存しない構成を完了。
+
+### 10.2 Phase 4（WASM Runtime・Capability 制御・パッケージ管理・宣言的 UI・MCP ブリッジ）
+
+- **WIT (`wit/same-extension.wit`) & `same-ext-wasm`**:
+  - `wasmtime 51.0.1`（Component Model, fuel, pausable `EpochTicker`, `StoreLimits`, 256 KiB レスポンス上限, zero-WASI Component Linker）上で、`extension_id` ごとの専用ワーカースレッドを実行。
+  - 無限ループ・トラップ・パニックは該当 Extension のみを `ExtensionRuntimeStatus::Faulted` へ遷移させ、`SameEvent::ExtensionFaulted` 通知と UI からの手動再起動をサポート。
+  - `ExtensionPackageManager`: ローカルフォルダ・`.tar.gz`/`.zip`・HTTPS / `github:owner/repo[@tag]` からの導入、SHA-256 記録、互換性検証、禁止 Capability 拒否、アトミック更新と `on-migrate` 失敗時ロールバック、データ保持/削除選択アンインストールを実装。
+  - `WasmMcpBridge`: `same-mcp::DynamicToolProvider` を通じ、有効・許可済み・非 Faulted の WASM Extension の `[[contributions.mcp_tools]]` を GUI と `same mcp serve` 双方へリアルタイム公開。
+- **`same-app` 統合**:
+  - `app/ext/wasm_ui.rs`: Main View・左サイドバー・右パネルタブ・設定スキーマ・コマンドパレット・Global Inbox の 6 領域に対するネイティブ GPUI 宣言的 UI レンダラーと非同期ワーカー連携を実装。
+  - `app/extensions.rs`: **Settings → Extensions** でパッケージ導入・更新・削除、権限承認ダイアログ、個別 Capability 切替、設定項目編集、診断ログ閲覧、Faulted 再起動を提供。
+
+### 10.3 Phase 5（SDK・CLI・サンプル Extension・ドキュメント・E2E 検証）
+
+- **`same-ext-sdk` (`crates/same-ext-sdk`)**: `wit-bindgen` による `same:extension@1.0.0` バインディング、人間工学的な Rust ラッパー（`storage`, `settings`, `sessions`, `notifications`, `navigation`, `log`）、`ExtensionGuest` トレイトと `export_extension!` マクロを提供（SAME 本体フォーク不要）。
+- **`same-ext-cli` (`crates/same-ext-cli`, バイナリ `same-ext`)**: `init`, `validate`, `build` (`wasm32-unknown-unknown` + `wit_component::ComponentEncoder`), `pack` (`.tar.gz`/`.zip` + `.sha256`), `install` サブコマンドを実装。
+- **サンプル Extension**: `examples/quick-notes` (`community.quick-notes`) と `examples/session-insights` (`community.session-insights`) を実装・ビルド検証。
+- **ドキュメント**: [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) および [API_REFERENCE.md](API_REFERENCE.md) を整備。
+

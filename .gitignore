@@ -15,3 +15,8 @@ docs/private/
 docs/internal/
 notes/
 .same/
+examples/*/target/
+examples/*/*.tar.gz
+examples/*/*.tar.gz.sha256
+examples/*/*.zip
+examples/*/*.zip.sha256

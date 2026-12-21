@@ -3,10 +3,7 @@
 //! * the Chat / extension-view segmented switch in the title bar (extension segments come
 //!   from the registration table, enabled extensions only),
 //! * the 56px icon rail used when a rail is collapsed (automatically in Compact windows).
-//!
-//! Quest rows and the Quest delete dialog live in `ext::quest::nav`.
 
-use super::ext::quest::nav::QuestRowSurface;
 use super::responsive::RAIL_COLLAPSED_WIDTH;
 use super::*;
 
@@ -55,7 +52,7 @@ impl SameAppView {
                     cx.stop_propagation();
                 })
         };
-        let ext_segments = self
+        let mut ext_segments: Vec<AnyElement> = self
             .enabled_ui_extensions()
             .into_iter()
             .flat_map(|ext| ext.view_segments().into_iter().map(move |s| (ext, s)))
@@ -78,8 +75,57 @@ impl SameAppView {
                     }
                     cx.notify();
                 }))
+                .into_any_element()
             })
-            .collect::<Vec<_>>();
+            .collect();
+        for manifest in self.active_wasm_ui_manifests() {
+            let ext_id = manifest.id.as_str().to_string();
+            for view_def in &manifest.contributions.views {
+                let eid = ext_id.clone();
+                let vid = view_def.id.clone();
+                let label = match lang {
+                    Language::Ja => view_def.label.ja.clone(),
+                    Language::En => view_def.label.en.clone(),
+                };
+                let is_active = self.active_view
+                    == MainView::WasmExtension {
+                        extension_id: eid.clone(),
+                        view_id: vid.clone(),
+                    };
+                let el = div()
+                    .id(SharedString::from(format!("tb-seg-wasm-{eid}-{vid}")))
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(is_active, |d| {
+                        d.bg(theme.background)
+                            .text_color(theme.foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .shadow_xs()
+                    })
+                    .when(!is_active, |d| {
+                        d.text_color(theme.muted_foreground)
+                            .hover(|s| s.text_color(theme.foreground))
+                    })
+                    .child(Icon::new(IconName::LayoutDashboard).xsmall())
+                    .when(!compact, |d| d.child(label))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_wasm_view(&eid, &vid);
+                        cx.notify();
+                    }))
+                    .into_any_element();
+                ext_segments.push(el);
+            }
+        }
         div()
             .h_flex()
             .items_center()
@@ -144,18 +190,34 @@ impl SameAppView {
     pub(super) fn render_sidebar_collapsed(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let lang = self.config.language;
-        let rows = if self.is_quest_enabled() {
-            let digests = self.project_digests(self.selected_project_id.as_deref());
-            self.render_grouped_quest_rows(
-                QuestRowSurface::Sidebar,
-                &digests,
-                self.selected_quest_filter.as_deref(),
-                true,
-                cx,
-            )
-        } else {
-            Vec::new()
-        };
+        let mut rows: Vec<AnyElement> = self
+            .enabled_ui_extensions()
+            .into_iter()
+            .flat_map(|ext| ext.sidebar_sections(self, true, cx))
+            .collect();
+        for manifest in self.active_wasm_ui_manifests() {
+            if let Some(first_view) = manifest.contributions.views.first() {
+                let eid = manifest.id.as_str().to_string();
+                let vid = first_view.id.clone();
+                let title = match lang {
+                    Language::Ja => manifest.name.ja.clone(),
+                    Language::En => manifest.name.en.clone(),
+                };
+                let mono = monogram(&title);
+                rows.push(
+                    Button::new(SharedString::from(format!("rail-wasm-{eid}")))
+                        .xsmall()
+                        .ghost()
+                        .label(mono)
+                        .tooltip(title)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_wasm_view(&eid, &vid);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
         div()
             .v_flex()
             .w(px(RAIL_COLLAPSED_WIDTH))

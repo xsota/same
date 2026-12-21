@@ -1,0 +1,113 @@
+package same:extension@1.0.0;
+
+interface types {
+    variant host-error {
+        permission-denied(string),
+        quota-exceeded(string),
+        invalid-argument(string),
+        not-found(string),
+        rate-limited(string),
+        internal(string),
+    }
+
+    enum log-level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    enum notify-level {
+        info,
+        success,
+        warning,
+        error,
+    }
+
+    record session-meta {
+        id: string,
+        project-id: string,
+        title: string,
+        provider-id: string,
+        model: option<string>,
+        status: string,
+        updated-at: string,
+    }
+
+    record active-context {
+        project-id: option<string>,
+        session-id: option<string>,
+        language: string,
+        theme-mode: string,
+    }
+
+    record inbox-item-input {
+        id: string,
+        severity: string,
+        title: string,
+        context: string,
+        target-surface: string,
+        action-label: string,
+        actionable: bool,
+    }
+}
+
+interface logging {
+    use types.{host-error, log-level};
+    log: func(level: log-level, message: string) -> result<_, host-error>;
+}
+
+interface storage {
+    use types.{host-error};
+    get: func(key: string) -> result<option<list<u8>>, host-error>;
+    set: func(key: string, value: list<u8>) -> result<_, host-error>;
+    delete: func(key: string) -> result<bool, host-error>;
+    list-keys: func(prefix: option<string>) -> result<list<string>, host-error>;
+    usage-bytes: func() -> result<u64, host-error>;
+}
+
+interface settings {
+    use types.{host-error};
+    get-json: func(key: string) -> result<option<string>, host-error>;
+    set-json: func(key: string, value-json: string) -> result<_, host-error>;
+}
+
+interface sessions {
+    use types.{active-context, host-error, session-meta};
+    list-sessions: func(project-id: option<string>) -> result<list<session-meta>, host-error>;
+    get-active-context: func() -> result<active-context, host-error>;
+}
+
+interface notifications {
+    use types.{host-error, inbox-item-input, notify-level};
+    notify: func(level: notify-level, title: string, body: string) -> result<_, host-error>;
+    upsert-inbox-item: func(item: inbox-item-input) -> result<_, host-error>;
+    remove-inbox-item: func(id: string) -> result<_, host-error>;
+}
+
+interface navigation {
+    use types.{host-error};
+    open-view: func(view-id: string) -> result<_, host-error>;
+    open-settings: func() -> result<_, host-error>;
+}
+
+world same-extension {
+    import types;
+    import logging;
+    import storage;
+    import settings;
+    import sessions;
+    import notifications;
+    import navigation;
+
+    export on-init: func() -> result<_, string>;
+    export on-migrate: func(from-version: u32, to-version: u32) -> result<_, string>;
+    export on-enable: func() -> result<_, string>;
+    export on-disable: func() -> result<_, string>;
+    export on-unload: func() -> result<_, string>;
+    export on-event: func(topic: string, payload-json: string) -> result<_, string>;
+    export render-surface: func(surface-kind: string, surface-id: string, context-json: string) -> result<string, string>;
+    export on-ui-action: func(surface-kind: string, surface-id: string, action-id: string, payload-json: string) -> result<string, string>;
+    export on-command: func(command-id: string) -> result<_, string>;
+    export call-mcp-tool: func(tool-name: string, args-json: string) -> result<string, string>;
+}
