@@ -140,21 +140,6 @@ impl ExtensionPackageManager {
             return Err(err);
         }
 
-        // Snapshot DB state and compute new capabilities BEFORE stopping/swapping package files
-        // so no DB read error can leave the old DB record pointing at the new package directory.
-        let (state_snap, old_schema_ver) = match (|| -> Result<_> {
-            let snap = self.storage.snapshot_extension_state(extension_id)?;
-            let schema_ver = self.storage.current_extension_schema_version(extension_id)?;
-            Ok((snap, schema_ver))
-        })() {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staged.dir);
-                return Err(err);
-            }
-        };
-        let new_schema_ver = old_schema_ver.saturating_add(1);
-
         // Merge capabilities: keep existing grants; new capabilities start ungranted.
         let mut new_grants = Vec::new();
         let mut has_new_unapproved = false;
@@ -174,8 +159,28 @@ impl ExtensionPackageManager {
             });
         }
 
-        // Stop active worker cleanly before swapping files.
+        // Stop active worker cleanly first so in-flight work and on_disable/on_unload
+        // finish persisting KV/settings before we take the rollback snapshot.
         self.manager.stop_extension(extension_id);
+
+        // Snapshot DB state AFTER stopping the old worker and BEFORE swapping package files
+        // so shutdown writes are preserved and a DB read error cannot leave an old DB record
+        // pointing at a new package directory.
+        let (state_snap, old_schema_ver) = match (|| -> Result<_> {
+            let snap = self.storage.snapshot_extension_state(extension_id)?;
+            let schema_ver = self.storage.current_extension_schema_version(extension_id)?;
+            Ok((snap, schema_ver))
+        })() {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staged.dir);
+                if was_enabled {
+                    let _ = self.manager.start_extension(extension_id);
+                }
+                return Err(err);
+            }
+        };
+        let new_schema_ver = old_schema_ver.saturating_add(1);
 
         let ext_root = self.extensions_root.join(extension_id);
         let current_dir = ext_root.join("current");
