@@ -873,3 +873,192 @@ fn cli_init_pack_zip_tar_validate_and_install_with_isolated_data_dir() {
     assert!(db.is_extension_enabled("community.session-insights").unwrap());
 }
 
+fn synthetic_component_mutating_setting_then_failing_migrate() -> Vec<u8> {
+    let wat_src = r#"(component
+  (type $host_error (variant
+    (case "permission-denied" string)
+    (case "quota-exceeded" string)
+    (case "invalid-argument" string)
+    (case "not-found" string)
+    (case "rate-limited" string)
+    (case "internal" string)
+  ))
+  (import "same:extension/types@1.0.0" (instance $types
+    (export "host-error" (type (eq $host_error)))
+  ))
+  (alias export $types "host-error" (type $he))
+  (type $res_he (result (error $he)))
+  (import "same:extension/settings@1.0.0" (instance $settings
+    (alias outer 1 $he (type $s_he))
+    (type $s_res (result (error $s_he)))
+    (export "set-json" (func (param "key" string) (param "value-json" string) (result $s_res)))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    ;; Offset 0: Ok(()) discriminant = 0
+    (data (i32.const 0) "\00\00\00\00")
+    ;; Offset 16: Ok("{\"ok\":true}") -> disc=0, ptr=64, len=11
+    (data (i32.const 16) "\00\00\00\00\40\00\00\00\0b\00\00\00")
+    (data (i32.const 64) "{\"ok\":true}")
+    ;; Offset 32: Err("boom") -> disc=1, ptr=80, len=4
+    (data (i32.const 32) "\01\00\00\00\50\00\00\00\04\00\00\00")
+    (data (i32.const 80) "boom")
+    ;; Offset 96: key "mode" (len 4)
+    (data (i32.const 96) "mode")
+    ;; Offset 112: value "\"corrupted\"" (len 11)
+    (data (i32.const 112) "\"corrupted\"")
+
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      i32.const 256)
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $settings "set-json" (func $set_json_comp))
+  (core func $set_json (canon lower (func $set_json_comp) (memory $mem) (realloc $realloc)))
+
+  (core module $m
+    (import "env" "set_json" (func $set_json (param i32 i32 i32 i32 i32)))
+    (func (export "ok_unit") (result i32)
+      i32.const 0)
+    (func (export "fail_migrate_after_setting") (param i32 i32) (result i32)
+      ;; Mutate setting "mode" -> "\"corrupted\"" (retptr = 160), then fail migration.
+      (call $set_json (i32.const 96) (i32.const 4) (i32.const 112) (i32.const 11) (i32.const 160))
+      i32.const 32)
+    (func (export "ok_unit_2s") (param i32 i32 i32 i32) (result i32)
+      i32.const 0)
+    (func (export "ok_unit_1s") (param i32 i32) (result i32)
+      i32.const 0)
+    (func (export "ok_str_2s") (param i32 i32 i32 i32) (result i32)
+      i32.const 16)
+    (func (export "ok_str_3s") (param i32 i32 i32 i32 i32 i32) (result i32)
+      i32.const 16)
+    (func (export "ok_str_4s") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+      i32.const 16)
+  )
+  (core instance $i (instantiate $m
+    (with "env" (instance (export "set_json" (func $set_json))))
+  ))
+
+  (type $res_unit (result (error string)))
+  (type $res_str (result string (error string)))
+
+  (func $f_init (result $res_unit)
+    (canon lift (core func $i "ok_unit") (memory $mem) (realloc $realloc)))
+  (export "on-init" (func $f_init))
+
+  (func $f_migrate (param "from-version" u32) (param "to-version" u32) (result $res_unit)
+    (canon lift (core func $i "fail_migrate_after_setting") (memory $mem) (realloc $realloc)))
+  (export "on-migrate" (func $f_migrate))
+
+  (func $f_enable (result $res_unit)
+    (canon lift (core func $i "ok_unit") (memory $mem) (realloc $realloc)))
+  (export "on-enable" (func $f_enable))
+
+  (func $f_disable (result $res_unit)
+    (canon lift (core func $i "ok_unit") (memory $mem) (realloc $realloc)))
+  (export "on-disable" (func $f_disable))
+
+  (func $f_unload (result $res_unit)
+    (canon lift (core func $i "ok_unit") (memory $mem) (realloc $realloc)))
+  (export "on-unload" (func $f_unload))
+
+  (func $f_event (param "topic" string) (param "payload-json" string) (result $res_unit)
+    (canon lift (core func $i "ok_unit_2s") (memory $mem) (realloc $realloc)))
+  (export "on-event" (func $f_event))
+
+  (func $f_render (param "surface-kind" string) (param "surface-id" string) (param "context-json" string) (result $res_str)
+    (canon lift (core func $i "ok_str_3s") (memory $mem) (realloc $realloc)))
+  (export "render-surface" (func $f_render))
+
+  (func $f_action (param "surface-kind" string) (param "surface-id" string) (param "action-id" string) (param "payload-json" string) (result $res_str)
+    (canon lift (core func $i "ok_str_4s") (memory $mem) (realloc $realloc)))
+  (export "on-ui-action" (func $f_action))
+
+  (func $f_cmd (param "command-id" string) (result $res_unit)
+    (canon lift (core func $i "ok_unit_1s") (memory $mem) (realloc $realloc)))
+  (export "on-command" (func $f_cmd))
+
+  (func $f_mcp (param "tool-name" string) (param "args-json" string) (result $res_str)
+    (canon lift (core func $i "ok_str_2s") (memory $mem) (realloc $realloc)))
+  (export "call-mcp-tool" (func $f_mcp))
+)"#;
+
+    wat::parse_str(wat_src).expect("settings-mutating component WAT must parse cleanly")
+}
+
+#[test]
+fn failed_update_rolls_back_settings_written_by_migrate_hook() {
+    let (_tmp, storage, _events, manager, pkg) = setup_env();
+    let src_dir = TempDir::new().unwrap();
+
+    let manifest_for = |ver: &str| {
+        format!(
+            r#"
+id = "community.settings-rb"
+version = "{ver}"
+license = "MIT"
+[name]
+ja = "SettingsRollback"
+en = "SettingsRollback"
+[description]
+ja = "Settings rollback test"
+en = "Settings rollback test"
+[capabilities]
+settings = true
+storage = true
+"#
+        )
+    };
+
+    fs::write(src_dir.path().join("extension.toml"), manifest_for("1.0.0")).unwrap();
+    fs::write(
+        src_dir.path().join("extension.wasm"),
+        synthetic_component(false, false, false),
+    )
+    .unwrap();
+    install_grant_and_start(
+        &pkg,
+        &storage,
+        &manager,
+        InstallSource::Directory(src_dir.path().to_path_buf()),
+    );
+
+    storage
+        .set_extension_setting("community.settings-rb", "mode", "\"stable\"")
+        .unwrap();
+
+    fs::write(src_dir.path().join("extension.toml"), manifest_for("2.0.0")).unwrap();
+    fs::write(
+        src_dir.path().join("extension.wasm"),
+        synthetic_component_mutating_setting_then_failing_migrate(),
+    )
+    .unwrap();
+
+    let err = pkg
+        .update(
+            "community.settings-rb",
+            InstallSource::Directory(src_dir.path().to_path_buf()),
+        )
+        .expect_err("migration hook must fail and trigger rollback");
+    assert!(format!("{err:#}").contains("rolled back to v1.0.0"));
+
+    // Both version and settings written during the failed migration hook are rolled back.
+    let rec = storage
+        .get_installed_extension("community.settings-rb")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.version, "1.0.0");
+    assert_eq!(
+        storage
+            .get_extension_setting("community.settings-rb", "mode")
+            .unwrap()
+            .as_deref(),
+        Some("\"stable\"")
+    );
+
+    manager.stop_all();
+}
+

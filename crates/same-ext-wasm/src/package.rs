@@ -140,30 +140,20 @@ impl ExtensionPackageManager {
             return Err(err);
         }
 
-        // Stop active worker cleanly before swapping files.
-        self.manager.stop_extension(extension_id);
-
-        let ext_root = self.extensions_root.join(extension_id);
-        let current_dir = ext_root.join("current");
-        let backup_dir = ext_root.join("backup");
-        if backup_dir.exists() {
-            let _ = fs::remove_dir_all(&backup_dir);
-        }
-        if current_dir.exists() {
-            fs::rename(&current_dir, &backup_dir).context("failed to backup current package")?;
-        }
-        if let Err(err) = copy_dir_recursive(&staged.dir, &current_dir) {
-            let _ = fs::remove_dir_all(&current_dir);
-            if backup_dir.exists() {
-                let _ = fs::rename(&backup_dir, &current_dir);
+        // Snapshot DB state and compute new capabilities BEFORE stopping/swapping package files
+        // so no DB read error can leave the old DB record pointing at the new package directory.
+        let (state_snap, old_schema_ver) = match (|| -> Result<_> {
+            let snap = self.storage.snapshot_extension_state(extension_id)?;
+            let schema_ver = self.storage.current_extension_schema_version(extension_id)?;
+            Ok((snap, schema_ver))
+        })() {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staged.dir);
+                return Err(err);
             }
-            let _ = fs::remove_dir_all(&staged.dir);
-            return Err(err);
-        }
-        let _ = fs::remove_dir_all(&staged.dir);
-
-        // Snapshot KV & migrations so any hook failure rolls back cleanly.
-        let (kv_snap, mig_snap) = self.storage.snapshot_extension_kv(extension_id)?;
+        };
+        let new_schema_ver = old_schema_ver.saturating_add(1);
 
         // Merge capabilities: keep existing grants; new capabilities start ungranted.
         let mut new_grants = Vec::new();
@@ -184,8 +174,38 @@ impl ExtensionPackageManager {
             });
         }
 
-        let old_schema_ver = self.storage.current_extension_schema_version(extension_id)?;
-        let new_schema_ver = old_schema_ver.saturating_add(1);
+        // Stop active worker cleanly before swapping files.
+        self.manager.stop_extension(extension_id);
+
+        let ext_root = self.extensions_root.join(extension_id);
+        let current_dir = ext_root.join("current");
+        let backup_dir = ext_root.join("backup");
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        if current_dir.exists() {
+            if let Err(err) =
+                fs::rename(&current_dir, &backup_dir).context("failed to backup current package")
+            {
+                let _ = fs::remove_dir_all(&staged.dir);
+                if was_enabled {
+                    let _ = self.manager.start_extension(extension_id);
+                }
+                return Err(err);
+            }
+        }
+        if let Err(err) = copy_dir_recursive(&staged.dir, &current_dir) {
+            let _ = fs::remove_dir_all(&current_dir);
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &current_dir);
+            }
+            let _ = fs::remove_dir_all(&staged.dir);
+            if was_enabled {
+                let _ = self.manager.start_extension(extension_id);
+            }
+            return Err(err);
+        }
+        let _ = fs::remove_dir_all(&staged.dir);
 
         let hook_result = (|| -> Result<()> {
             self.storage
@@ -225,14 +245,14 @@ impl ExtensionPackageManager {
         })();
 
         if let Err(err) = hook_result {
-            // Rollback directory, DB metadata, capabilities, and KV state!
+            // Rollback directory, DB metadata, capabilities, KV, migrations, and settings!
             let _ = fs::remove_dir_all(&current_dir);
             if backup_dir.exists() {
                 let _ = fs::rename(&backup_dir, &current_dir);
             }
             let _ = self
                 .storage
-                .restore_extension_kv(extension_id, &kv_snap, &mig_snap);
+                .restore_extension_state(extension_id, &state_snap);
             let _ = self
                 .storage
                 .set_extension_capabilities(extension_id, &old_grants);

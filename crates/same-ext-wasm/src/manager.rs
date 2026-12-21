@@ -10,7 +10,10 @@ use same_ext_api::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, RwLock,
+};
 use std::time::Duration;
 use wasmtime::component::Component;
 use wasmtime::{Engine, Store, Trap};
@@ -78,6 +81,7 @@ enum WorkerCmd {
 struct WorkerHandle {
     tx: mpsc::SyncSender<WorkerCmd>,
     join: Option<std::thread::JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -240,6 +244,8 @@ impl WasmExtensionManager {
 
         let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(WORKER_QUEUE_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop_flag = Arc::clone(&stop_flag);
 
         let engine = self.engine.clone();
         let ticker = Arc::clone(&self.ticker);
@@ -270,6 +276,7 @@ impl WasmExtensionManager {
                     inbox_map,
                     host_tx,
                     rx,
+                    worker_stop_flag,
                     init_tx,
                 );
             })
@@ -282,6 +289,7 @@ impl WasmExtensionManager {
                     WorkerHandle {
                         tx,
                         join: Some(join),
+                        stop_flag,
                     },
                 );
                 let _ = self.storage.set_extension_runtime_status(
@@ -313,16 +321,23 @@ impl WasmExtensionManager {
         if self.inbox_items.lock().unwrap().remove(id).is_some() {
             let _ = self.host_tx.send(WasmHostEvent::InboxChanged);
         }
-        if let Some(mut handle) = handle {
+        if let Some(WorkerHandle {
+            tx,
+            mut join,
+            stop_flag,
+        }) = handle
+        {
+            stop_flag.store(true, Ordering::Release);
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if handle
-                .tx
+            let sent = tx
                 .try_send(WorkerCmd::Shutdown { reply: reply_tx })
-                .is_ok()
-            {
+                .is_ok();
+            // Always drop the sender before waiting/joining so rx.recv() unblocks even if the queue was full.
+            drop(tx);
+            if sent {
                 let _ = reply_rx.recv_timeout(Duration::from_secs(2));
             }
-            if let Some(join) = handle.join.take() {
+            if let Some(join) = join.take() {
                 let _ = join.join();
             }
         }
@@ -415,6 +430,7 @@ impl WasmExtensionManager {
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("extension '{extension_id}' worker queue is busy"))?;
+        drop(tx);
         reply_rx
             .recv_timeout(WORKER_CALL_TIMEOUT)
             .map_err(|_| anyhow!("render-surface timed out for '{extension_id}'"))?
@@ -451,6 +467,7 @@ impl WasmExtensionManager {
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("extension '{extension_id}' worker queue is busy"))?;
+        drop(tx);
         reply_rx
             .recv_timeout(WORKER_CALL_TIMEOUT)
             .map_err(|_| anyhow!("on-ui-action timed out for '{extension_id}'"))?
@@ -477,6 +494,7 @@ impl WasmExtensionManager {
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("extension '{extension_id}' worker queue is busy"))?;
+        drop(tx);
         reply_rx
             .recv_timeout(WORKER_CALL_TIMEOUT)
             .map_err(|_| anyhow!("on-command timed out for '{extension_id}'"))?
@@ -500,6 +518,7 @@ impl WasmExtensionManager {
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("extension '{extension_id}' worker queue is busy"))?;
+            drop(tx);
             return reply_rx
                 .recv_timeout(WORKER_CALL_TIMEOUT)
                 .map_err(|_| anyhow!("call-mcp-tool timed out for '{extension_id}'"))?;
@@ -678,6 +697,7 @@ fn run_extension_worker(
     inbox_map: Arc<Mutex<HashMap<String, Vec<WasmInboxItem>>>>,
     host_tx: mpsc::Sender<WasmHostEvent>,
     rx: mpsc::Receiver<WorkerCmd>,
+    stop_flag: Arc<AtomicBool>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) {
     let Ok(linker) = make_component_linker(&engine) else {
@@ -771,7 +791,27 @@ fn run_extension_worker(
         });
     };
 
+    let mut shutdown_ran = false;
+    let mut faulted = false;
     while let Ok(cmd) = rx.recv() {
+        if stop_flag.load(Ordering::Acquire) && !matches!(cmd, WorkerCmd::Shutdown { .. }) {
+            match cmd {
+                WorkerCmd::RenderSurface { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("extension '{ext_id}' is stopping")));
+                }
+                WorkerCmd::UiAction { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("extension '{ext_id}' is stopping")));
+                }
+                WorkerCmd::Command { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("extension '{ext_id}' is stopping")));
+                }
+                WorkerCmd::CallMcpTool { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("extension '{ext_id}' is stopping")));
+                }
+                WorkerCmd::CallEvent { .. } | WorkerCmd::Shutdown { .. } => {}
+            }
+            break;
+        }
         match cmd {
             WorkerCmd::Shutdown { reply } => {
                 if prepare_budget(&mut store, &manifest, &ticker).is_ok() {
@@ -780,6 +820,7 @@ fn run_extension_worker(
                     let _ = instance.call_on_disable(&mut store);
                     let _ = instance.call_on_unload(&mut store);
                 }
+                shutdown_ran = true;
                 let _ = reply.send(());
                 break;
             }
@@ -808,6 +849,7 @@ fn run_extension_worker(
                         );
                     }
                     Err(trap) => {
+                        faulted = true;
                         fault_and_exit(format_wasm_error(&trap));
                         break;
                     }
@@ -964,10 +1006,17 @@ fn run_extension_worker(
                     .is_some_and(|(s, _)| s == ExtensionRuntimeStatus::Faulted);
                 let _ = reply.send(res);
                 if should_exit {
+                    faulted = true;
                     break;
                 }
             }
         }
+    }
+    if !shutdown_ran && !faulted && prepare_budget(&mut store, &manifest, &ticker).is_ok() {
+        let _guard = ticker.enter_call();
+        store.data_mut().begin_call();
+        let _ = instance.call_on_disable(&mut store);
+        let _ = instance.call_on_unload(&mut store);
     }
 }
 
@@ -1026,5 +1075,68 @@ fn apply_side_effects(
                 let _ = host_tx.send(WasmHostEvent::OpenSettings { extension_id });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_extension_returns_even_when_worker_queue_is_full() {
+        let storage = Arc::new(Storage::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let manager = WasmExtensionManager::new(storage, events).unwrap();
+
+        let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(WORKER_QUEUE_CAPACITY);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop_flag);
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+
+        let join = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_millis(80));
+            while let Ok(_cmd) = rx.recv() {
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        started_rx.recv().unwrap();
+
+        for _ in 0..WORKER_QUEUE_CAPACITY {
+            tx.try_send(WorkerCmd::CallEvent {
+                topic: "test".to_string(),
+                payload_json: "{}".to_string(),
+            })
+            .unwrap();
+        }
+        assert!(tx
+            .try_send(WorkerCmd::CallEvent {
+                topic: "overflow".to_string(),
+                payload_json: "{}".to_string(),
+            })
+            .is_err());
+
+        manager.workers.lock().unwrap().insert(
+            "community.full-queue".to_string(),
+            WorkerHandle {
+                tx,
+                join: Some(join),
+                stop_flag,
+            },
+        );
+
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let mgr_clone = manager.clone();
+        std::thread::spawn(move || {
+            mgr_clone.stop_extension("community.full-queue");
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "stop_extension deadlocked with a full worker queue"
+        );
     }
 }

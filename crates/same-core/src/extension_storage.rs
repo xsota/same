@@ -29,6 +29,13 @@ pub struct InstalledExtensionRecord {
     pub previous_backup_dir: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExtensionDataSnapshot {
+    pub kv: Vec<(String, Vec<u8>, String)>,
+    pub migrations: Vec<(i64, String)>,
+    pub settings: Vec<(String, String, String)>,
+}
+
 /// Namespaced, quota-enforced Key-Value storage handle bound to a single `extension_id`.
 /// Guests never choose the namespace and never access SQLite directly.
 #[derive(Clone)]
@@ -542,8 +549,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Snapshots an extension's KV + migration rows in memory for rollback on failed updates.
-    pub fn snapshot_extension_kv(&self, extension_id: &str) -> Result<(Vec<(String, Vec<u8>, String)>, Vec<(i64, String)>)> {
+    /// Snapshots an extension's KV, migration, and settings rows in memory for rollback on failed updates.
+    pub fn snapshot_extension_state(&self, extension_id: &str) -> Result<ExtensionDataSnapshot> {
         let conn = self.conn.lock().unwrap();
         let mut kv_stmt = conn.prepare(
             "SELECT key, value, updated_at FROM extension_kv WHERE extension_id = ?1",
@@ -556,17 +563,28 @@ impl Storage {
         let mut mig_stmt = conn.prepare(
             "SELECT version, applied_at FROM extension_migrations WHERE extension_id = ?1",
         )?;
-        let mig = mig_stmt
+        let migrations = mig_stmt
             .query_map(params![extension_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((kv, mig))
+        let mut settings_stmt = conn.prepare(
+            "SELECT key, value_json, updated_at FROM extension_settings WHERE extension_id = ?1",
+        )?;
+        let settings = settings_stmt
+            .query_map(params![extension_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ExtensionDataSnapshot {
+            kv,
+            migrations,
+            settings,
+        })
     }
 
-    pub fn restore_extension_kv(
+    pub fn restore_extension_state(
         &self,
         extension_id: &str,
-        kv: &[(String, Vec<u8>, String)],
-        migrations: &[(i64, String)],
+        snapshot: &ExtensionDataSnapshot,
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -574,7 +592,7 @@ impl Storage {
             "DELETE FROM extension_kv WHERE extension_id = ?1",
             params![extension_id],
         )?;
-        for (key, value, updated_at) in kv {
+        for (key, value, updated_at) in &snapshot.kv {
             tx.execute(
                 "INSERT INTO extension_kv (extension_id, key, value, byte_size, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -585,11 +603,22 @@ impl Storage {
             "DELETE FROM extension_migrations WHERE extension_id = ?1",
             params![extension_id],
         )?;
-        for (version, applied_at) in migrations {
+        for (version, applied_at) in &snapshot.migrations {
             tx.execute(
                 "INSERT INTO extension_migrations (extension_id, version, applied_at)
                  VALUES (?1, ?2, ?3)",
                 params![extension_id, version, applied_at],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM extension_settings WHERE extension_id = ?1",
+            params![extension_id],
+        )?;
+        for (key, value_json, updated_at) in &snapshot.settings {
+            tx.execute(
+                "INSERT INTO extension_settings (extension_id, key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![extension_id, key, value_json, updated_at],
             )?;
         }
         tx.commit()?;
@@ -697,6 +726,49 @@ mod tests {
         storage.delete_extension_on_uninstall("dev.example.alpha", true)?;
         assert_eq!(ext_a.usage_bytes()?, 0);
         assert_eq!(ext_b.get_string("token")?.as_deref(), Some("secret-b"));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_and_restore_extension_state_covers_kv_migrations_and_settings() -> Result<()> {
+        let storage = Arc::new(Storage::open_in_memory()?);
+        let ext_id = "dev.example.state";
+        let other_id = "dev.example.other";
+        let kv = storage.storage_handle_for_extension(ext_id, 4096);
+        let other_kv = storage.storage_handle_for_extension(other_id, 4096);
+
+        kv.set("k1", b"v1")?;
+        other_kv.set("k1", b"other")?;
+        storage.record_extension_schema_version(ext_id, 1)?;
+        storage.set_extension_setting(ext_id, "theme", "\"dark\"")?;
+        storage.set_extension_setting(other_id, "theme", "\"light\"")?;
+
+        let snap = storage.snapshot_extension_state(ext_id)?;
+
+        // Mutate KV, migrations, and settings (overwrite + add new key).
+        kv.set("k1", b"v2")?;
+        kv.set("k2", b"added")?;
+        storage.record_extension_schema_version(ext_id, 2)?;
+        storage.set_extension_setting(ext_id, "theme", "\"solarized\"")?;
+        storage.set_extension_setting(ext_id, "new_flag", "true")?;
+
+        storage.restore_extension_state(ext_id, &snap)?;
+
+        assert_eq!(kv.get_string("k1")?.as_deref(), Some("v1"));
+        assert_eq!(kv.get("k2")?, None);
+        assert_eq!(storage.current_extension_schema_version(ext_id)?, 1);
+        assert_eq!(
+            storage.get_extension_setting(ext_id, "theme")?.as_deref(),
+            Some("\"dark\"")
+        );
+        assert_eq!(storage.get_extension_setting(ext_id, "new_flag")?, None);
+
+        // Other extension namespace is untouched.
+        assert_eq!(other_kv.get_string("k1")?.as_deref(), Some("other"));
+        assert_eq!(
+            storage.get_extension_setting(other_id, "theme")?.as_deref(),
+            Some("\"light\"")
+        );
         Ok(())
     }
 }

@@ -34,7 +34,9 @@ pub use context::{
 };
 pub use event_gateway::{EventGateway, ExtensionSubscriptionPolicy};
 pub use events::{EventBus, SameEvent};
-pub use extension_storage::{ExtensionStorageHandle, InstalledExtensionRecord};
+pub use extension_storage::{
+    ExtensionDataSnapshot, ExtensionStorageHandle, InstalledExtensionRecord,
+};
 pub use extensions::{
     CapabilityGrant, ExtensionDescriptor, ExtensionEntry, ExtensionId, ExtensionKind,
     ExtensionLogEntry, ExtensionLogLevel, ExtensionManifest, ExtensionRegistry,
