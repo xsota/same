@@ -3,23 +3,24 @@
 //! All WASM calls execute on dedicated background workers via `same_ext_wasm::WasmExtensionManager`;
 //! the GPUI thread only renders cached `DeclarativeUiTree` snapshots and dispatches async actions.
 
+use super::super::inline_ui_renderer::{
+    render_inline_ui_node, InlineRenderCtx, InlineUiEvent, InlineUiStore,
+};
 use super::super::{
-    accent_text, status_amber, status_green, status_red, MainView, NoteKind, RightTab, SameAppView,
-    SettingsSection, UiAsyncMsg,
+    status_red, MainView, NoteKind, RightTab, SameAppView, SettingsSection, UiAsyncMsg,
 };
 use crate::i18n::t;
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, AppContext as _, Context, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window,
+    div, px, AnyElement, AppContext as _, Context, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
-use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme};
+use gpui_component::input::InputState;
+use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use same_core::{InstalledExtensionRecord, Language, ThemeMode};
 use same_ext_api::{
     CapabilityGrant, DeclarativeUiTree, ExtensionLogEntry, ExtensionManifest,
-    ExtensionRuntimeStatus, UiActionResponse, UiAlign, UiButtonVariant, UiNode, UiTextSize, UiTone,
+    ExtensionRuntimeStatus, UiActionResponse, UiNode,
 };
 use same_ext_wasm::{
     ActiveContextSnapshot, ExtensionPackageManager, InstallSource, UpdateOutcome,
@@ -39,6 +40,7 @@ pub(in crate::app) struct WasmUiState {
     pub pending_input_values: HashMap<(String, String), String>,
     pub toggle_values: HashMap<(String, String), bool>,
     pub select_values: HashMap<(String, String), String>,
+    pub inline_store: InlineUiStore,
     pub capabilities_by_ext: HashMap<String, Vec<CapabilityGrant>>,
     pub logs_by_ext: HashMap<String, Vec<ExtensionLogEntry>>,
     pub settings_by_ext: HashMap<String, BTreeMap<String, String>>,
@@ -77,6 +79,7 @@ impl WasmUiState {
             pending_input_values: HashMap::new(),
             toggle_values: HashMap::new(),
             select_values: HashMap::new(),
+            inline_store: InlineUiStore::default(),
             capabilities_by_ext: HashMap::new(),
             logs_by_ext: HashMap::new(),
             settings_by_ext: HashMap::new(),
@@ -132,17 +135,6 @@ impl WasmUiState {
         self.capabilities_by_ext
             .get(ext_id)
             .is_some_and(|grants| grants.iter().any(|g| g.capability == "ui" && g.granted))
-    }
-}
-
-fn tone_color(tone: UiTone, theme: &Theme) -> Hsla {
-    match tone {
-        UiTone::Default => theme.foreground,
-        UiTone::Muted => theme.muted_foreground,
-        UiTone::Accent => accent_text().into(),
-        UiTone::Success => status_green().into(),
-        UiTone::Warning => status_amber().into(),
-        UiTone::Danger => status_red().into(),
     }
 }
 
@@ -301,13 +293,26 @@ impl SameAppView {
     }
 
     fn collect_tree_control_defaults(&mut self, ext_id: &str, node: &UiNode) {
+        self.wasm_ui.inline_store.collect_defaults(ext_id, node);
+        self.collect_tree_text_input_defaults(ext_id, node);
+    }
+
+    fn collect_tree_text_input_defaults(&mut self, ext_id: &str, node: &UiNode) {
         match node {
             UiNode::VStack { children, .. }
             | UiNode::HStack { children, .. }
             | UiNode::Card { children, .. }
-            | UiNode::Scroll { children, .. } => {
+            | UiNode::Scroll { children, .. }
+            | UiNode::Grid { children, .. } => {
                 for child in children {
-                    self.collect_tree_control_defaults(ext_id, child);
+                    self.collect_tree_text_input_defaults(ext_id, child);
+                }
+            }
+            UiNode::Accordion { sections } | UiNode::Tabs { tabs: sections } => {
+                for sec in sections {
+                    for child in &sec.children {
+                        self.collect_tree_text_input_defaults(ext_id, child);
+                    }
                 }
             }
             UiNode::TextInput {
@@ -372,6 +377,9 @@ impl SameAppView {
                 inputs_map.insert(key.clone(), serde_json::Value::String(val.clone()));
             }
         }
+        self.wasm_ui
+            .inline_store
+            .export_scope_values(extension_id, &mut inputs_map);
         let payload_json = serde_json::Value::Object(inputs_map).to_string();
         let manager = self.wasm_ui.manager.clone();
         let tx = self.ui_tx.clone();
@@ -495,6 +503,8 @@ impl SameAppView {
     }
 
     pub(in crate::app) fn fallback_if_wasm_disabled_or_faulted(&mut self, extension_id: &str) {
+        self.chat_inline.release();
+        self.feed.remeasure();
         if let MainView::WasmExtension {
             extension_id: ref active_ext,
             ..
@@ -698,6 +708,125 @@ impl SameAppView {
             .into_any_element()
     }
 
+    fn handle_wasm_inline_ui_event(
+        &mut self,
+        ext_id: &str,
+        surface_kind: &str,
+        surface_id: &str,
+        ev: InlineUiEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            InlineUiEvent::Action { action_id } => {
+                self.dispatch_wasm_ui_action(ext_id, surface_kind, surface_id, &action_id, cx);
+            }
+            InlineUiEvent::SetNumber {
+                state_key,
+                value,
+                action_id,
+            } => {
+                self.wasm_ui
+                    .inline_store
+                    .numbers
+                    .insert((ext_id.to_string(), state_key), value);
+                if let Some(aid) = action_id {
+                    self.dispatch_wasm_ui_action(ext_id, surface_kind, surface_id, &aid, cx);
+                }
+                cx.notify();
+            }
+            InlineUiEvent::SetBool {
+                state_key,
+                value,
+                action_id,
+            } => {
+                self.wasm_ui
+                    .toggle_values
+                    .insert((ext_id.to_string(), state_key.clone()), value);
+                self.wasm_ui
+                    .inline_store
+                    .booleans
+                    .insert((ext_id.to_string(), state_key), value);
+                if let Some(aid) = action_id {
+                    self.dispatch_wasm_ui_action(ext_id, surface_kind, surface_id, &aid, cx);
+                }
+                cx.notify();
+            }
+            InlineUiEvent::SetChoice {
+                state_key,
+                value,
+                action_id,
+            } => {
+                self.wasm_ui
+                    .select_values
+                    .insert((ext_id.to_string(), state_key.clone()), value.clone());
+                self.wasm_ui
+                    .inline_store
+                    .choices
+                    .insert((ext_id.to_string(), state_key), value);
+                if let Some(aid) = action_id {
+                    self.dispatch_wasm_ui_action(ext_id, surface_kind, surface_id, &aid, cx);
+                }
+                cx.notify();
+            }
+            InlineUiEvent::ToggleMultiChoice {
+                state_key,
+                value,
+                action_id,
+            } => {
+                self.wasm_ui
+                    .inline_store
+                    .toggle_checklist_item(ext_id, &state_key, &value);
+                if let Some(aid) = action_id {
+                    self.dispatch_wasm_ui_action(ext_id, surface_kind, surface_id, &aid, cx);
+                }
+                cx.notify();
+            }
+            InlineUiEvent::SelectTab { node_key, index } => {
+                self.wasm_ui
+                    .inline_store
+                    .active_tabs
+                    .insert(node_key, index);
+                cx.notify();
+            }
+            InlineUiEvent::ToggleAccordion { node_key, index } => {
+                self.wasm_ui
+                    .inline_store
+                    .toggle_accordion_section(&node_key, index);
+                cx.notify();
+            }
+            InlineUiEvent::SetChartKind { node_key, kind } => {
+                self.wasm_ui.inline_store.chart_kinds.insert(node_key, kind);
+                cx.notify();
+            }
+            InlineUiEvent::ToggleChartSeries {
+                node_key,
+                series_idx,
+            } => {
+                self.wasm_ui
+                    .inline_store
+                    .toggle_chart_series(&node_key, series_idx);
+                cx.notify();
+            }
+            InlineUiEvent::SelectDiagramNode { node_key, node_id } => {
+                match node_id {
+                    Some(id) => {
+                        self.wasm_ui
+                            .inline_store
+                            .active_diagram_nodes
+                            .insert(node_key, id);
+                    }
+                    None => {
+                        self.wasm_ui
+                            .inline_store
+                            .active_diagram_nodes
+                            .remove(&node_key);
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
     fn render_ui_node(
         &self,
         ext_id: &str,
@@ -708,437 +837,30 @@ impl SameAppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        match node {
-            UiNode::VStack {
-                gap,
-                padding,
-                children,
-            } => {
-                let mut col = div()
-                    .v_flex()
-                    .gap(px(*gap as f32))
-                    .when(*padding > 0, |d| d.p(px(*padding as f32)));
-                for (i, ch) in children.iter().enumerate() {
-                    col = col.child(self.render_ui_node(
-                        ext_id,
-                        surface_kind,
-                        surface_id,
-                        ch,
-                        idx * 31 + i + 1,
-                        cx,
-                    ));
-                }
-                col.into_any_element()
-            }
-            UiNode::HStack {
-                gap,
-                padding,
-                align,
-                wrap,
-                children,
-            } => {
-                let mut row = div()
-                    .h_flex()
-                    .gap(px(*gap as f32))
-                    .when(*padding > 0, |d| d.p(px(*padding as f32)))
-                    .when(*wrap, |d| d.flex_wrap());
-                row = match align {
-                    UiAlign::Start => row.items_start(),
-                    UiAlign::Center => row.items_center(),
-                    UiAlign::End => row.items_end(),
-                    UiAlign::Between => row.items_center().justify_between(),
-                };
-                for (i, ch) in children.iter().enumerate() {
-                    row = row.child(self.render_ui_node(
-                        ext_id,
-                        surface_kind,
-                        surface_id,
-                        ch,
-                        idx * 31 + i + 1,
-                        cx,
-                    ));
-                }
-                row.into_any_element()
-            }
-            UiNode::Card {
-                title,
-                subtitle,
-                children,
-            } => {
-                let mut card = div()
-                    .v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar);
-                if let Some(t_str) = title {
-                    card = card.child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(t_str.clone()),
-                    );
-                }
-                if let Some(sub) = subtitle {
-                    card = card.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(sub.clone()),
-                    );
-                }
-                for (i, ch) in children.iter().enumerate() {
-                    card = card.child(self.render_ui_node(
-                        ext_id,
-                        surface_kind,
-                        surface_id,
-                        ch,
-                        idx * 31 + i + 1,
-                        cx,
-                    ));
-                }
-                card.into_any_element()
-            }
-            UiNode::Scroll {
-                max_height,
-                children,
-            } => {
-                let mut sc = div()
-                    .id(SharedString::from(format!(
-                        "wasm-scroll-{ext_id}-{surface_kind}-{surface_id}-{idx}"
-                    )))
-                    .v_flex()
-                    .gap_2()
-                    .overflow_y_scroll()
-                    .when_some(*max_height, |d, mh| d.max_h(px(mh as f32)));
-                for (i, ch) in children.iter().enumerate() {
-                    sc = sc.child(self.render_ui_node(
-                        ext_id,
-                        surface_kind,
-                        surface_id,
-                        ch,
-                        idx * 31 + i + 1,
-                        cx,
-                    ));
-                }
-                sc.into_any_element()
-            }
-            UiNode::Text {
-                text,
-                size,
-                tone,
-                bold,
-            } => {
-                let mut d = div().text_color(tone_color(*tone, &theme));
-                d = match size {
-                    UiTextSize::Xs => d.text_xs(),
-                    UiTextSize::Sm => d.text_sm(),
-                    UiTextSize::Base => d.text_base(),
-                    UiTextSize::Lg => d.text_lg(),
-                };
-                if *bold {
-                    d = d.font_weight(gpui::FontWeight::SEMIBOLD);
-                }
-                d.child(text.clone()).into_any_element()
-            }
-            UiNode::Badge { text, tone } => {
-                let color = tone_color(*tone, &theme);
-                div()
-                    .px_1p5()
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(color.opacity(0.45))
-                    .bg(color.opacity(0.10))
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(color)
-                    .child(text.clone())
-                    .into_any_element()
-            }
-            UiNode::Markdown { text } => div()
-                .text_xs()
-                .text_color(theme.foreground)
-                .child(text.clone())
-                .into_any_element(),
-            UiNode::KeyValue { key, value, tone } => div()
-                .h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(key.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(tone_color(*tone, &theme))
-                        .child(value.clone()),
-                )
-                .into_any_element(),
-            UiNode::EmptyState { title, description } => div()
-                .v_flex()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .p_4()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(title.clone()),
-                )
-                .when_some(description.clone(), |d, desc| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(desc),
-                    )
-                })
-                .into_any_element(),
-            UiNode::Divider => div()
-                .h(px(1.0))
-                .w_full()
-                .bg(theme.border)
-                .into_any_element(),
-            UiNode::Spacer => div().flex_1().into_any_element(),
-            UiNode::Button {
-                id,
-                label,
-                action_id,
-                variant,
-                disabled,
-            } => {
-                let eid = ext_id.to_string();
-                let sk = surface_kind.to_string();
-                let sid = surface_id.to_string();
-                let aid = action_id.clone();
-                let btn = Button::new(SharedString::from(format!(
-                    "wasm-btn-{ext_id}-{surface_kind}-{surface_id}-{id}-{idx}"
-                )))
-                .small()
-                .label(label.clone());
-                let btn = match variant {
-                    UiButtonVariant::Primary => btn.primary(),
-                    UiButtonVariant::Outline => btn.outline(),
-                    UiButtonVariant::Ghost => btn.ghost(),
-                    UiButtonVariant::Danger => btn.danger(),
-                };
-                if *disabled {
-                    btn.into_any_element()
-                } else {
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        this.dispatch_wasm_ui_action(&eid, &sk, &sid, &aid, cx);
-                    }))
-                    .into_any_element()
-                }
-            }
-            UiNode::TextInput {
-                state_key,
-                value,
-                placeholder,
-                submit_action_id,
-                ..
-            } => {
-                let key = (ext_id.to_string(), state_key.clone());
-                if let Some(entity) = self.wasm_ui.input_states.get(&key) {
-                    let eid = ext_id.to_string();
-                    let sk = surface_kind.to_string();
-                    let sid = surface_id.to_string();
-                    let aid = submit_action_id.clone();
-                    let mut row = div()
-                        .h_flex()
-                        .gap_1()
-                        .w_full()
-                        .child(div().flex_1().min_w_0().child(Input::new(entity).small()));
-                    if let Some(action_id) = aid {
-                        row = row.child(
-                            Button::new(SharedString::from(format!(
-                                "wasm-input-submit-{ext_id}-{state_key}-{idx}"
-                            )))
-                            .small()
-                            .outline()
-                            .label("↵")
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.dispatch_wasm_ui_action(&eid, &sk, &sid, &action_id, cx);
-                                },
-                            )),
-                        );
-                    }
-                    row.into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(placeholder.clone().unwrap_or_else(|| value.clone()))
-                        .into_any_element()
-                }
-            }
-            UiNode::Toggle {
-                id,
-                state_key,
-                label,
-                checked,
-                action_id,
-            } => {
-                let current = self
-                    .wasm_ui
-                    .toggle_values
-                    .get(&(ext_id.to_string(), state_key.clone()))
-                    .copied()
-                    .unwrap_or(*checked);
-                let eid = ext_id.to_string();
-                let sk = surface_kind.to_string();
-                let sid = surface_id.to_string();
-                let key_name = state_key.clone();
-                let aid = action_id.clone();
-                Button::new(SharedString::from(format!(
-                    "wasm-toggle-{ext_id}-{id}-{idx}"
-                )))
-                .small()
-                .toggled(current)
-                .when(current, |b| b.primary())
-                .when(!current, |b| b.outline())
-                .label(format!("{} {}", if current { "☑" } else { "☐" }, label))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.wasm_ui
-                        .toggle_values
-                        .insert((eid.clone(), key_name.clone()), !current);
-                    if let Some(ref action_id) = aid {
-                        this.dispatch_wasm_ui_action(&eid, &sk, &sid, action_id, cx);
-                    }
-                    cx.notify();
-                }))
-                .into_any_element()
-            }
-            UiNode::Select {
-                id,
-                state_key,
-                options,
-                selected,
-                action_id,
-            } => {
-                let current = self
-                    .wasm_ui
-                    .select_values
-                    .get(&(ext_id.to_string(), state_key.clone()))
-                    .cloned()
-                    .or_else(|| selected.clone());
-                let mut row = div().h_flex().flex_wrap().gap_1();
-                for (opt_ix, opt) in options.iter().enumerate() {
-                    let is_sel = current.as_deref() == Some(opt.value.as_str());
-                    let eid = ext_id.to_string();
-                    let sk = surface_kind.to_string();
-                    let sid = surface_id.to_string();
-                    let key_name = state_key.clone();
-                    let val = opt.value.clone();
-                    let aid = action_id.clone();
-                    row = row.child(
-                        Button::new(SharedString::from(format!(
-                            "wasm-select-{ext_id}-{id}-{opt_ix}"
-                        )))
-                        .xsmall()
-                        .toggled(is_sel)
-                        .when(is_sel, |b| b.primary())
-                        .when(!is_sel, |b| b.outline())
-                        .label(opt.label.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.wasm_ui
-                                .select_values
-                                .insert((eid.clone(), key_name.clone()), val.clone());
-                            if let Some(ref action_id) = aid {
-                                this.dispatch_wasm_ui_action(&eid, &sk, &sid, action_id, cx);
-                            }
-                            cx.notify();
-                        })),
-                    );
-                }
-                row.into_any_element()
-            }
-            UiNode::List { id, items } => {
-                let mut list = div().v_flex().gap_1();
-                for (i, item) in items.iter().enumerate() {
-                    let eid = ext_id.to_string();
-                    let sk = surface_kind.to_string();
-                    let sid = surface_id.to_string();
-                    let action_id = item.action_id.clone();
-                    let mut row = div()
-                        .id(SharedString::from(format!(
-                            "wasm-list-{ext_id}-{id}-{}-{i}",
-                            item.id
-                        )))
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(if item.selected {
-                            accent_text().into()
-                        } else {
-                            theme.border
-                        })
-                        .bg(if item.selected {
-                            theme.accent.opacity(0.12)
-                        } else {
-                            theme.background
-                        })
-                        .child(
-                            div()
-                                .v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .truncate()
-                                        .child(item.title.clone()),
-                                )
-                                .when_some(item.subtitle.clone(), |d, sub| {
-                                    d.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(sub),
-                                    )
-                                }),
-                        )
-                        .when_some(item.badge.clone(), |d, b| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .px_1p5()
-                                    .rounded(px(4.0))
-                                    .text_color(tone_color(item.tone, &theme))
-                                    .bg(tone_color(item.tone, &theme).opacity(0.12))
-                                    .child(b),
-                            )
-                        });
-                    if let Some(aid) = action_id {
-                        row = row
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch_wasm_ui_action(&eid, &sk, &sid, &aid, cx);
-                            }));
-                    }
-                    list = list.child(row);
-                }
-                list.into_any_element()
-            }
-            _ => div().into_any_element(),
-        }
+        let surface_key = format!("wasm-{ext_id}-{surface_kind}-{surface_id}");
+        let available_width = match surface_kind {
+            "sidebar" => 240.0,
+            "panel" => 340.0,
+            _ => (self.viewport_width - 320.0).max(360.0),
+        };
+        let render_ctx = InlineRenderCtx {
+            scope_id: ext_id,
+            surface_key: &surface_key,
+            available_width,
+            lang: self.config.language,
+            theme: &theme,
+            store: &self.wasm_ui.inline_store,
+            text_inputs: &self.wasm_ui.input_states,
+        };
+        let view = cx.entity();
+        let eid = ext_id.to_string();
+        let sk = surface_kind.to_string();
+        let sid = surface_id.to_string();
+        render_inline_ui_node(&render_ctx, node, idx, move |ev, _window, cx| {
+            view.update(cx, |this, cx| {
+                this.handle_wasm_inline_ui_event(&eid, &sk, &sid, ev, cx);
+            });
+        })
     }
 
     pub(in crate::app) fn install_wasm_extension_async(&mut self, source: InstallSource) {
