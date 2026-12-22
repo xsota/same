@@ -100,6 +100,14 @@ fn inline_blocks_survive_list_layout_while_streaming(cx: &mut TestAppContext) {
         });
         draw(cx);
     }
+    // The streaming reply's closed block was drawn by the list, too.
+    app.read_with(cx, |this, _| {
+        let draft = &this.live_drafts[&session_id].id;
+        let mut blocks = this.chat_inline.blocks.borrow_mut();
+        assert!(blocks
+            .iter_mut()
+            .any(|(key, e)| &key.message_id == draft && matches!(e.outcome, Some(Ok(_)))));
+    });
 
     let _ = std::fs::remove_dir_all(&dir);
 }
