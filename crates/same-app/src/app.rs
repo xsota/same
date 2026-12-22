@@ -466,6 +466,18 @@ fn apply_markdown_body_sync(
 
 enum UiAsyncMsg {
     Event(SameEvent),
+    /// A WASM extension rendered one chat inline block.
+    ChatInlineRendered {
+        key: chat_inline_host::BlockKey,
+        stamp: u64,
+        result: Result<same_ext_api::DeclarativeUiTree, String>,
+    },
+    /// A WASM extension answered an action of one chat inline block.
+    ChatInlineActed {
+        key: chat_inline_host::BlockKey,
+        window: gpui::AnyWindowHandle,
+        result: Result<same_ext_api::UiActionResponse, String>,
+    },
     /// A chat prompt was composed off the UI thread; sent just before its
     /// agent starts.
     PromptPrepared {
@@ -832,6 +844,7 @@ pub struct SameAppView {
     /// Parsed plan-card markdown by message ID (bounded; cleared with
     /// `session_markdown_views`).
     plan_markdown_views: markdown_cache::MarkdownViewCache,
+    chat_inline: chat_inline_host::ChatInlineHost,
     pending_permissions: Vec<PermissionRequest>,
     /// Question cards waiting for answers.
     pending_inputs: Vec<PendingInput>,
@@ -1595,6 +1608,7 @@ impl SameAppView {
             live_markdown_view: None,
             session_markdown_views: VecDeque::new(),
             plan_markdown_views: markdown_cache::MarkdownViewCache::new(MAX_PLAN_MARKDOWN_VIEWS),
+            chat_inline: chat_inline_host::ChatInlineHost::new(),
             pending_permissions: vec![],
             pending_inputs: vec![],
             approval_focus: cx.focus_handle(),
@@ -2005,6 +2019,12 @@ impl SameAppView {
             return;
         };
         let body = draft.markdown_body();
+        // Replies with inline blocks are rendered segment by segment, so the
+        // whole body is not parsed here as well.
+        if self.has_chat_inline_blocks(body, true) {
+            self.live_markdown_view = None;
+            return;
+        }
         if let Some(view) = self.live_markdown_view.as_mut() {
             if view.session_id == sid && view.draft_id == draft.id {
                 if body.len() < view.synced_len && body.trim().is_empty() {
@@ -2061,7 +2081,10 @@ impl SameAppView {
         live_md: LiveMarkdownView,
         cx: &mut Context<Self>,
     ) {
-        if live_md.draft_id != msg_id || final_body.trim().is_empty() {
+        if live_md.draft_id != msg_id
+            || final_body.trim().is_empty()
+            || self.has_chat_inline_blocks(final_body, false)
+        {
             return;
         }
         let full_state = cx.new(|cx| TextViewState::markdown(final_body, cx));
@@ -2141,7 +2164,7 @@ impl SameAppView {
             )
         } else {
             let body = message_markdown_body(&msg.content);
-            if body.trim().is_empty() {
+            if body.trim().is_empty() || self.has_chat_inline_blocks(body, false) {
                 return None;
             }
             (msg.session_id.clone(), msg.id.clone(), body.to_string())
@@ -2421,6 +2444,7 @@ impl SameAppView {
             self.clear_turn_anchor();
             self.session_markdown_views.clear();
             self.plan_markdown_views.clear();
+            self.chat_inline.release();
             self.selected_tool_turn_id = None;
             self.tools_visible_limit = TOOLS_HISTORY_PAGE_SIZE;
             self.messages.clear();
@@ -2522,6 +2546,7 @@ impl SameAppView {
             self.messages.clear();
             self.session_markdown_views.clear();
             self.plan_markdown_views.clear();
+            self.chat_inline.release();
             self.live_markdown_view = None;
             self.selected_tool_turn_id = None;
             self.tools_visible_limit = TOOLS_HISTORY_PAGE_SIZE;
@@ -2586,6 +2611,7 @@ impl SameAppView {
         self.clear_turn_anchor();
         self.session_markdown_views.clear();
         self.plan_markdown_views.clear();
+        self.chat_inline.release();
         self.selected_tool_turn_id = None;
         self.tools_visible_limit = TOOLS_HISTORY_PAGE_SIZE;
         if let Some(sid) = self.selected_session_id.as_deref() {
@@ -4326,6 +4352,17 @@ impl SameAppView {
             }
             UiAsyncMsg::OpenFileLoaded(load) => {
                 return (self.on_file_loaded(load), false);
+            }
+            UiAsyncMsg::ChatInlineRendered { key, stamp, result } => {
+                return (self.apply_chat_inline_rendered(key, stamp, result), false);
+            }
+            UiAsyncMsg::ChatInlineActed {
+                key,
+                window,
+                result,
+            } => {
+                self.apply_chat_inline_acted(key, window, result, cx);
+                return (true, false);
             }
             UiAsyncMsg::WasmHost(ev) => {
                 self.handle_wasm_host_event(ev, cx);
@@ -11555,6 +11592,15 @@ impl SameAppView {
             })
             // Message content
             .when(!body.trim().is_empty(), |el| {
+                if let Some(blocks) =
+                    self.render_chat_inline_body(ix, msg, body, is_live, compact, cx)
+                {
+                    return el.child(
+                        div()
+                            .map(|el| if compact { el.text_xs() } else { el.text_sm() })
+                            .child(blocks),
+                    );
+                }
                 let text_view = if let Some(state) = cached_markdown {
                     TextView::new(state)
                 } else if let Some(state) = self.tracked_markdown_state(msg, is_live) {
@@ -13206,6 +13252,7 @@ impl Render for SameAppView {
         self.apply_pending_skill_editor_content(window, cx);
         self.ensure_input_fields(window, cx);
         self.ensure_wasm_input_fields(window, cx);
+        self.ensure_chat_inline_inputs(window, cx);
         self.ensure_active_wasm_surfaces_requested();
         if std::mem::take(&mut self.focus_settings_root) && self.active_view == MainView::Settings {
             self.commit_rename(cx);
@@ -13222,6 +13269,7 @@ impl Render for SameAppView {
         // Take keyboard answers on a new card, unless the user is typing or a modal overlay is open.
         let overlay_open = self.global_inbox.open
             || self.command_palette.open
+            || self.chat_inline.has_modal()
             || ext::NATIVE_UI_EXTENSIONS
                 .iter()
                 .any(|ext| ext.has_blocking_overlay(self))
@@ -13361,6 +13409,9 @@ impl Render for SameAppView {
                     } else if this.global_inbox.open {
                         this.close_global_inbox(window, cx);
                         cx.notify();
+                    } else if this.chat_inline.close_modal() {
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
                     } else if this.extensions_ui.pending_disable_id.is_some() {
                         this.cancel_disable_extension(cx);
                         window.focus(&this.focus_handle, cx);
@@ -13499,6 +13550,7 @@ impl Render for SameAppView {
                         },
                     ),
             )
+            .when_some(self.render_chat_inline_modal(cx), |el, d| el.child(d))
             .when_some(self.render_extension_disable_dialog(cx), |el, d| {
                 el.child(d)
             })

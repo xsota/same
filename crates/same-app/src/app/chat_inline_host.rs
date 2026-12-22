@@ -1,1 +1,935 @@
 //! Routes inline chat fences and mediates block-scoped state and user actions.
+//!
+//! An extension only ever receives the body and local state of one block. Every
+//! cache here is a capped LRU, nothing runs on a timer or a thread of its own,
+//! and all of it is dropped on session switch and extension changes. WASM calls
+//! go to the runtime's blocking pool and come back through `UiAsyncMsg`.
+
+mod lru;
+mod split;
+mod view;
+
+use super::inline_ui_renderer::svg_view::SvgImageCache;
+use super::inline_ui_renderer::{InlineUiEvent, InlineUiStore};
+use super::markdown_cache::MarkdownViewCache;
+use super::{MainView, NoteKind, SameAppView, UiAsyncMsg};
+use crate::i18n::t;
+use gpui::{AppContext as _, ClipboardItem, Context, Entity, Pixels, Window};
+use gpui_component::input::InputState;
+use lru::Lru;
+use same_core::{ColorTheme, Language, ThemeMode};
+use same_ext_api::{
+    ChatInlineActionContext, ChatInlineLanguage, ChatInlineRenderContext, ChatInlineTheme,
+    DeclarativeUiTree, UiActionResponse, UiNode, CHAT_INLINE_SURFACE_KIND,
+    MAX_CHAT_INLINE_BLOCK_BYTES, MAX_CHAT_INLINE_STATE_BYTES,
+};
+use same_ext_generative_ui as generative_ui;
+use serde_json::{Map, Value};
+use split::{Block, Segment};
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+const MAX_CACHED_TREES: usize = 64;
+const MAX_CACHED_STATES: usize = 64;
+const MAX_CACHED_VIEW_STATES: usize = 256;
+const MAX_CACHED_MARKDOWN_SEGMENTS: usize = 128;
+/// SVG images kept per cached block, so that evicting a block frees them.
+const MAX_SVG_IMAGES_PER_BLOCK: usize = 2;
+/// A streaming snapshot is re-parsed only after the body grew by this much.
+const SNAPSHOT_STEP_BYTES: usize = 256;
+
+type Tree = Rc<DeclarativeUiTree>;
+type Outcome = Result<Tree, String>;
+
+/// Official native contributions to the chat inline surface.
+const NATIVE_INLINE: &[(&str, &str)] = &[(generative_ui::EXTENSION_ID, generative_ui::FENCE)];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route {
+    fence: String,
+    extension_id: String,
+    native: bool,
+    /// Other active extensions that claim the same fence and were not chosen.
+    conflicts: Vec<String>,
+}
+
+/// One owner per fence: official native extensions win, then the smallest id.
+fn route_table(native: &[(&str, &str)], wasm: &[(&str, &str)]) -> Vec<Route> {
+    let mut wasm = wasm.to_vec();
+    wasm.sort_unstable();
+    let claims = native
+        .iter()
+        .map(|claim| (claim, true))
+        .chain(wasm.iter().map(|claim| (claim, false)));
+    let mut routes: Vec<Route> = Vec::new();
+    for (&(extension_id, fence), native) in claims {
+        match routes.iter_mut().find(|r| r.fence == fence) {
+            Some(route) => route.conflicts.push(extension_id.to_string()),
+            None => routes.push(Route {
+                fence: fence.to_string(),
+                extension_id: extension_id.to_string(),
+                native,
+                conflicts: Vec::new(),
+            }),
+        }
+    }
+    routes
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct BlockKey {
+    session_id: String,
+    message_id: String,
+    block: u32,
+}
+
+impl BlockKey {
+    fn element_id(&self) -> String {
+        format!("inline-{}-{}", self.message_id, self.block)
+    }
+}
+
+/// Where a block was last painted, for remeasuring after late changes.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    ix: usize,
+    compact: bool,
+}
+
+struct BlockEntry {
+    /// Inputs that produced (or are producing) `outcome`; 0 = none yet.
+    stamp: u64,
+    outcome: Option<Outcome>,
+    pending: bool,
+    acting: bool,
+    extension_id: String,
+    fence: String,
+    body: String,
+    streaming: bool,
+    live: bool,
+    snapshot_len: usize,
+    row: Row,
+    /// The live native block, so derived values are only re-evaluated on change.
+    native: Option<Box<generative_ui::Block>>,
+    /// Control values and view state (tabs, chart toggles, SVG images).
+    store: Rc<RefCell<InlineUiStore>>,
+    /// Text fields, keyed as the renderer expects: (scope, state key).
+    inputs: HashMap<(String, String), Entity<InputState>>,
+    /// The tree value each text field was last set to.
+    seeded: HashMap<String, String>,
+}
+
+impl BlockEntry {
+    fn new(row: Row) -> Self {
+        Self {
+            stamp: 0,
+            outcome: None,
+            pending: false,
+            acting: false,
+            extension_id: String::new(),
+            fence: String::new(),
+            body: String::new(),
+            streaming: false,
+            live: false,
+            snapshot_len: 0,
+            row,
+            native: None,
+            store: Rc::new(RefCell::new(InlineUiStore {
+                svg_cache: SvgImageCache::new(MAX_SVG_IMAGES_PER_BLOCK),
+                ..InlineUiStore::default()
+            })),
+            inputs: HashMap::new(),
+            seeded: HashMap::new(),
+        }
+    }
+
+    /// Shows `tree`, whose control values now are the source of truth.
+    fn show(&mut self, scope: &str, tree: DeclarativeUiTree) {
+        let mut store = self.store.borrow_mut();
+        store.numbers.clear();
+        store.booleans.clear();
+        store.choices.clear();
+        store.multi_choices.clear();
+        store.collect_defaults(scope, &tree.root);
+        drop(store);
+        self.outcome = Some(Ok(Rc::new(tree)));
+    }
+}
+
+struct TextField<'a> {
+    state_key: &'a str,
+    value: &'a str,
+    placeholder: Option<&'a str>,
+}
+
+fn text_fields<'a>(node: &'a UiNode, out: &mut Vec<TextField<'a>>) {
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Grid { children, .. } => children.iter().for_each(|c| text_fields(c, out)),
+        UiNode::Accordion { sections } | UiNode::Tabs { tabs: sections } => sections
+            .iter()
+            .flat_map(|s| &s.children)
+            .for_each(|c| text_fields(c, out)),
+        UiNode::TextInput {
+            state_key,
+            value,
+            placeholder,
+            ..
+        } => out.push(TextField {
+            state_key,
+            value,
+            placeholder: placeholder.as_deref(),
+        }),
+        _ => {}
+    }
+}
+
+fn is_blank(tree: &DeclarativeUiTree) -> bool {
+    matches!(&tree.root, UiNode::VStack { children, .. } if children.is_empty())
+}
+
+#[derive(Default, Clone)]
+struct BlockUi {
+    show_source: bool,
+    collapsed: bool,
+    /// A prompt proposed by the block, waiting for the user's confirmation.
+    confirm_submit: Option<String>,
+    /// Last painted height, reserved while the content is still changing.
+    height: Rc<Cell<Pixels>>,
+}
+
+pub(super) struct ChatInlineHost {
+    blocks: RefCell<Lru<BlockKey, BlockEntry>>,
+    ui: RefCell<Lru<BlockKey, BlockUi>>,
+    states: RefCell<Lru<BlockKey, Map<String, Value>>>,
+    markdown: MarkdownViewCache,
+    modal: Option<BlockKey>,
+}
+
+impl ChatInlineHost {
+    pub(super) fn new() -> Self {
+        Self {
+            blocks: RefCell::new(Lru::new(MAX_CACHED_TREES)),
+            ui: RefCell::new(Lru::new(MAX_CACHED_VIEW_STATES)),
+            states: RefCell::new(Lru::new(MAX_CACHED_STATES)),
+            markdown: MarkdownViewCache::new(MAX_CACHED_MARKDOWN_SEGMENTS),
+            modal: None,
+        }
+    }
+
+    /// Frees everything. Saved block state stays in storage.
+    pub(super) fn release(&mut self) {
+        self.blocks.get_mut().clear();
+        self.ui.get_mut().clear();
+        self.states.get_mut().clear();
+        self.markdown.clear();
+        self.modal = None;
+    }
+
+    pub(super) fn close_modal(&mut self) -> bool {
+        self.modal.take().is_some()
+    }
+
+    pub(super) fn has_modal(&self) -> bool {
+        self.modal.is_some()
+    }
+
+    fn view_state(&self, key: &BlockKey) -> BlockUi {
+        self.ui
+            .borrow_mut()
+            .get_or_insert_with(key, BlockUi::default)
+            .clone()
+    }
+
+    fn update_view_state(&self, key: &BlockKey, update: impl FnOnce(&mut BlockUi)) {
+        update(
+            self.ui
+                .borrow_mut()
+                .get_or_insert_with(key, BlockUi::default),
+        );
+    }
+}
+
+fn hash_of(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    // 0 means "nothing computed yet".
+    hasher.finish().max(1)
+}
+
+fn inline_theme(color: ColorTheme, mode: ThemeMode) -> ChatInlineTheme {
+    use ChatInlineTheme as T;
+    match (color, mode) {
+        (ColorTheme::Ocean, ThemeMode::Dark) => T::OceanDark,
+        (ColorTheme::Ocean, ThemeMode::Light) => T::OceanLight,
+        (ColorTheme::Classic, ThemeMode::Dark) => T::ClassicDark,
+        (ColorTheme::Classic, ThemeMode::Light) => T::ClassicLight,
+        (ColorTheme::Twilight, ThemeMode::Dark) => T::TwilightDark,
+        (ColorTheme::Twilight, ThemeMode::Light) => T::TwilightLight,
+        (ColorTheme::Sakura, ThemeMode::Dark) => T::SakuraDark,
+        (ColorTheme::Sakura, ThemeMode::Light) => T::SakuraLight,
+    }
+}
+
+impl SameAppView {
+    fn chat_inline_routes(&self) -> Vec<Route> {
+        let native: Vec<(&str, &str)> = NATIVE_INLINE
+            .iter()
+            .copied()
+            .filter(|(id, _)| self.extensions_ui.is_enabled(id))
+            .collect();
+        let wasm: Vec<(&str, &str)> = self
+            .active_wasm_ui_manifests()
+            .into_iter()
+            .flat_map(|m| {
+                m.contributions
+                    .chat_inline
+                    .iter()
+                    .map(|c| (m.id.as_str(), c.fence.as_str()))
+            })
+            .collect();
+        route_table(&native, &wasm)
+    }
+
+    /// The segments of an assistant body that holds at least one routed block;
+    /// `None` leaves the message to the ordinary Markdown path.
+    fn chat_inline_segments(
+        &self,
+        body: &str,
+        streaming: bool,
+    ) -> Option<(Vec<Segment>, Vec<Route>)> {
+        if !body.contains("```") && !body.contains("~~~") {
+            return None;
+        }
+        let routes = self.chat_inline_routes();
+        let segments = split::split(body, |f| routes.iter().any(|r| r.fence == f), streaming);
+        segments
+            .iter()
+            .any(|s| matches!(s, Segment::Block(_)))
+            .then_some((segments, routes))
+    }
+
+    pub(super) fn has_chat_inline_blocks(&self, body: &str, streaming: bool) -> bool {
+        self.chat_inline_segments(body, streaming).is_some()
+    }
+
+    fn chat_inline_language(&self) -> ChatInlineLanguage {
+        match self.config.language {
+            Language::Ja => ChatInlineLanguage::Ja,
+            Language::En => ChatInlineLanguage::En,
+        }
+    }
+
+    fn chat_inline_context(
+        &self,
+        body: &str,
+        streaming: bool,
+        local_state: Map<String, Value>,
+    ) -> ChatInlineRenderContext {
+        ChatInlineRenderContext {
+            block_body: body.to_string(),
+            language: self.chat_inline_language(),
+            theme: inline_theme(self.config.color_theme, self.config.theme),
+            streaming,
+            local_state,
+        }
+    }
+
+    fn chat_inline_state(&self, key: &BlockKey, stored: bool) -> Map<String, Value> {
+        let mut states = self.chat_inline.states.borrow_mut();
+        if let Some(state) = states.get(key) {
+            return state.clone();
+        }
+        // A live reply has no message row yet, hence no saved state.
+        if !stored {
+            return Map::new();
+        }
+        let state = self
+            .storage
+            .load_chat_inline_state(&key.session_id, &key.message_id, key.block)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        states.insert(key.clone(), state.clone());
+        state
+    }
+
+    /// Returns the outcome to show for a block, computing or requesting it when
+    /// its inputs changed. `None` means "show the placeholder".
+    fn resolve_chat_inline_block(
+        &self,
+        key: &BlockKey,
+        block: &Block,
+        route: &Route,
+        live: bool,
+        row: Row,
+    ) -> (Option<Outcome>, bool) {
+        let state = self.chat_inline_state(key, !live);
+        let mut blocks = self.chat_inline.blocks.borrow_mut();
+        let entry = blocks.get_or_insert_with(key, || BlockEntry::new(row));
+        entry.row = row;
+        if entry.extension_id != route.extension_id {
+            *entry = BlockEntry::new(row);
+            entry.extension_id = route.extension_id.clone();
+        }
+        entry.fence = block.fence.clone();
+        entry.streaming = !block.closed;
+        entry.live = live;
+        if entry.body != block.body {
+            entry.body = block.body.clone();
+        }
+        if block.body.len() > MAX_CHAT_INLINE_BLOCK_BYTES {
+            let error = t(
+                self.config.language,
+                "ブロックがサイズ上限を超えています",
+                "The block exceeds the size limit",
+            );
+            entry.stamp = 0;
+            entry.pending = false;
+            entry.outcome = Some(Err(error.to_string()));
+            return (entry.outcome.clone(), false);
+        }
+
+        if !block.closed {
+            // WASM extensions are not called per delta; only the native engine
+            // draws snapshots while the body grows.
+            let grown = block.body.len() >= entry.snapshot_len + SNAPSHOT_STEP_BYTES;
+            if route.native && grown {
+                entry.snapshot_len = block.body.len();
+                let context = self.chat_inline_context(&block.body, true, state);
+                let rendered = generative_ui::render(context);
+                if !rendered.fallback && !is_blank(&rendered.tree) {
+                    entry.show(&key.element_id(), rendered.tree);
+                }
+            }
+            return (entry.outcome.clone(), true);
+        }
+
+        let stamp = self.chat_inline_stamp(&block.body, &state);
+        if entry.stamp != stamp && !entry.pending {
+            entry.stamp = stamp;
+            let context = self.chat_inline_context(&block.body, false, state);
+            if route.native {
+                let mut native = generative_ui::Block::new(context);
+                let rendered = native.render();
+                if rendered.fallback {
+                    let reason = rendered.diagnostics.into_iter().next();
+                    entry.native = None;
+                    entry.outcome = Some(Err(reason.unwrap_or_default()));
+                } else {
+                    entry.native = Some(Box::new(native));
+                    entry.show(&key.element_id(), rendered.tree);
+                }
+            } else {
+                entry.pending = true;
+                self.request_chat_inline_render(key.clone(), stamp, route, context);
+            }
+        }
+        (entry.outcome.clone(), entry.pending)
+    }
+
+    fn chat_inline_stamp(&self, body: &str, state: &Map<String, Value>) -> u64 {
+        hash_of((
+            body,
+            self.config.language == Language::Ja,
+            format!("{:?}{:?}", self.config.color_theme, self.config.theme),
+            serde_json::to_string(state).unwrap_or_default(),
+        ))
+    }
+
+    fn request_chat_inline_render(
+        &self,
+        key: BlockKey,
+        stamp: u64,
+        route: &Route,
+        context: ChatInlineRenderContext,
+    ) {
+        let manager = self.wasm_ui.manager.clone();
+        let tx = self.ui_tx.clone();
+        let extension_id = route.extension_id.clone();
+        let fence = route.fence.clone();
+        self.rt.spawn_blocking(move || {
+            let result = serde_json::to_string(&context)
+                .map_err(anyhow::Error::from)
+                .and_then(|json| {
+                    manager.render_surface(&extension_id, CHAT_INLINE_SURFACE_KIND, &fence, &json)
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiAsyncMsg::ChatInlineRendered { key, stamp, result });
+        });
+    }
+
+    /// Applies a WASM render; results for released or newer blocks are dropped.
+    pub(super) fn apply_chat_inline_rendered(
+        &mut self,
+        key: BlockKey,
+        stamp: u64,
+        result: Result<DeclarativeUiTree, String>,
+    ) -> bool {
+        let row = {
+            let mut blocks = self.chat_inline.blocks.borrow_mut();
+            let Some(entry) = blocks.get(&key) else {
+                return false;
+            };
+            entry.pending = false;
+            if entry.stamp != stamp {
+                return true;
+            }
+            match result {
+                Ok(tree) => entry.show(&key.element_id(), tree),
+                Err(error) => entry.outcome = Some(Err(error)),
+            }
+            entry.row
+        };
+        self.remeasure_chat_inline(&key, row);
+        true
+    }
+
+    fn remeasure_chat_inline(&self, key: &BlockKey, row: Row) {
+        if row.compact {
+            self.remeasure_leader_feed_item(row.ix);
+        } else if self.is_selected_session(&key.session_id) {
+            match self.messages.get(row.ix) {
+                Some(m) if m.id == key.message_id => self.remeasure_feed_item(row.ix),
+                _ => self.mark_feed_tail_dirty(),
+            }
+        }
+    }
+
+    fn chat_inline_changed(&mut self, key: &BlockKey, cx: &mut Context<Self>) {
+        let row = self.chat_inline.blocks.borrow_mut().get(key).map(|e| e.row);
+        if let Some(row) = row {
+            self.remeasure_chat_inline(key, row);
+        }
+        cx.notify();
+    }
+
+    /// Creates and updates the text fields of rendered blocks. Needs the window,
+    /// so it runs from the root render rather than from the feed items.
+    pub(super) fn ensure_chat_inline_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (key, entry) in self.chat_inline.blocks.get_mut().iter_mut() {
+            let Some(Ok(tree)) = entry.outcome.clone() else {
+                continue;
+            };
+            let mut fields = Vec::new();
+            text_fields(&tree.root, &mut fields);
+            for field in fields {
+                let input = entry
+                    .inputs
+                    .entry((key.element_id(), field.state_key.to_string()))
+                    .or_insert_with(|| {
+                        let placeholder = field.placeholder.unwrap_or_default().to_string();
+                        cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+                    });
+                // Only a changed tree value replaces what the user typed.
+                if entry.seeded.get(field.state_key).map(String::as_str) != Some(field.value) {
+                    let value = field.value.to_string();
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                    entry
+                        .seeded
+                        .insert(field.state_key.to_string(), field.value.to_string());
+                }
+            }
+        }
+    }
+
+    /// A widget of a rendered block was used: view changes stay in the block's
+    /// store, everything else becomes an action of the owning extension.
+    fn chat_inline_event(
+        &mut self,
+        key: BlockKey,
+        event: InlineUiEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((store, inputs)) = self
+            .chat_inline
+            .blocks
+            .borrow_mut()
+            .get(&key)
+            .map(|e| (Rc::clone(&e.store), e.inputs.clone()))
+        else {
+            return;
+        };
+        let scope = key.element_id();
+        let action = {
+            let mut store = store.borrow_mut();
+            match event {
+                InlineUiEvent::Action { action_id } => {
+                    let mut values = Map::new();
+                    store.export_scope_values(&scope, &mut values);
+                    for ((_, state_key), input) in &inputs {
+                        let text = input.read(cx).value().to_string();
+                        values.insert(state_key.clone(), text.into());
+                    }
+                    // Submitting one field sends just its text.
+                    let submitted = action_id
+                        .strip_prefix("set:")
+                        .filter(|k| inputs.contains_key(&(scope.clone(), k.to_string())))
+                        .and_then(|k| values.get(k).cloned());
+                    let input = submitted.unwrap_or(Value::Object(values));
+                    Some((action_id, input))
+                }
+                InlineUiEvent::SetNumber {
+                    state_key,
+                    value,
+                    action_id,
+                } => {
+                    store.numbers.insert((scope, state_key), value);
+                    action_id.map(|id| (id, value.into()))
+                }
+                InlineUiEvent::SetBool {
+                    state_key,
+                    value,
+                    action_id,
+                } => {
+                    store.booleans.insert((scope, state_key), value);
+                    action_id.map(|id| (id, value.into()))
+                }
+                InlineUiEvent::SetChoice {
+                    state_key,
+                    value,
+                    action_id,
+                } => {
+                    store.choices.insert((scope, state_key), value.clone());
+                    action_id.map(|id| (id, value.into()))
+                }
+                InlineUiEvent::ToggleMultiChoice {
+                    state_key,
+                    value,
+                    action_id,
+                } => {
+                    store.toggle_checklist_item(&scope, &state_key, &value);
+                    let selected = store.multi_choices.get(&(scope, state_key)).cloned();
+                    action_id.map(|id| (id, selected.unwrap_or_default().into()))
+                }
+                InlineUiEvent::SelectTab { node_key, index } => {
+                    store.active_tabs.insert(node_key, index);
+                    None
+                }
+                InlineUiEvent::ToggleAccordion { node_key, index } => {
+                    store.toggle_accordion_section(&node_key, index);
+                    None
+                }
+                InlineUiEvent::SetChartKind { node_key, kind } => {
+                    store.chart_kinds.insert(node_key, kind);
+                    None
+                }
+                InlineUiEvent::ToggleChartSeries {
+                    node_key,
+                    series_idx,
+                } => {
+                    store.toggle_chart_series(&node_key, series_idx);
+                    None
+                }
+                InlineUiEvent::SelectDiagramNode { node_key, node_id } => {
+                    match node_id {
+                        Some(id) => store.active_diagram_nodes.insert(node_key, id),
+                        None => store.active_diagram_nodes.remove(&node_key),
+                    };
+                    None
+                }
+            }
+        };
+        match action {
+            Some((action_id, input)) => self.chat_inline_action(key, action_id, input, window, cx),
+            None => self.chat_inline_changed(&key, cx),
+        }
+    }
+
+    fn chat_inline_action(
+        &mut self,
+        key: BlockKey,
+        action_id: String,
+        input: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.chat_inline_state(&key, true);
+        let (extension_id, fence, body, native_result) = {
+            let mut blocks = self.chat_inline.blocks.borrow_mut();
+            let Some(entry) = blocks.get(&key) else {
+                return;
+            };
+            // Only finished blocks act, one action at a time.
+            if entry.live || entry.streaming || entry.pending || entry.acting {
+                return;
+            }
+            let native_result = entry.native.as_mut().map(|native| {
+                native
+                    .dispatch(&action_id, &input)
+                    .map_err(|e| format!("{e:#}"))
+            });
+            (
+                entry.extension_id.clone(),
+                entry.fence.clone(),
+                entry.body.clone(),
+                native_result,
+            )
+        };
+        // The extension may have been disabled since the block was drawn.
+        let routes = self.chat_inline_routes();
+        let Some(route) = routes
+            .iter()
+            .find(|r| r.fence == fence && r.extension_id == extension_id)
+        else {
+            return;
+        };
+        if route.native {
+            if let Some(result) = native_result {
+                self.finish_chat_inline_action(key, result, window, cx);
+            }
+            return;
+        }
+        let action = ChatInlineActionContext {
+            context: self.chat_inline_context(&body, false, state),
+            input,
+        };
+        if let Some(entry) = self.chat_inline.blocks.borrow_mut().get(&key) {
+            entry.acting = true;
+        }
+        let manager = self.wasm_ui.manager.clone();
+        let tx = self.ui_tx.clone();
+        let handle = window.window_handle();
+        self.rt.spawn_blocking(move || {
+            let result = serde_json::to_string(&action)
+                .map_err(anyhow::Error::from)
+                .and_then(|json| {
+                    manager.invoke_ui_action(
+                        &extension_id,
+                        CHAT_INLINE_SURFACE_KIND,
+                        &fence,
+                        &action_id,
+                        &json,
+                    )
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiAsyncMsg::ChatInlineActed {
+                key,
+                window: handle,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn apply_chat_inline_acted(
+        &mut self,
+        key: BlockKey,
+        window: gpui::AnyWindowHandle,
+        result: Result<UiActionResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.chat_inline.blocks.borrow_mut().get(&key) {
+            Some(entry) if entry.acting => entry.acting = false,
+            // Released meanwhile (session switch, extension disabled).
+            _ => return,
+        }
+        // Setting the composer text needs the window, which this pump lacks.
+        let view = cx.entity();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.finish_chat_inline_action(key, result, window, cx)
+                });
+            });
+        });
+    }
+
+    fn finish_chat_inline_action(
+        &mut self,
+        key: BlockKey,
+        result: Result<UiActionResponse, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let response = match result {
+            Ok(response) => response,
+            Err(err) => {
+                self.note(NoteKind::Error, err);
+                cx.notify();
+                return;
+            }
+        };
+        let lang = self.config.language;
+        if response.reset || response.state_patch.is_some() {
+            let mut state = if response.reset {
+                Map::new()
+            } else {
+                self.chat_inline_state(&key, true)
+            };
+            for (name, value) in response.state_patch.into_iter().flatten() {
+                if value.is_null() {
+                    state.remove(&name);
+                } else {
+                    state.insert(name, value);
+                }
+            }
+            self.save_chat_inline_state(&key, state);
+        }
+        if let Some(tree) = response.tree {
+            let state = self.chat_inline_state(&key, true);
+            let body = self
+                .chat_inline
+                .blocks
+                .borrow_mut()
+                .get(&key)
+                .map(|e| e.body.clone());
+            if let Some(body) = body {
+                // The tree already reflects the new state: no second render.
+                let stamp = self.chat_inline_stamp(&body, &state);
+                if let Some(entry) = self.chat_inline.blocks.borrow_mut().get(&key) {
+                    entry.stamp = stamp;
+                    entry.show(&key.element_id(), tree);
+                }
+            }
+        }
+        // Clipboard and composer effects only reach the chat the user is on.
+        let on_screen =
+            self.active_view == MainView::Chat && self.is_selected_session(&key.session_id);
+        if on_screen {
+            if let Some(text) = response.copy {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.note(NoteKind::Info, t(lang, "コピーしました", "Copied"));
+            }
+            if let Some(draft) = response.draft_prompt {
+                if self.prompt_input.read(cx).value().trim().is_empty() {
+                    self.prompt_input
+                        .update(cx, |input, cx| input.set_value(draft, window, cx));
+                } else {
+                    self.note(
+                        NoteKind::Info,
+                        t(
+                            lang,
+                            "入力欄が空でないため下書きを挿入しませんでした",
+                            "The draft was not inserted because the composer is not empty",
+                        ),
+                    );
+                }
+            }
+            if let Some(prompt) = response.submit {
+                self.chat_inline
+                    .update_view_state(&key, |ui| ui.confirm_submit = Some(prompt));
+            }
+        }
+        self.chat_inline_changed(&key, cx);
+    }
+
+    fn save_chat_inline_state(&mut self, key: &BlockKey, state: Map<String, Value>) {
+        let result = if state.is_empty() {
+            self.storage
+                .delete_chat_inline_state(&key.session_id, &key.message_id, key.block)
+                .map(|_| ())
+        } else if serde_json::to_vec(&state).map_or(0, |v| v.len()) > MAX_CHAT_INLINE_STATE_BYTES {
+            Err(anyhow::anyhow!("chat inline state exceeds byte limit"))
+        } else {
+            self.storage
+                .save_chat_inline_state(&key.session_id, &key.message_id, key.block, &state)
+        };
+        match result {
+            Ok(()) => self
+                .chat_inline
+                .states
+                .borrow_mut()
+                .insert(key.clone(), state),
+            Err(err) => self.note(NoteKind::Error, format!("{err:#}")),
+        }
+    }
+
+    fn reset_chat_inline_block(&mut self, key: &BlockKey, cx: &mut Context<Self>) {
+        self.save_chat_inline_state(key, Map::new());
+        self.chat_inline
+            .update_view_state(key, |ui| ui.confirm_submit = None);
+        if let Some(entry) = self.chat_inline.blocks.borrow_mut().get(key) {
+            entry.stamp = 0;
+        }
+        self.chat_inline_changed(key, cx);
+    }
+
+    /// The user confirmed a prompt proposed by a block. It goes through the
+    /// ordinary composer path, so it can never answer an approval.
+    fn confirm_chat_inline_submit(
+        &mut self,
+        key: &BlockKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.config.language;
+        let Some(prompt) = self.chat_inline.view_state(key).confirm_submit else {
+            return;
+        };
+        let busy = self.is_session_running(&key.session_id)
+            || !self.prompt_input.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.selected_prompt_skills.is_empty();
+        let refusal =
+            if self.active_view != MainView::Chat || !self.is_selected_session(&key.session_id) {
+                return;
+            } else if busy {
+                Some(t(
+                    lang,
+                    "応答の完了を待ち、入力欄と添付を空にしてから送信してください",
+                    "Wait for the reply to finish and empty the composer and attachments first",
+                ))
+            } else if prompt.trim_start().starts_with('/') {
+                Some(t(
+                    lang,
+                    "生成 UI からコマンドは送信できません",
+                    "Generated UI cannot send commands",
+                ))
+            } else {
+                None
+            };
+        if let Some(message) = refusal {
+            self.note(NoteKind::Info, message);
+            cx.notify();
+            return;
+        }
+        self.chat_inline
+            .update_view_state(key, |ui| ui.confirm_submit = None);
+        self.prompt_input
+            .update(cx, |input, cx| input.set_value(prompt, window, cx));
+        self.send_current_prompt(window, cx);
+        self.chat_inline_changed(key, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_wins_and_conflicts_are_reported() {
+        let routes = route_table(
+            &[("same.generative-ui", "same-ui")],
+            &[("dev.b", "chart"), ("dev.z", "same-ui"), ("dev.a", "chart")],
+        );
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].extension_id, "same.generative-ui");
+        assert!(routes[0].native);
+        assert_eq!(routes[0].conflicts, vec!["dev.z"]);
+        assert_eq!(routes[1].extension_id, "dev.a");
+        assert_eq!(routes[1].conflicts, vec!["dev.b"]);
+    }
+
+    #[test]
+    fn every_theme_maps_to_its_own_inline_theme() {
+        let mut seen = Vec::new();
+        for color in ColorTheme::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let theme = inline_theme(color, mode);
+                assert!(!seen.contains(&theme));
+                seen.push(theme);
+            }
+        }
+    }
+}

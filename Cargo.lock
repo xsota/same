@@ -6348,6 +6348,7 @@ dependencies = [
  "same-agent",
  "same-core",
  "same-ext-api",
+ "same-ext-generative-ui",
  "same-ext-quest",
  "same-ext-wasm",
  "same-mcp",

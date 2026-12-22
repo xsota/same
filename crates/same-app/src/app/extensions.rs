@@ -37,7 +37,7 @@ pub(super) struct ExtensionsReload {
 
 impl ExtensionsUiState {
     pub(super) fn new(storage: &Storage) -> Self {
-        let registry = same_ext_quest::extension_registry();
+        let registry = official_registry();
         let entries = registry.list(storage).unwrap_or_default();
         let enabled = cached_enabled_flags(&registry, storage);
         Self {
@@ -54,6 +54,16 @@ impl ExtensionsUiState {
     pub(super) fn is_enabled(&self, id: &str) -> bool {
         self.enabled.get(id).copied().unwrap_or(false)
     }
+}
+
+/// Every official native extension shipped with the app.
+fn official_registry() -> ExtensionRegistry {
+    let quest = same_ext_quest::extension_registry()
+        .get("same.quest")
+        .cloned()
+        .expect("same.quest is bundled");
+    ExtensionRegistry::from_descriptors(vec![quest, same_ext_generative_ui::descriptor()])
+        .expect("bundled extension ids are unique")
 }
 
 fn cached_enabled_flags(registry: &ExtensionRegistry, storage: &Storage) -> HashMap<String, bool> {
@@ -240,6 +250,9 @@ impl SameAppView {
 
         self.refresh_extensions_state();
         self.sync_wasm_active_context();
+        // Fence routing may have changed: drop inline caches and lay out again.
+        self.chat_inline.release();
+        self.feed.remeasure();
         cx.notify();
     }
 

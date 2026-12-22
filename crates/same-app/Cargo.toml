@@ -32,6 +32,7 @@ gpui-kit-assets.workspace = true
 notify-rust.workspace = true
 same-core.workspace = true
 same-ext-api.workspace = true
+same-ext-generative-ui.workspace = true
 same-ext-quest.workspace = true
 same-ext-wasm.workspace = true
 same-agent.workspace = true

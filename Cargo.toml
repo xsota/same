@@ -44,6 +44,7 @@ same-ext-api = { path = "crates/same-ext-api" }
 same-ext-wasm = { path = "crates/same-ext-wasm" }
 same-core = { path = "crates/same-core" }
 same-ext-quest = { path = "crates/same-ext-quest" }
+same-ext-generative-ui = { path = "crates/same-ext-generative-ui" }
 same-acp = { path = "crates/same-acp" }
 same-mcp = { path = "crates/same-mcp" }
 same-agent = { path = "crates/same-agent" }
