@@ -39,11 +39,14 @@ impl SameAppView {
             .enumerate()
             .filter_map(|(n, segment)| match segment {
                 Segment::Markdown(range) => {
-                    let key = format!("{}:{}:{n}", msg.session_id, msg.id);
-                    let state = self
-                        .chat_inline
-                        .markdown
-                        .state_for(&key, &body[range.clone()], cx);
+                    let cache_key = format!("{}:{}:{n}", msg.session_id, msg.id);
+                    let owner = BlockKey {
+                        session_id: msg.session_id.clone(),
+                        message_id: msg.id.clone(),
+                        block: 0,
+                    };
+                    let text = &body[range.clone()];
+                    let state = self.chat_inline_markdown(&cache_key, text, &owner, row, cx);
                     Some(TextView::new(&state).selectable(true).into_any_element())
                 }
                 Segment::Block(block) => {
@@ -166,16 +169,10 @@ impl SameAppView {
 
         let content = (!ui.collapsed).then(|| {
             if ui.show_source {
-                self.render_chat_inline_source(&key, &block.body, cx)
+                self.render_chat_inline_source(&key, &block.body, row, cx)
             } else {
-                let rendered = self.render_chat_inline_outcome(
-                    &key,
-                    &block.body,
-                    outcome,
-                    compact_id(&id, row),
-                    self.chat_inline_width(row),
-                    cx,
-                );
+                let rendered =
+                    self.render_chat_inline_outcome(&key, &block.body, outcome, false, row, cx);
                 // Never shrink while the content is still changing, so the feed
                 // does not jump under the reader.
                 let height = ui.height.clone();
@@ -218,13 +215,11 @@ impl SameAppView {
         &self,
         key: &BlockKey,
         source: &str,
+        row: Row,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cache_key = format!("{}:{}:src{}", key.session_id, key.message_id, key.block);
-        let state = self
-            .chat_inline
-            .markdown
-            .state_for(&cache_key, &fenced_source(source), cx);
+        let state = self.chat_inline_markdown(&cache_key, &fenced_source(source), key, row, cx);
         TextView::new(&state).selectable(true).into_any_element()
     }
 
@@ -233,8 +228,8 @@ impl SameAppView {
         key: &BlockKey,
         source: &str,
         outcome: Option<Outcome>,
-        surface: String,
-        width: f32,
+        modal: bool,
+        row: Row,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
@@ -265,6 +260,11 @@ impl SameAppView {
                     let id = cx.entity_id();
                     cx.defer(move |cx| cx.notify(id));
                 }
+                let (surface, width) = if modal {
+                    (format!("{scope}-modal"), MODAL_WIDTH)
+                } else {
+                    (compact_id(&scope, row), self.chat_inline_width(row))
+                };
                 let context = InlineRenderCtx {
                     scope_id: &scope,
                     surface_key: &surface,
@@ -291,7 +291,7 @@ impl SameAppView {
                         "This block cannot be shown"
                     )
                 )))
-                .child(self.render_chat_inline_source(key, source, cx))
+                .child(self.render_chat_inline_source(key, source, row, cx))
                 .into_any_element(),
             None => div()
                 .h(px(PLACEHOLDER_HEIGHT))
@@ -386,14 +386,7 @@ impl SameAppView {
             ix: 0,
             compact: false,
         };
-        let body = self.render_chat_inline_outcome(
-            &key,
-            &source,
-            outcome,
-            format!("{}-modal", key.element_id()),
-            MODAL_WIDTH,
-            cx,
-        );
+        let body = self.render_chat_inline_outcome(&key, &source, outcome, true, row, cx);
         Some(
             div()
                 .id("chat-inline-overlay")

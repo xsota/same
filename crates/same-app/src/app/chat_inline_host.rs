@@ -16,6 +16,7 @@ use super::{MainView, NoteKind, SameAppView, UiAsyncMsg};
 use crate::i18n::t;
 use gpui::{AppContext as _, ClipboardItem, Context, Entity, Pixels, Window};
 use gpui_component::input::InputState;
+use gpui_component::text::TextViewState;
 use lru::Lru;
 use same_core::{ColorTheme, Language, ThemeMode};
 use same_ext_api::{
@@ -36,8 +37,9 @@ const MAX_CACHED_TREES: usize = 64;
 const MAX_CACHED_STATES: usize = 64;
 const MAX_CACHED_VIEW_STATES: usize = 256;
 const MAX_CACHED_MARKDOWN_SEGMENTS: usize = 128;
-/// SVG images kept per cached block, so that evicting a block frees them.
-const MAX_SVG_IMAGES_PER_BLOCK: usize = 2;
+/// SVG images are cached per block, so that dropping a block frees them. The
+/// cache holds as many as the tree has, up to this ceiling.
+const MAX_SVG_IMAGES_PER_BLOCK: usize = 16;
 /// A streaming snapshot is re-parsed only after the body grew by this much.
 const SNAPSHOT_STEP_BYTES: usize = 256;
 
@@ -120,6 +122,9 @@ struct BlockEntry {
     inputs: HashMap<(String, String), Entity<InputState>>,
     /// The tree value each text field was last set to.
     seeded: HashMap<String, String>,
+    svg_capacity: usize,
+    /// The render pass that last painted this block.
+    seen: u64,
 }
 
 impl BlockEntry {
@@ -137,12 +142,11 @@ impl BlockEntry {
             snapshot_len: 0,
             row,
             native: None,
-            store: Rc::new(RefCell::new(InlineUiStore {
-                svg_cache: SvgImageCache::new(MAX_SVG_IMAGES_PER_BLOCK),
-                ..InlineUiStore::default()
-            })),
+            store: Rc::default(),
             inputs: HashMap::new(),
             seeded: HashMap::new(),
+            svg_capacity: 0,
+            seen: 0,
         }
     }
 
@@ -154,8 +158,54 @@ impl BlockEntry {
         store.choices.clear();
         store.multi_choices.clear();
         store.collect_defaults(scope, &tree.root);
+        let mut svgs = 0;
+        visit(&tree.root, &mut |n| {
+            svgs += usize::from(matches!(n, UiNode::Svg { .. }));
+        });
+        let capacity = svgs.clamp(1, MAX_SVG_IMAGES_PER_BLOCK);
+        if capacity != self.svg_capacity {
+            self.svg_capacity = capacity;
+            store.svg_cache = SvgImageCache::new(capacity);
+        }
         drop(store);
         self.outcome = Some(Ok(Rc::new(tree)));
+    }
+
+    /// Frees what a native block can rebuild synchronously when it scrolls back:
+    /// the tree, the engine block, images and untouched text fields. View state
+    /// (tabs, chart toggles) stays.
+    fn release_offscreen(&mut self) {
+        self.stamp = 0;
+        self.snapshot_len = 0;
+        self.native = None;
+        self.outcome = None;
+        self.svg_capacity = 0;
+        self.store.borrow_mut().svg_cache = SvgImageCache::new(1);
+        self.inputs.clear();
+        self.seeded.clear();
+    }
+
+    fn holds_typed_text(&self, cx: &gpui::App) -> bool {
+        self.inputs.iter().any(|((_, state_key), input)| {
+            self.seeded.get(state_key).map(String::as_str) != Some(input.read(cx).value().as_ref())
+        })
+    }
+}
+
+/// Calls `f` for `node` and everything below it.
+fn visit<'a>(node: &'a UiNode, f: &mut impl FnMut(&'a UiNode)) {
+    f(node);
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Grid { children, .. } => children.iter().for_each(|c| visit(c, f)),
+        UiNode::Accordion { sections } | UiNode::Tabs { tabs: sections } => sections
+            .iter()
+            .flat_map(|s| &s.children)
+            .for_each(|c| visit(c, f)),
+        _ => {}
     }
 }
 
@@ -165,29 +215,22 @@ struct TextField<'a> {
     placeholder: Option<&'a str>,
 }
 
-fn text_fields<'a>(node: &'a UiNode, out: &mut Vec<TextField<'a>>) {
-    match node {
-        UiNode::VStack { children, .. }
-        | UiNode::HStack { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Grid { children, .. } => children.iter().for_each(|c| text_fields(c, out)),
-        UiNode::Accordion { sections } | UiNode::Tabs { tabs: sections } => sections
-            .iter()
-            .flat_map(|s| &s.children)
-            .for_each(|c| text_fields(c, out)),
-        UiNode::TextInput {
+fn text_fields<'a>(root: &'a UiNode, out: &mut Vec<TextField<'a>>) {
+    visit(root, &mut |node| {
+        if let UiNode::TextInput {
             state_key,
             value,
             placeholder,
             ..
-        } => out.push(TextField {
-            state_key,
-            value,
-            placeholder: placeholder.as_deref(),
-        }),
-        _ => {}
-    }
+        } = node
+        {
+            out.push(TextField {
+                state_key,
+                value,
+                placeholder: placeholder.as_deref(),
+            });
+        }
+    });
 }
 
 fn is_blank(tree: &DeclarativeUiTree) -> bool {
@@ -210,6 +253,8 @@ pub(super) struct ChatInlineHost {
     states: RefCell<Lru<BlockKey, Map<String, Value>>>,
     markdown: MarkdownViewCache,
     modal: Option<BlockKey>,
+    /// Counts root renders, to tell which blocks the last layout painted.
+    pass: u64,
 }
 
 impl ChatInlineHost {
@@ -220,6 +265,7 @@ impl ChatInlineHost {
             states: RefCell::new(Lru::new(MAX_CACHED_STATES)),
             markdown: MarkdownViewCache::new(MAX_CACHED_MARKDOWN_SEGMENTS),
             modal: None,
+            pass: 0,
         }
     }
 
@@ -372,6 +418,11 @@ impl SameAppView {
     ) -> (Option<Outcome>, bool) {
         let state = self.chat_inline_state(key, !live);
         let mut blocks = self.chat_inline.blocks.borrow_mut();
+        // One render per extension at a time, so a long reply cannot overflow
+        // the worker queue. The reply to it repaints and requests the next.
+        let worker_busy = blocks
+            .iter_mut()
+            .any(|(_, e)| e.pending && e.extension_id == route.extension_id);
         let entry = blocks.get_or_insert_with(key, || BlockEntry::new(row));
         entry.row = row;
         if entry.extension_id != route.extension_id {
@@ -381,6 +432,7 @@ impl SameAppView {
         entry.fence = block.fence.clone();
         entry.streaming = !block.closed;
         entry.live = live;
+        entry.seen = self.chat_inline.pass;
         if entry.body != block.body {
             entry.body = block.body.clone();
         }
@@ -412,6 +464,9 @@ impl SameAppView {
         }
 
         let stamp = self.chat_inline_stamp(&block.body, &state);
+        if entry.stamp != stamp && !entry.pending && !route.native && worker_busy {
+            return (entry.outcome.clone(), true);
+        }
         if entry.stamp != stamp && !entry.pending {
             entry.stamp = stamp;
             let context = self.chat_inline_context(&block.body, false, state);
@@ -502,6 +557,24 @@ impl SameAppView {
         }
     }
 
+    /// Markdown state of one part of a message. A large source is parsed in the
+    /// background, so the row is remeasured when the result lands.
+    fn chat_inline_markdown(
+        &self,
+        cache_key: &str,
+        text: &str,
+        key: &BlockKey,
+        row: Row,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        let key = key.clone();
+        self.chat_inline
+            .markdown
+            .state_for_tracked(cache_key, text, cx, move |this| {
+                this.remeasure_chat_inline(&key, row)
+            })
+    }
+
     fn chat_inline_changed(&mut self, key: &BlockKey, cx: &mut Context<Self>) {
         let row = self.chat_inline.blocks.borrow_mut().get(key).map(|e| e.row);
         if let Some(row) = row {
@@ -517,7 +590,22 @@ impl SameAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Runs before this pass lays out the feed, so blocks not marked with
+        // the previous pass are off screen.
+        let pass = self.chat_inline.pass;
+        self.chat_inline.pass += 1;
+        let modal = self.chat_inline.modal.clone();
         for (key, entry) in self.chat_inline.blocks.get_mut().iter_mut() {
+            let native = NATIVE_INLINE
+                .iter()
+                .any(|(id, _)| *id == entry.extension_id);
+            if native
+                && entry.seen != pass
+                && Some(key) != modal.as_ref()
+                && !entry.holds_typed_text(cx)
+            {
+                entry.release_offscreen();
+            }
             let Some(Ok(tree)) = entry.outcome.clone() else {
                 continue;
             };

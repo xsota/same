@@ -101,6 +101,36 @@ impl<S: Clone> MarkdownViewCache<S> {
 }
 
 impl MarkdownViewCache<Entity<TextViewState>> {
+    /// Like [`Self::state_for`], but also calls `on_parsed` whenever the parsed
+    /// document changes, for owners that must remeasure a virtualized row.
+    pub(super) fn state_for_tracked(
+        &self,
+        key: &str,
+        text: &str,
+        cx: &mut Context<SameAppView>,
+        on_parsed: impl Fn(&mut SameAppView) + 'static,
+    ) -> Entity<TextViewState> {
+        if !self.lookup_exists(key) {
+            let state = cx.new(|cx| TextViewState::markdown(text, cx));
+            let mut rendered = state.read(cx).rendered_text();
+            let observer = cx.observe(&state, move |view, state, cx| {
+                let next = state.read(cx).rendered_text();
+                if next != rendered {
+                    rendered = next;
+                    on_parsed(view);
+                }
+                cx.notify();
+            });
+            self.insert(key, text, state.clone(), Some(observer));
+            return state;
+        }
+        self.state_for(key, text, cx)
+    }
+
+    fn lookup_exists(&self, key: &str) -> bool {
+        self.slots.borrow().iter().any(|s| s.key == key)
+    }
+
     /// The parsed markdown state for `key`, created on first use and updated in place
     /// when `text` differs from what it was last given.
     pub(super) fn state_for(
