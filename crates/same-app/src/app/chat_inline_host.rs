@@ -159,8 +159,9 @@ impl BlockEntry {
     }
 
     /// Shows `tree`, whose control values now are the source of truth.
-    fn show(&mut self, scope: &str, tree: DeclarativeUiTree) {
-        let native = self.is_native();
+    /// `engine` is true only for trees the native engine itself just built: it
+    /// is what lets their SVG skip the host's filter for untrusted markup.
+    fn show(&mut self, scope: &str, tree: DeclarativeUiTree, engine: bool) {
         let mut store = self.store.borrow_mut();
         store.numbers.clear();
         store.booleans.clear();
@@ -176,7 +177,7 @@ impl BlockEntry {
             self.svg_capacity = capacity;
             store.svg_cache = SvgImageCache::new(capacity);
         }
-        store.svg_cache.engine_output = native;
+        store.svg_cache.engine_output = engine;
         drop(store);
         self.outcome = Some(Ok(Rc::new(tree)));
     }
@@ -472,7 +473,7 @@ impl SameAppView {
                 let context = self.chat_inline_context(&block.body, true, state);
                 let rendered = generative_ui::render(context);
                 if !rendered.fallback && !is_blank(&rendered.tree) {
-                    entry.show(&key.element_id(), rendered.tree);
+                    entry.show(&key.element_id(), rendered.tree, true);
                 }
             }
             return (entry.outcome.clone(), true);
@@ -494,7 +495,7 @@ impl SameAppView {
                     entry.outcome = Some(Err(reason.unwrap_or_default()));
                 } else {
                     entry.native = Some(Box::new(native));
-                    entry.show(&key.element_id(), rendered.tree);
+                    entry.show(&key.element_id(), rendered.tree, true);
                 }
             } else {
                 entry.pending = true;
@@ -552,7 +553,7 @@ impl SameAppView {
                 return true;
             }
             match result {
-                Ok(tree) => entry.show(&key.element_id(), tree),
+                Ok(tree) => entry.show(&key.element_id(), tree, false),
                 Err(error) => entry.outcome = Some(Err(error)),
             }
             entry.row
@@ -843,7 +844,7 @@ impl SameAppView {
         };
         if route.native {
             if let Some(result) = native_result {
-                self.finish_chat_inline_action(key, result, window, cx);
+                self.finish_chat_inline_action(key, result, true, window, cx);
             }
             return;
         }
@@ -895,7 +896,7 @@ impl SameAppView {
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
                 view.update(cx, |this, cx| {
-                    this.finish_chat_inline_action(key, result, window, cx)
+                    this.finish_chat_inline_action(key, result, false, window, cx)
                 });
             });
         });
@@ -905,6 +906,7 @@ impl SameAppView {
         &mut self,
         key: BlockKey,
         result: Result<UiActionResponse, String>,
+        engine: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -945,7 +947,7 @@ impl SameAppView {
                 let stamp = self.chat_inline_stamp(&body, &state);
                 if let Some(entry) = self.chat_inline.blocks.borrow_mut().get(&key) {
                     entry.stamp = stamp;
-                    entry.show(&key.element_id(), tree);
+                    entry.show(&key.element_id(), tree, engine);
                 }
             }
         }

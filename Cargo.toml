@@ -56,6 +56,11 @@ rmcp = { version = "3.12", features = ["server", "client", "transport-io", "tran
 [profile.dev]
 debug = "line-tables-only"
 
+# The expression engine recurses on untrusted input. Unoptimized frames are
+# several times larger and overflow a 1 MiB thread (the Windows main thread).
+[profile.dev.package.same-ext-generative-ui]
+opt-level = 2
+
 # Optimize dependencies (gpui and friends) even in dev builds: unoptimized
 # gpui renders far below the display's frame rate. Our own crates stay at
 # opt-level 0 so incremental builds remain fast. Dependencies carry no debug

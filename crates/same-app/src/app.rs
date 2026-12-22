@@ -13781,7 +13781,7 @@ mod tests {
 
     #[test]
     fn prompt_quest_lookup_handles_deleted_quest_and_disabled_extension() -> anyhow::Result<()> {
-        let storage = Storage::open_in_memory_with(same_ext_quest::storage_extensions())?;
+        let storage = Storage::open_in_memory_with(crate::native_extensions::storage_extensions())?;
         let workspace = storage.create_workspace("Workspace")?;
         let project = storage.create_project(&workspace.id, "Project", "/tmp/same-t7", "")?;
         let quest = storage.create_quest(&project.id, "Quest", "Goal")?;

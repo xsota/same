@@ -775,7 +775,7 @@ mod tests {
 
     fn fixture() -> anyhow::Result<(Arc<Storage>, Project, Session)> {
         let storage = Arc::new(Storage::open_in_memory_with(
-            same_ext_quest::storage_extensions(),
+            crate::native_extensions::storage_extensions(),
         )?);
         let workspace = storage.create_workspace("Workspace")?;
         let project = storage.create_project(&workspace.id, "Project", "/tmp/same-ps", "")?;
@@ -853,7 +853,10 @@ mod tests {
             panic!("expected a ready prompt");
         };
         assert_eq!(ready.request.mode, ApprovalMode::Plan);
-        assert_eq!(ready.request.prompt, "hello");
+        assert_eq!(
+            ready.request.prompt,
+            format!("{}\n\nhello", same_ext_generative_ui::mcp::PROMPT_GUIDANCE)
+        );
         assert_eq!(ready.prefix, PrefixOwed::Settle);
         let runs = storage.list_agent_runs(&session.id)?;
         assert_eq!(runs.len(), 1);
@@ -865,13 +868,7 @@ mod tests {
     #[test]
     fn generative_ui_guidance_and_tool_follow_the_extension_switch() -> anyhow::Result<()> {
         let extension = same_ext_generative_ui::EXTENSION_ID;
-        let storage = Arc::new(Storage::open_in_memory_with(
-            crate::native_extensions::storage_extensions(),
-        )?);
-        let workspace = storage.create_workspace("Workspace")?;
-        let project = storage.create_project(&workspace.id, "Project", "/tmp/same-ps", "")?;
-        let session =
-            storage.create_session(&project.id, None, DEFAULT_SESSION_TITLE, "codex", None)?;
+        let (storage, project, session) = fixture()?;
         // Memory is off in `job`, so only the extension can turn native MCP on.
         let prepare = |job: PromptStartJob| {
             let Preparation::Ready(ready) = job.prepare(&AtomicBool::new(false)) else {
