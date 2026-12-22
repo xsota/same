@@ -14,6 +14,8 @@ pub const MAX_SVG_PATH_SEGMENTS: usize = 2000;
 pub const MAX_SVG_DIMENSION: f64 = 2048.0;
 const MAX_COORDINATE: f64 = 10_000.0;
 const MAX_MARKER_ELEMENTS: usize = 8;
+/// Upper bound on the dashes a rasteriser may be asked to generate.
+const MAX_DASHES: f64 = 100_000.0;
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// Colours substituted for theme tokens, as 0xRRGGBB.
@@ -277,6 +279,10 @@ struct Sanitizer<'a> {
     targets: HashSet<String>,
     elements: usize,
     segments: usize,
+    /// Sum of geometry magnitudes, bounding the total stroked length.
+    extent: f64,
+    min_dash: Option<f64>,
+    allow_dashes: bool,
     out: String,
 }
 
@@ -344,8 +350,17 @@ impl Sanitizer<'_> {
                 && numbers(value).is_some())
             .then(|| value.to_owned()),
             "stroke-dasharray" => numbers(value)
-                .filter(|v| within(value, "") && v.iter().all(|n| *n == 0.0 || *n >= 1.0))
-                .map(|_| value.to_owned()),
+                .filter(|v| {
+                    self.allow_dashes
+                        && within(value, "")
+                        && v.iter().all(|n| *n == 0.0 || *n >= 1.0)
+                })
+                .map(|v| {
+                    for n in v.into_iter().filter(|n| *n >= 1.0) {
+                        self.min_dash = Some(self.min_dash.map_or(n, |m| m.min(n)));
+                    }
+                    value.to_owned()
+                }),
             "width" | "height" if element != "svg" => numbers(value)
                 .filter(|_| within(value, "%px"))
                 .map(|_| value.to_owned()),
@@ -410,6 +425,23 @@ impl Sanitizer<'_> {
             ))
             .then_some((key, value.trim()))
         });
+        for (key, value) in node.attributes().map(|a| (a.name(), a.value())) {
+            if matches!(
+                key,
+                "d" | "points" | "x1" | "y1" | "x2" | "y2" | "r" | "rx" | "ry" | "width" | "height"
+            ) && name != "svg"
+            {
+                self.extent += if value.contains('%') {
+                    MAX_COORDINATE
+                } else {
+                    numbers(value)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|n| n.abs())
+                        .sum()
+                };
+            }
+        }
         for (key, value) in plain.chain(styled) {
             if let Some(clean) = self.attribute(name, key, value, inside_resource || resource)? {
                 attributes.insert(key.to_owned(), clean);
@@ -417,9 +449,12 @@ impl Sanitizer<'_> {
         }
         match name {
             "text" | "tspan" => {
-                attributes
-                    .entry("fill".into())
-                    .or_insert_with(|| format!("#{:06X}", self.palette.fg));
+                // A `tspan` without its own fill inherits from its `text`.
+                if name == "text" {
+                    attributes
+                        .entry("fill".into())
+                        .or_insert_with(|| format!("#{:06X}", self.palette.fg));
+                }
                 // A stroke in an arbitrary colour would obscure the glyphs.
                 attributes.remove("stroke");
             }
@@ -517,14 +552,28 @@ pub fn sanitize_svg(source: &str, palette: &SvgPalette) -> Result<String> {
         })
         .map(str::to_owned)
         .collect();
-    let mut sanitizer = Sanitizer {
-        palette,
-        targets,
-        elements: 0,
-        segments: 0,
-        out: String::new(),
+    let run = |targets: HashSet<String>, allow_dashes: bool| -> Result<Sanitizer<'_>> {
+        let mut sanitizer = Sanitizer {
+            palette,
+            targets,
+            elements: 0,
+            segments: 0,
+            extent: 0.0,
+            min_dash: None,
+            allow_dashes,
+            out: String::new(),
+        };
+        sanitizer.element(root, 0, false)?;
+        Ok(sanitizer)
     };
-    sanitizer.element(root, 0, false)?;
+    let mut sanitizer = run(targets, true)?;
+    // Dashes may be inherited, so the bound applies to the document as a whole.
+    if sanitizer
+        .min_dash
+        .is_some_and(|dash| sanitizer.extent * 4.0 / dash > MAX_DASHES)
+    {
+        sanitizer = run(sanitizer.targets, false)?;
+    }
     if sanitizer.out.len() > MAX_SVG_BYTES {
         bail!("sanitized SVG exceeds byte limit");
     }
@@ -611,6 +660,20 @@ mod tests {
         let out = clean(r#"<svg width="100000" height="50000"><rect x="1e99" y="2"/></svg>"#)?;
         assert!(out.contains(r#"width="2048""#) && out.contains(r#"height="1024""#));
         assert!(!out.contains("1e99"));
+        Ok(())
+    }
+
+    #[test]
+    fn bounds_dash_work_and_keeps_inherited_text_color() -> Result<()> {
+        let short = clean(r#"<svg><path d="M0 0L100 0" stroke-dasharray="4 2"/></svg>"#)?;
+        assert!(short.contains("stroke-dasharray"));
+        let long = format!(
+            r#"<svg><g stroke-dasharray="1 1"><path d="M0 0{}"/></g></svg>"#,
+            "L9999 9999L0 0".repeat(20)
+        );
+        assert!(!clean(&long)?.contains("stroke-dasharray"));
+        let out = clean(r#"<svg><text fill="$accent"><tspan>a</tspan></text></svg>"#)?;
+        assert!(out.contains("<tspan>a</tspan>"));
         Ok(())
     }
 

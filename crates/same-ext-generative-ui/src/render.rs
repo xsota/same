@@ -316,7 +316,7 @@ impl Renderer<'_> {
 
         match kind {
             "button" => {
-                node.entry("id").or_insert_with(|| path.into());
+                node.insert("id".into(), path.into());
                 let action = self.action_id(source.get("action"));
                 if action.is_none() || self.streaming {
                     node.insert("disabled".into(), true.into());
@@ -329,14 +329,13 @@ impl Renderer<'_> {
             }
             "list" | "timeline" => {
                 if kind == "list" {
-                    node.entry("id").or_insert_with(|| path.into());
+                    node.insert("id".into(), path.into());
                 }
                 for (i, item) in items(node, "items").into_iter().flatten().enumerate() {
                     let Some(item) = item.as_object_mut() else {
                         continue;
                     };
-                    item.entry("id")
-                        .or_insert_with(|| format!("{path}.{i}").into());
+                    item.insert("id".into(), format!("{path}.{i}").into());
                     item.remove("action_id");
                     let action = self.action_id(item.get("action"));
                     if let Some(action) = action.filter(|_| !self.streaming) {
@@ -437,7 +436,7 @@ impl Renderer<'_> {
             .and_then(Value::as_str)
             .unwrap_or(path)
             .to_owned();
-        node.entry("id").or_insert_with(|| path.into());
+        node.insert("id".into(), path.into());
         node.insert("state_key".into(), key.clone().into());
         node.entry("label").or_insert_with(|| key.clone().into());
         let value = self.state.get(&key).filter(|value| match kind {
@@ -597,6 +596,13 @@ impl Block {
         }
     }
 
+    fn localized(&self, ja: &str, en: &str) -> String {
+        match self.context.language {
+            ChatInlineLanguage::Ja => ja.into(),
+            ChatInlineLanguage::En => en.into(),
+        }
+    }
+
     fn fallback(&self, reason: String) -> Rendered {
         let title = match self.context.language {
             ChatInlineLanguage::Ja => "生成UIを表示できません",
@@ -630,13 +636,22 @@ impl Block {
         let tree = match root {
             Some(root) => DeclarativeUiTree::new(root),
             None if self.context.streaming => DeclarativeUiTree::new(vstack(Vec::new())),
-            None => return self.fallback("nothing to display".into()),
+            None => {
+                return self
+                    .fallback(self.localized("表示できる内容がありません", "Nothing to display"))
+            }
         };
         if overflow {
-            return self.fallback("block exceeds UI resource limits".into());
+            return self.fallback(self.localized(
+                "UI のリソース上限を超えています",
+                "Block exceeds UI resource limits",
+            ));
         }
         if let Err(error) = tree.validate() {
-            return self.fallback(error.to_string());
+            return self.fallback(self.localized(
+                &format!("UI の検証に失敗しました: {error}"),
+                &format!("UI validation failed: {error}"),
+            ));
         }
         Rendered {
             tree,

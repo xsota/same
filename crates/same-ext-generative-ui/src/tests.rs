@@ -272,3 +272,36 @@ fn guidance_and_spec_tool_follow_the_extension_switch() {
     drop(storage);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[test]
+fn chained_derived_values_cannot_exhaust_a_small_stack() {
+    let nested = |inner: &str| format!("{}{inner}{}", "abs(".repeat(44), ")".repeat(44));
+    let computed: Map<String, Value> = (0..16)
+        .map(|i| {
+            let next = if i == 15 {
+                "1".into()
+            } else {
+                format!("d{}", i + 1)
+            };
+            // Parentheses are the parser's deepest path; hit it mid-chain.
+            let source = if i == 2 {
+                format!("{}{next}{}", "(".repeat(47), ")".repeat(47))
+            } else {
+                nested(&next)
+            };
+            (format!("d{i}"), source.into())
+        })
+        .collect();
+    let mut view = json!({"kind": "text", "text": format!("{{{{{}}}}}", nested("d0"))});
+    for _ in 0..30 {
+        view = json!({"kind": "v_stack", "children": [view]});
+    }
+    let body = json!({"computed": computed, "view": view}).to_string();
+    let rendered = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || render(context(&body, false)))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!rendered.diagnostics.is_empty());
+}

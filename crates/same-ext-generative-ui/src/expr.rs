@@ -7,6 +7,8 @@ use serde_json::Value;
 
 pub const MAX_EXPR_BYTES: usize = 1024;
 pub const MAX_EXPR_DEPTH: usize = 48;
+/// Recursion limit across an expression and every derived value it pulls in.
+pub const MAX_EVAL_DEPTH: usize = 96;
 pub const MAX_EVAL_STEPS: usize = 100_000;
 pub const MAX_ARRAY_LEN: usize = 1000;
 pub const MAX_STRING_LEN: usize = 4096;
@@ -302,6 +304,7 @@ impl Scope for serde_json::Map<String, Value> {
 #[derive(Debug)]
 pub struct Budget {
     remaining: usize,
+    depth: usize,
 }
 
 impl Default for Budget {
@@ -312,7 +315,10 @@ impl Default for Budget {
 
 impl Budget {
     pub fn new(steps: usize) -> Self {
-        Self { remaining: steps }
+        Self {
+            remaining: steps,
+            depth: 0,
+        }
     }
 
     pub fn charge(&mut self, steps: usize) -> Result<()> {
@@ -428,6 +434,17 @@ struct Evaluator<'a> {
 
 impl Evaluator<'_> {
     fn eval(&mut self, expr: &Expr) -> Result<Value> {
+        // Kept in the shared budget: each derived value starts a new evaluator.
+        if self.budget.depth >= MAX_EVAL_DEPTH {
+            bail!("evaluation is too deeply nested");
+        }
+        self.budget.depth += 1;
+        let result = self.step(expr);
+        self.budget.depth -= 1;
+        result
+    }
+
+    fn step(&mut self, expr: &Expr) -> Result<Value> {
         self.budget.charge(1)?;
         let value = match expr {
             Expr::Literal(v) => v.clone(),
