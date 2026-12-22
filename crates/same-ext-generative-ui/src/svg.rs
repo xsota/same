@@ -135,6 +135,11 @@ impl SvgPalette {
             } else {
                 color
             };
+            let color = if protect && !text {
+                self.correct_graphic(color, 255).unwrap_or(color)
+            } else {
+                color
+            };
             return Some(format!("#{color:06X}"));
         }
         if value == "none" || value == "transparent" {
@@ -148,32 +153,39 @@ impl SvgPalette {
             return Some("transparent".into());
         }
         let rgb = u32::from_be_bytes([0, color.red, color.green, color.blue]);
-        if protect {
-            let composite = mix_rgb(self.bg, rgb, f64::from(color.alpha) / 255.0);
-            if contrast(composite, self.bg) < 3.0 {
-                // Resolve insufficient alpha to opaque before adjusting brightness.
-                let target = if contrast(0, self.bg) > contrast(0xFFFFFF, self.bg) {
-                    0
-                } else {
-                    0xFFFFFF
-                };
-                let (mut low, mut high) = (0.0, 1.0);
-                for _ in 0..12 {
-                    let weight = (low + high) * 0.5;
-                    if contrast(mix_rgb(rgb, target, weight), self.bg) >= 3.0 {
-                        high = weight;
-                    } else {
-                        low = weight;
-                    }
-                }
-                return Some(format!("#{:06X}", mix_rgb(rgb, target, high)));
-            }
+        if let Some(adjusted) = protect
+            .then(|| self.correct_graphic(rgb, color.alpha))
+            .flatten()
+        {
+            return Some(format!("#{adjusted:06X}"));
         }
         Some(if color.alpha == 255 {
             format!("#{rgb:06X}")
         } else {
             format!("#{rgb:06X}{:02X}", color.alpha)
         })
+    }
+
+    fn correct_graphic(&self, rgb: u32, alpha: u8) -> Option<u32> {
+        let composite = mix_rgb(self.bg, rgb, f64::from(alpha) / 255.0);
+        if contrast(composite, self.bg) >= 3.0 {
+            return None;
+        }
+        let target = if contrast(0, self.bg) > contrast(0xFFFFFF, self.bg) {
+            0
+        } else {
+            0xFFFFFF
+        };
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..12 {
+            let weight = (low + high) * 0.5;
+            if contrast(mix_rgb(rgb, target, weight), self.bg) >= 3.0 {
+                high = weight;
+            } else {
+                low = weight;
+            }
+        }
+        Some(mix_rgb(rgb, target, high))
     }
 }
 
@@ -773,6 +785,9 @@ mod tests {
             let bg = format!("#{:06X}", p.bg);
             for paint in [
                 &bg,
+                "$border",
+                "$accent",
+                "$surface",
                 "#111",
                 "#1112",
                 "#EEEEEE20",
@@ -784,7 +799,7 @@ mod tests {
                 "white",
             ] {
                 let svg = format!(
-                    r#"<svg><defs><linearGradient id="g"><stop stop-color="{paint}"/></linearGradient></defs><rect fill="{paint}" stroke="transparent"/><rect fill="{bg}" stroke="{paint}"/></svg>"#
+                    r#"<svg><defs><linearGradient id="g"><stop stop-color="{paint}"/></linearGradient></defs><rect fill="{paint}" stroke="transparent"/><rect x="10" width="100" height="30" fill="{bg}" stroke="{paint}"/><text x="20" y="20" fill="$fg">Label</text></svg>"#
                 );
                 let sanitized = sanitize_svg(&svg, &p)?;
                 let doc = roxmltree::Document::parse(&sanitized)?;
@@ -793,6 +808,9 @@ mod tests {
                     .filter(|n| n.has_tag_name("rect"))
                     .collect();
                 assert_eq!(elements[1].attribute("fill"), Some(bg.as_str()));
+                let text = doc.descendants().find(|n| n.has_tag_name("text")).unwrap();
+                let text_fill = text.attribute("fill").unwrap().trim_start_matches('#');
+                assert!(contrast(u32::from_str_radix(text_fill, 16)?, p.bg) >= 4.5);
                 let stop = doc.descendants().find(|n| n.has_tag_name("stop")).unwrap();
                 for corrected in [
                     elements[0].attribute("fill"),

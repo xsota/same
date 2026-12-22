@@ -629,15 +629,27 @@ fn value_bounds(visible_series: &[(usize, &UiSeries, Hsla)], include_zero: bool)
     (min_v, max_v)
 }
 
-fn render_bar_plot(
-    id_prefix: &str,
+type BarRect = (f32, f32, f32, f32, Hsla, String);
+type ColoredLine = (Vec<(f32, f32)>, Hsla);
+
+struct BarPlotGeometry {
+    rects: Vec<BarRect>,
+    lines: Vec<ColoredLine>,
+    pad_l: f32,
+    pad_t: f32,
+    plot_w: f32,
+    plot_h: f32,
+    min_v: f64,
+    max_v: f64,
+}
+
+fn bar_plot_geometry(
     labels: &[String],
     visible_series: &[(usize, &UiSeries, Hsla)],
     width: f32,
     height: f32,
-    theme: &Theme,
     combo: bool,
-) -> AnyElement {
+) -> BarPlotGeometry {
     let pad_l = 44.0f32;
     let pad_r = 12.0f32;
     let pad_t = 10.0f32;
@@ -657,7 +669,7 @@ fn render_bar_plot(
     let bar_w = (group_w / n_ser as f32).clamp(2.0, 36.0);
     let zero_y = pad_t + plot_h * (1.0 - ((0.0 - min_v) / range) as f32);
 
-    let mut rects: Vec<(f32, f32, f32, f32, Hsla, String)> = Vec::new();
+    let mut rects = Vec::new();
     for (c_idx, cat_label) in labels.iter().enumerate() {
         let gx = pad_l + c_idx as f32 * cat_w + (cat_w - bar_w * n_ser as f32) * 0.5;
         for (s_pos, (_, s, color)) in bars.iter().enumerate() {
@@ -689,6 +701,37 @@ fn render_bar_plot(
             (points, color)
         })
         .collect();
+    BarPlotGeometry {
+        rects,
+        lines,
+        pad_l,
+        pad_t,
+        plot_w,
+        plot_h,
+        min_v,
+        max_v,
+    }
+}
+
+fn render_bar_plot(
+    id_prefix: &str,
+    labels: &[String],
+    visible_series: &[(usize, &UiSeries, Hsla)],
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    combo: bool,
+) -> AnyElement {
+    let BarPlotGeometry {
+        rects,
+        lines,
+        pad_l,
+        pad_t,
+        plot_w,
+        plot_h,
+        min_v,
+        max_v,
+    } = bar_plot_geometry(labels, visible_series, width, height, combo);
     let paint_rects: Vec<(f32, f32, f32, f32, Hsla)> = rects
         .iter()
         .map(|(x, y, w, h, c, _)| (*x, *y, *w, *h, *c))
@@ -1523,6 +1566,29 @@ mod tests {
         let prepared = prepare_chart_data(&labels, &series);
         assert!(uses_combined_plot(&prepared.series, false));
         assert!(!uses_combined_plot(&prepared.series, true));
+        let palette = chart_series_palette(&theme);
+        let visible = [
+            (0, &prepared.series[0], palette[0]),
+            (1, &prepared.series[1], palette[1]),
+        ];
+        let combo = uses_combined_plot(&prepared.series, false);
+        let geometry = bar_plot_geometry(&labels, &visible, 640.0, 200.0, combo);
+        assert_eq!(geometry.rects.len(), 2);
+        assert_eq!(geometry.lines.len(), 1);
+        assert_eq!(geometry.lines[0].0.len(), 2);
+        assert_eq!(geometry.max_v, 16.0);
+        for (bar, line) in geometry.rects.iter().zip(&geometry.lines[0].0) {
+            assert!((bar.0 + (bar.2 + 1.5) / 2.0 - line.0).abs() < 0.01);
+            assert!(line.1 < bar.1, "forecast is higher than revenue");
+        }
+
+        let line_only = bar_plot_geometry(&labels, &visible[1..], 640.0, 200.0, combo);
+        assert!(line_only.rects.is_empty());
+        assert_eq!(line_only.lines[0].0, geometry.lines[0].0);
+
+        let overridden = bar_plot_geometry(&labels, &visible, 640.0, 200.0, false);
+        assert_eq!(overridden.rects.len(), 4);
+        assert!(overridden.lines.is_empty());
         drop(render(ChartKind::Bar, false, &prepared.series));
         drop(render(ChartKind::Line, true, &prepared.series));
     }

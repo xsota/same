@@ -432,8 +432,7 @@ pub fn render_diagram(
         })
         .unwrap_or_default();
 
-    let normal_col = theme.muted_foreground.opacity(0.65);
-    let dimmed_col = theme.border.opacity(0.45);
+    let normal_col = tone_graphic_color(UiTone::Muted, theme);
     let up_col = tone_graphic_color(UiTone::Warning, theme);
     let down_col = tone_graphic_color(UiTone::Success, theme);
 
@@ -445,7 +444,7 @@ pub fn render_diagram(
                 DiagramEdgeHighlight::Normal => (normal_col, 1.5),
                 DiagramEdgeHighlight::Upstream => (up_col, 2.5),
                 DiagramEdgeHighlight::Downstream => (down_col, 2.5),
-                DiagramEdgeHighlight::Dimmed => (dimmed_col, 1.0),
+                DiagramEdgeHighlight::Dimmed => (normal_col, 1.0),
             };
             (e.start, e.end, e.ctrl1, e.ctrl2, color, width, e.dashed)
         })
@@ -509,8 +508,7 @@ pub fn render_diagram(
                 .h(px(g.h))
                 .rounded(px(10.0))
                 .border_1()
-                .border_color(g_col.opacity(0.45))
-                .bg(g_col.opacity(0.06))
+                .border_color(g_col)
                 .px_2()
                 .py_1()
                 .child(
@@ -539,9 +537,9 @@ pub fn render_diagram(
                     .top(px((my - 9.0).max(2.0)))
                     .px_1()
                     .rounded(px(4.0))
-                    .bg(theme.background.opacity(0.9))
+                    .bg(theme.background)
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(tone_color_aa(UiTone::Muted, theme))
                     .child(lbl.clone()),
             );
         }
@@ -561,10 +559,8 @@ pub fn render_diagram(
             up_col
         } else if is_down {
             down_col
-        } else if node.tone != UiTone::Default {
-            tone_graphic_color(node.tone, theme).opacity(0.65)
         } else {
-            theme.border
+            tone_graphic_color(node.tone, theme)
         };
 
         let nid = node.id.clone();
@@ -603,12 +599,7 @@ pub fn render_diagram(
                 .border_1()
                 .when(is_selected, |d| d.border_2())
                 .border_color(border_col)
-                .bg(if is_selected {
-                    accent_col.opacity(0.14)
-                } else {
-                    theme.background
-                })
-                .when(!related, |d| d.opacity(0.45))
+                .bg(theme.background)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -634,7 +625,14 @@ pub fn render_diagram(
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(theme.foreground)
+                        .text_color(tone_color_aa(
+                            if related {
+                                UiTone::Default
+                            } else {
+                                UiTone::Muted
+                            },
+                            theme,
+                        ))
                         .truncate()
                         .child(node.label.clone()),
                 ),

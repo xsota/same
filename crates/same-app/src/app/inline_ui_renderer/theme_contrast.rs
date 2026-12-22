@@ -192,7 +192,7 @@ pub fn tone_color_aa(tone: UiTone, theme: &Theme) -> Hsla {
 }
 
 /// Returns a WCAG-AA-protected color for `UiTone` used as a non-text graphic
-/// (bars, strokes, dots) against `theme.background`.
+/// (bars, strokes, dots) against the background and card surface.
 pub fn tone_graphic_color(tone: UiTone, theme: &Theme) -> Hsla {
     let raw: Hsla = match tone {
         UiTone::Default => theme.foreground,
@@ -202,7 +202,8 @@ pub fn tone_graphic_color(tone: UiTone, theme: &Theme) -> Hsla {
         UiTone::Warning => status_amber().into(),
         UiTone::Danger => status_red().into(),
     };
-    ensure_graphic_contrast(raw, theme.background)
+    let on_bg = ensure_graphic_contrast(raw, theme.background);
+    ensure_graphic_contrast(on_bg, theme.sidebar)
 }
 
 /// Formats an `Hsla` color as `#rrggbb` for SVG attribute substitution.
@@ -313,10 +314,12 @@ mod tests {
                     );
                 }
                 let graphic = tone_graphic_color(tone, &theme);
-                assert!(
-                    contrast_ratio_hsla(graphic, bg) >= WCAG_AA_GRAPHIC,
-                    "{ct:?} {mode:?} {tone:?}"
-                );
+                for backdrop in [bg, surface] {
+                    assert!(
+                        contrast_ratio_hsla(graphic, backdrop) >= WCAG_AA_GRAPHIC,
+                        "{ct:?} {mode:?} {tone:?}"
+                    );
+                }
             }
             for series in chart_series_palette(&theme) {
                 let label = chart_label_color(series, &theme);
