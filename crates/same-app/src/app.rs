@@ -1198,7 +1198,17 @@ impl SameAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
-        let paths = AppPaths::resolve()?;
+        Self::new_with_paths(AppPaths::resolve()?, initial_dir, window, cx)
+    }
+
+    /// [`Self::new`] against explicit data directories, so that window tests
+    /// never touch the user's own.
+    fn new_with_paths(
+        paths: AppPaths,
+        initial_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Self> {
         let agent_models = load_models_cache(&paths.data_dir);
         let config = AppConfig::load_or_default(&paths)?;
         let storage = Arc::new(Storage::open_with(
@@ -1763,7 +1773,8 @@ impl SameAppView {
             ext.on_startup(&mut app);
         }
         app.sync_wasm_active_context();
-        {
+        // Window tests start no processes and make no network requests.
+        if !cfg!(test) {
             let wm = wasm_manager.clone();
             let ui_tx_boot = app.ui_tx.clone();
             app.rt.spawn_blocking(move || {
@@ -1793,45 +1804,47 @@ impl SameAppView {
         // disk in the background instead of blocking the first frame on it.
         app.reload_skills_state_fast();
         app.reload_skills_state_async();
-        app.trigger_external_skill_discovery();
-        app.refresh_provider_checks();
-        if app.config.provider_updates.auto_check_enabled {
-            app.check_provider_updates(false);
+        if !cfg!(test) {
+            app.trigger_external_skill_discovery();
+            app.refresh_provider_checks();
+            if app.config.provider_updates.auto_check_enabled {
+                app.check_provider_updates(false);
+            }
+            app.check_for_updates(false);
+            // Periodic background check for provider CLI updates (non-blocking, cached).
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(provider_updates::PROVIDER_UPDATE_TICK)
+                    .await;
+                let alive = this.update(cx, |view, cx| {
+                    if view.tick_provider_updates() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            })
+            .detach();
+            app.start_retention(window, cx);
+            // Keeps the usage limits (title bar rings, dashboard) current.
+            app.refresh_quotas(Duration::ZERO, None);
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(usage::QUOTA_TICK).await;
+                let alive = this.update(cx, |view, cx| {
+                    // Both run every tick (each records when it last ran).
+                    let quotas_changed = view.tick_quotas();
+                    let clock_changed = view.tick_relative_times();
+                    if quotas_changed || clock_changed {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            })
+            .detach();
         }
-        app.check_for_updates(false);
-        // Periodic background check for provider CLI updates (non-blocking, cached).
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(provider_updates::PROVIDER_UPDATE_TICK)
-                .await;
-            let alive = this.update(cx, |view, cx| {
-                if view.tick_provider_updates() {
-                    cx.notify();
-                }
-            });
-            if alive.is_err() {
-                break;
-            }
-        })
-        .detach();
-        app.start_retention(window, cx);
-        // Keeps the usage limits (title bar rings, dashboard) current.
-        app.refresh_quotas(Duration::ZERO, None);
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(usage::QUOTA_TICK).await;
-            let alive = this.update(cx, |view, cx| {
-                // Both run every tick (each records when it last ran).
-                let quotas_changed = view.tick_quotas();
-                let clock_changed = view.tick_relative_times();
-                if quotas_changed || clock_changed {
-                    cx.notify();
-                }
-            });
-            if alive.is_err() {
-                break;
-            }
-        })
-        .detach();
         if app.current_session().is_some() {
             app.prompt_input.update(cx, |s, cx| s.focus(window, cx));
         } else {

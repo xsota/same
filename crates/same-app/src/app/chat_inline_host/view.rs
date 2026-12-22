@@ -446,7 +446,8 @@ impl SameAppView {
         if row.compact {
             return COMPACT_WIDTH;
         }
-        let viewport = f32::from(self.feed.viewport_bounds().size.width);
+        // Not `self.feed`: this runs inside its item callback.
+        let viewport = self.chat_inline.feed_width.get();
         if viewport <= 0.0 {
             MAX_FEED_WIDTH
         } else {

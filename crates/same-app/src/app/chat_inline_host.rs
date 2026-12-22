@@ -5,6 +5,8 @@
 //! and all of it is dropped on session switch and extension changes. WASM calls
 //! go to the runtime's blocking pool and come back through `UiAsyncMsg`.
 
+#[cfg(test)]
+mod list_tests;
 mod lru;
 mod split;
 mod view;
@@ -279,6 +281,12 @@ pub(super) struct ChatInlineHost {
     ui: RefCell<Lru<BlockKey, BlockUi>>,
     states: RefCell<Lru<BlockKey, Map<String, Value>>>,
     markdown: MarkdownViewCache,
+    /// Rows whose Markdown changed. Observers can fire while a feed list is
+    /// laying out, so the next root render remeasures them.
+    remeasure: RefCell<Vec<(BlockKey, Row)>>,
+    /// Main feed width as of the last root render. List items read this: their
+    /// `ListState` is mutably borrowed while they render.
+    feed_width: Cell<f32>,
     modal: Option<BlockKey>,
     /// Counts root renders, to tell which blocks the last layout painted.
     pass: u64,
@@ -291,6 +299,8 @@ impl ChatInlineHost {
             ui: RefCell::new(Lru::new(MAX_CACHED_VIEW_STATES)),
             states: RefCell::new(Lru::new(MAX_CACHED_STATES)),
             markdown: MarkdownViewCache::new(MAX_CACHED_MARKDOWN_SEGMENTS),
+            remeasure: RefCell::default(),
+            feed_width: Cell::new(0.0),
             modal: None,
             pass: 0,
         }
@@ -302,6 +312,7 @@ impl ChatInlineHost {
         self.ui.get_mut().clear();
         self.states.get_mut().clear();
         self.markdown.clear();
+        self.remeasure.get_mut().clear();
         self.modal = None;
     }
 
@@ -585,7 +596,8 @@ impl SameAppView {
     }
 
     /// Markdown state of one part of a message. A large source is parsed in the
-    /// background, so the row is remeasured when the result lands.
+    /// background, so the row is remeasured after the result lands.
+    /// Safe to call from a list item.
     fn chat_inline_markdown(
         &self,
         cache_key: &str,
@@ -598,7 +610,10 @@ impl SameAppView {
         self.chat_inline
             .markdown
             .state_for_tracked(cache_key, text, cx, move |this| {
-                this.remeasure_chat_inline(&key, row)
+                this.chat_inline
+                    .remeasure
+                    .borrow_mut()
+                    .push((key.clone(), row))
             })
     }
 
@@ -610,13 +625,20 @@ impl SameAppView {
         cx.notify();
     }
 
-    /// Creates and updates the text fields of rendered blocks. Needs the window,
-    /// so it runs from the root render rather than from the feed items.
+    /// Creates and updates the text fields of rendered blocks and does the other
+    /// work feed items cannot: it needs the window, and it may touch the feed
+    /// lists, so it runs from the root render before they are laid out.
     pub(super) fn ensure_chat_inline_inputs(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chat_inline
+            .feed_width
+            .set(f32::from(self.feed.viewport_bounds().size.width));
+        for (key, row) in self.chat_inline.remeasure.take() {
+            self.remeasure_chat_inline(&key, row);
+        }
         // Runs before this pass lays out the feed, so blocks not marked with
         // the previous pass are off screen.
         let pass = self.chat_inline.pass;
@@ -662,10 +684,11 @@ impl SameAppView {
                 // Only a changed tree value replaces what the user typed.
                 if entry.seeded.get(field.state_key).map(String::as_str) != Some(field.value) {
                     let value = field.value.to_string();
-                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                    // Recorded first, so a change event sees it as the tree's.
                     entry
                         .seeded
-                        .insert(field.state_key.to_string(), field.value.to_string());
+                        .insert(field.state_key.to_string(), value.clone());
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
                 }
             }
         }
