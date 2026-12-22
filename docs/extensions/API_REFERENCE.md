@@ -117,3 +117,23 @@ Implement [`same_ext_sdk::ExtensionGuest`] and export with `export_extension!(My
 - `same-ext build [<dir>] [--release]`
 - `same-ext pack [<dir>] [-o <output.tar.gz|.zip>]`
 - `same-ext install <source> [--data-dir <dir>] [--enable]`
+
+## Chat Inline Extension API
+
+Declare fence routes in `contributions.chat_inline`. Each route supplies an exact
+fence language. The host resolves route
+conflicts and passes only the matching fence body in `ChatInlineRenderContext`,
+along with theme, language, streaming status and block-local state.
+`capabilities.conversation_body` stays disabled for inline rendering.
+
+Inline rendering uses the existing `DeclarativeUiTree` v1 and the
+`chat_inline` surface. The host sends a UI action with its block context and
+typed input. The response can update the block tree or state and request a copy,
+draft or host-confirmed submit. Streaming blocks cannot dispatch actions.
+
+The built-in `same.generative-ui` route accepts `same-ui` JSON v1. A block
+may contain up to 64 KiB. Declarative trees limit combined nodes and items to
+512 and nesting to 32 levels. The extension also bounds expression evaluation
+and SVG complexity. SVG input uses a local allowlist and excludes external
+resources. Use `generative_ui_spec` for supported node, expression and action
+syntax when the built-in extension is enabled.

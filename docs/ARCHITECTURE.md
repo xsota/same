@@ -86,3 +86,23 @@ See [the extension design record](extensions/DESIGN.md#10-phase-35-実装結果-
 
 - Config: `$XDG_CONFIG_HOME/same/config.toml` (or OS equivalent)
 - Database: `$XDG_DATA_HOME/same/same.db` (or OS equivalent)
+
+## Chat Inline Extensions
+
+The chat feed routes fenced blocks by language through registered inline
+contributions. The built-in `same.generative-ui` extension handles `same-ui`
+and is enabled by default. Disabling it in Settings restores ordinary fenced
+code rendering for new and existing messages. The router is independent of the
+provider that produced the message.
+
+The host supplies the matching fence body, language, theme, streaming flag and
+block-local state. It scopes stored state by session, message and block. Native
+blocks create GPUI declarative trees on demand. The feed bounds the caches for
+trees, view state and markdown, releases native render data off screen and clears
+inline caches during session and extension changes. Incomplete streaming blocks
+can display a partial tree with controls disabled. A rejected block can show a
+local fallback while its neighbors remain usable.
+
+The host validates action responses. A draft populates the composer and a submit
+proposal requires confirmation in host UI. The generated tree cannot invoke tool
+approval. Expressions and sanitized SVG run locally.

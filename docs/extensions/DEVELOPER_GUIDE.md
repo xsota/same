@@ -170,3 +170,34 @@ When distributing via GitHub Releases, upload the `.tar.gz` / `.zip` generated b
 
 - [Quick Notes](../../examples/quick-notes/README.md) (`community.quick-notes`): Persistent pinned notes with Main View, Sidebar section, Settings schema, Command Palette commands, and MCP tools (`quick_notes_list`, `quick_notes_add`).
 - [Session Insights](../../examples/session-insights/README.md) (`community.session-insights`): Tracks session lifecycle & tool metrics via the Event Gateway, reads sanitized session metadata, renders a Right Panel tab & Dashboard Main View, and posts failure alerts to the Global Inbox.
+
+## Testing chat inline extensions
+
+For the built-in extension, start with a minimal assistant message.
+
+````markdown
+```same-ui
+{"version":1,"view":{"kind":"text","text":"Hello"}}
+```
+````
+
+Follow it with an oversized block and another valid block to check local error
+handling. Try a simulator with a bound slider and a draft or submit button.
+Verify that the updated value stays in the block, the draft appears in the
+composer and the submit proposal opens host confirmation. Switch sessions and
+disable and re-enable the extension from Settings. Disabled fences appear as
+ordinary code.
+
+Run the engine and app regression tests with `cargo test --workspace`.
+Run `cargo test -p same-app native_cache_releases_rendered_trees -- --nocapture`
+to see timings for headless fence scans, cache churn and slider dispatch. That
+test checks object lifetimes through weak references. GUI frame time, raster
+memory, scroll position and process RSS require profiling an app session.
+
+A single WSL debug test run measured 2.86 ms for 1,000 fenced messages with
+routing disabled and 0.87 ms for 1,000 plain messages with routing enabled.
+Rendering and releasing 1, 100 and 1,000 blocks took 0.59, 8.71 and 85.78 ms.
+Dispatching 1,000 slider changes and applying their trees took 97.06 ms.
+Peak RSS for the whole isolated test process was 18,488 KiB. The two scan
+cases use different messages, so their timings cannot isolate toggle overhead.
+This test omits window rendering and persistent state writes.

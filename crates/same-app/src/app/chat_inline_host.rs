@@ -1099,6 +1099,106 @@ mod tests {
     }
 
     #[test]
+    fn native_cache_releases_rendered_trees_during_history_churn() {
+        use std::time::Instant;
+
+        let body = r#"{"state":{"n":1},"view":[{"kind":"slider","bind":"n","min":0,"max":100},{"kind":"text","text":"{{ n * n }}"}]}"#;
+        let source = format!("```same-ui\n{body}\n```");
+        let mut host = ChatInlineHost::new();
+        for (label, routed, message) in [
+            ("disabled", false, source.as_str()),
+            ("enabled unused", true, "Plain text"),
+        ] {
+            let started = Instant::now();
+            for _ in 0..1_000 {
+                assert!(
+                    split::split(message, |fence| routed && fence == "same-ui", false)
+                        .iter()
+                        .all(|segment| !matches!(segment, Segment::Block(_)))
+                );
+            }
+            assert_eq!(host.blocks.borrow_mut().iter_mut().count(), 0);
+            eprintln!("{label}, 1000 messages: {:?}", started.elapsed());
+        }
+
+        for count in [1, 100, 1_000] {
+            let started = Instant::now();
+            for row in 0..count {
+                let key = BlockKey {
+                    session_id: count.to_string(),
+                    message_id: row.to_string(),
+                    block: 0,
+                };
+                let mut entry = BlockEntry::new(Row {
+                    ix: row,
+                    compact: false,
+                });
+                let mut native = Box::new(generative_ui::Block::new(ChatInlineRenderContext {
+                    block_body: body.into(),
+                    language: ChatInlineLanguage::En,
+                    theme: ChatInlineTheme::OceanDark,
+                    streaming: false,
+                    local_state: Map::new(),
+                }));
+                let tree = native.render().tree;
+                entry.show(&key.element_id(), tree, true);
+                entry.native = Some(native);
+                let weak = Rc::downgrade(entry.outcome.as_ref().unwrap().as_ref().unwrap());
+                entry.release_offscreen();
+                assert!(weak.upgrade().is_none());
+                assert!(entry.native.is_none());
+                host.blocks.borrow_mut().insert(key, entry);
+            }
+            assert_eq!(
+                host.blocks.borrow_mut().iter_mut().count(),
+                count.min(MAX_CACHED_TREES)
+            );
+            host.release();
+            assert_eq!(host.blocks.borrow_mut().iter_mut().count(), 0);
+            eprintln!(
+                "{count} rendered and released blocks: {:?}",
+                started.elapsed()
+            );
+        }
+
+        let mut block = generative_ui::Block::new(ChatInlineRenderContext {
+            block_body: body.into(),
+            language: ChatInlineLanguage::En,
+            theme: ChatInlineTheme::OceanDark,
+            streaming: false,
+            local_state: Map::new(),
+        });
+        let key = BlockKey {
+            session_id: "slider".into(),
+            message_id: "0".into(),
+            block: 0,
+        };
+        let started = Instant::now();
+        for step in 0..1_000 {
+            let response = block.dispatch("set:n", &Value::from(step % 101)).unwrap();
+            let mut cache = host.blocks.borrow_mut();
+            let entry = cache.get_or_insert_with(&key, || {
+                BlockEntry::new(Row {
+                    ix: 0,
+                    compact: false,
+                })
+            });
+            entry.show(&key.element_id(), response.tree.unwrap(), true);
+        }
+        eprintln!("1000 slider updates: {:?}", started.elapsed());
+        for _ in 0..100 {
+            let entry = BlockEntry::new(Row {
+                ix: 0,
+                compact: false,
+            });
+            let weak = Rc::downgrade(&entry.store);
+            host.blocks.borrow_mut().insert(key.clone(), entry);
+            host.release();
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
     fn every_theme_maps_to_its_own_inline_theme() {
         let mut seen = Vec::new();
         for color in ColorTheme::ALL {
