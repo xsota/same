@@ -75,8 +75,21 @@ pub struct UiSection {
     pub children: Vec<UiNode>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiChartKind {
+    Bar,
+    Line,
+    Area,
+    Pie,
+    Donut,
+    Scatter,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiSeries {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart_type: Option<UiChartKind>,
     pub label: String,
     pub values: Vec<f64>,
 }
@@ -274,6 +287,8 @@ pub enum UiNode {
         max: f64,
     },
     Chart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chart_type: Option<UiChartKind>,
         labels: Vec<String>,
         series: Vec<UiSeries>,
     },
@@ -431,7 +446,7 @@ fn validate_node(node: &UiNode, depth: usize, count: &mut usize) -> Result<()> {
                 bail!("numeric control step must be positive and finite");
             }
         }
-        UiNode::Chart { labels, series } => {
+        UiNode::Chart { labels, series, .. } => {
             add_items(count, labels.len())?;
             add_items(count, series.len())?;
             for series in series {
@@ -794,6 +809,7 @@ mod tests {
         };
         assert!(DeclarativeUiTree::new(root).validate().is_err());
         let root = UiNode::Chart {
+            chart_type: None,
             labels: vec!["label".into(); MAX_UI_NODES],
             series: vec![],
         };

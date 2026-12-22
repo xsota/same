@@ -15,12 +15,12 @@ pub(in crate::app) mod vector_canvas;
 
 use self::charts::{
     render_chart, render_gauge, render_metric, render_progress, render_table, render_timeline,
-    ChartKind,
+    ChartKind, ChartView,
 };
 use self::controls::{
     clamp_and_step, render_button, render_checkbox, render_checklist, render_number_input,
     render_radio, render_segmented_control, render_select, render_slider, render_text_input,
-    render_toggle,
+    render_toggle, TextInputView,
 };
 use self::diagram::{render_diagram, DiagramSpec};
 use self::svg_view::{render_svg_node, SvgImageCache};
@@ -581,13 +581,19 @@ pub(in crate::app) fn render_inline_ui_node(
             min,
             max,
         } => render_gauge(&id_prefix, label, *value, *min, *max, theme),
-        UiNode::Chart { labels, series } => {
+        UiNode::Chart {
+            chart_type,
+            labels,
+            series,
+        } => {
             let node_key = format!("chart-{id_prefix}");
-            let default_kind = if labels.len() > 16 {
-                ChartKind::Line
-            } else {
-                ChartKind::Bar
-            };
+            let default_kind = chart_type.map(ChartKind::from).unwrap_or_else(|| {
+                if labels.len() > 16 {
+                    ChartKind::Line
+                } else {
+                    ChartKind::Bar
+                }
+            });
             let kind = ctx
                 .store
                 .chart_kinds
@@ -605,14 +611,17 @@ pub(in crate::app) fn render_inline_ui_node(
             let cb1 = on_event.clone();
             let cb2 = on_event;
             render_chart(
-                &id_prefix,
+                ChartView {
+                    id_prefix: &id_prefix,
+                    kind,
+                    overridden: ctx.store.chart_kinds.contains_key(&nk1),
+                    hidden_series: hidden,
+                    available_width: ctx.available_width,
+                    theme,
+                    lang,
+                },
                 labels,
                 series,
-                kind,
-                hidden,
-                ctx.available_width,
-                theme,
-                lang,
                 move |k, window, cx| {
                     cb1(
                         InlineUiEvent::SetChartKind {
@@ -706,12 +715,14 @@ pub(in crate::app) fn render_inline_ui_node(
                 .text_inputs
                 .get(&(ctx.scope_id.to_string(), state_key.clone()));
             render_text_input(
-                &id_prefix,
-                state_key,
-                value,
-                placeholder.as_deref(),
-                entity,
-                submit_action_id.as_deref(),
+                TextInputView {
+                    id_prefix: &id_prefix,
+                    state_key,
+                    value,
+                    placeholder: placeholder.as_deref(),
+                    entity,
+                    submit_action_id: submit_action_id.as_deref(),
+                },
                 theme,
                 lang,
                 move |aid, w, cx| {

@@ -19,7 +19,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Sizable as _, StyledExt as _, Theme};
 use same_core::Language;
-use same_ext_api::ui::{UiListItem, UiSeries, UiTone};
+use same_ext_api::ui::{UiChartKind, UiListItem, UiSeries, UiTone};
 use std::collections::HashSet;
 use std::f32::consts::PI;
 
@@ -57,17 +57,17 @@ impl ChartKind {
             ChartKind::Scatter => t(lang, "散布", "Scatter"),
         }
     }
+}
 
-    #[allow(dead_code)]
-    pub fn from_hint(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "bar" | "barchart" | "bar_chart" => Some(Self::Bar),
-            "line" | "linechart" | "line_chart" => Some(Self::Line),
-            "area" | "areachart" | "area_chart" => Some(Self::Area),
-            "pie" | "piechart" | "pie_chart" => Some(Self::Pie),
-            "donut" | "doughnut" | "donutchart" | "donut_chart" => Some(Self::Donut),
-            "scatter" | "scatterchart" | "scatter_chart" => Some(Self::Scatter),
-            _ => None,
+impl From<UiChartKind> for ChartKind {
+    fn from(kind: UiChartKind) -> Self {
+        match kind {
+            UiChartKind::Bar => Self::Bar,
+            UiChartKind::Line => Self::Line,
+            UiChartKind::Area => Self::Area,
+            UiChartKind::Pie => Self::Pie,
+            UiChartKind::Donut => Self::Donut,
+            UiChartKind::Scatter => Self::Scatter,
         }
     }
 }
@@ -106,6 +106,7 @@ pub fn prepare_chart_data(labels: &[String], series: &[UiSeries]) -> PreparedCha
     let sampled_series = limited_series
         .iter()
         .map(|s| UiSeries {
+            chart_type: s.chart_type,
             label: s.label.clone(),
             values: indices
                 .iter()
@@ -361,21 +362,35 @@ fn paint_semicircle_arc(
     }
 }
 
+pub struct ChartView<'a> {
+    pub id_prefix: &'a str,
+    pub kind: ChartKind,
+    pub overridden: bool,
+    pub hidden_series: &'a HashSet<usize>,
+    pub available_width: f32,
+    pub theme: &'a Theme,
+    pub lang: Language,
+}
+
 /// Renders any of the 6 chart types (`Bar`, `Line`, `Area`, `Pie`, `Donut`, `Scatter`)
 /// natively using GPUI `canvas` + `PathBuilder`, with interactive legend toggles,
 /// chart-type switcher, hover tooltips, and data-point upper-bound protection.
 pub fn render_chart(
-    id_prefix: &str,
+    view: ChartView<'_>,
     labels: &[String],
     series: &[UiSeries],
-    kind: ChartKind,
-    hidden_series: &HashSet<usize>,
-    available_width: f32,
-    theme: &Theme,
-    lang: Language,
     on_select_kind: impl Fn(ChartKind, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     on_toggle_series: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 ) -> AnyElement {
+    let ChartView {
+        id_prefix,
+        kind,
+        overridden,
+        hidden_series,
+        available_width,
+        theme,
+        lang,
+    } = view;
     let prepared = prepare_chart_data(labels, series);
     let palette = chart_series_palette(theme);
     let chart_w = available_width.clamp(240.0, 680.0);
@@ -497,6 +512,12 @@ pub fn render_chart(
         .map(|(i, s)| (i, s, palette[i % palette.len()]))
         .collect();
 
+    let combo = !overridden
+        && [UiChartKind::Bar, UiChartKind::Line].iter().all(|kind| {
+            visible_series
+                .iter()
+                .any(|(_, series, _)| series.chart_type == Some(*kind))
+        });
     let plot_el = if visible_series.is_empty() || prepared.labels.is_empty() {
         div()
             .h(px(120.0))
@@ -513,7 +534,7 @@ pub fn render_chart(
             ))
             .into_any_element()
     } else {
-        match kind {
+        match if combo { ChartKind::Bar } else { kind } {
             ChartKind::Bar => render_bar_plot(
                 id_prefix,
                 &prepared.labels,
@@ -521,6 +542,7 @@ pub fn render_chart(
                 chart_w,
                 chart_h,
                 theme,
+                combo,
             ),
             ChartKind::Line => render_line_or_area_plot(
                 id_prefix,
@@ -552,7 +574,6 @@ pub fn render_chart(
                 id_prefix,
                 &prepared.labels,
                 &visible_series,
-                chart_w,
                 chart_h,
                 false,
                 theme,
@@ -562,7 +583,6 @@ pub fn render_chart(
                 id_prefix,
                 &prepared.labels,
                 &visible_series,
-                chart_w,
                 chart_h,
                 true,
                 theme,
@@ -614,6 +634,7 @@ fn render_bar_plot(
     width: f32,
     height: f32,
     theme: &Theme,
+    combo: bool,
 ) -> AnyElement {
     let pad_l = 44.0f32;
     let pad_r = 12.0f32;
@@ -624,7 +645,10 @@ fn render_bar_plot(
     let (min_v, max_v) = value_bounds(visible_series, true);
     let range = (max_v - min_v).max(1e-9);
     let n_cat = labels.len().max(1);
-    let n_ser = visible_series.len().max(1);
+    let (lines, bars): (Vec<_>, Vec<_>) = visible_series
+        .iter()
+        .partition(|(_, s, _)| combo && s.chart_type == Some(UiChartKind::Line));
+    let n_ser = bars.len().max(1);
     let cat_w = plot_w / n_cat as f32;
     let group_w = (cat_w * 0.78).max(4.0);
     let bar_w = (group_w / n_ser as f32).clamp(2.0, 36.0);
@@ -633,7 +657,7 @@ fn render_bar_plot(
     let mut rects: Vec<(f32, f32, f32, f32, Hsla, String)> = Vec::new();
     for (c_idx, cat_label) in labels.iter().enumerate() {
         let gx = pad_l + c_idx as f32 * cat_w + (cat_w - bar_w * n_ser as f32) * 0.5;
-        for (s_pos, (_, s, color)) in visible_series.iter().enumerate() {
+        for (s_pos, (_, s, color)) in bars.iter().enumerate() {
             let v = s.values.get(c_idx).copied().unwrap_or(0.0);
             let y_val = pad_t + plot_h * (1.0 - ((v - min_v) / range) as f32);
             let top = y_val.min(zero_y);
@@ -644,6 +668,24 @@ fn render_bar_plot(
         }
     }
 
+    let lines: Vec<_> = lines
+        .into_iter()
+        .map(|(_, series, color)| {
+            let points: Vec<_> = series
+                .values
+                .iter()
+                .take(n_cat)
+                .enumerate()
+                .map(|(i, value)| {
+                    (
+                        pad_l + (i as f32 + 0.5) * cat_w,
+                        pad_t + plot_h * (1.0 - ((value - min_v) / range) as f32),
+                    )
+                })
+                .collect();
+            (points, color)
+        })
+        .collect();
     let paint_rects: Vec<(f32, f32, f32, f32, Hsla)> = rects
         .iter()
         .map(|(x, y, w, h, c, _)| (*x, *y, *w, *h, *c))
@@ -675,6 +717,9 @@ fn render_bar_plot(
                 if let Ok(p) = pb.build() {
                     window.paint_path(p, *color);
                 }
+            }
+            for (points, color) in &lines {
+                paint_line(points, *color, (ox, oy), window);
             }
         },
     )
@@ -791,20 +836,7 @@ fn render_line_or_area_plot(
                         window.paint_path(path, grad);
                     }
                 }
-                if pts.len() >= 2 {
-                    let mut line = PathBuilder::stroke(px(2.0));
-                    line.move_to(point(px(ox + pts[0].0), px(oy + pts[0].1)));
-                    for (x, y) in &pts[1..] {
-                        line.line_to(point(px(ox + *x), px(oy + *y)));
-                    }
-                    if let Ok(path) = line.build() {
-                        window.paint_path(path, *color);
-                    }
-                }
-                // Paint point markers
-                for (x, y) in pts {
-                    paint_filled_circle(ox + *x, oy + *y, 3.0, *color, window);
-                }
+                paint_line(pts, *color, (ox, oy), window);
             }
         },
     )
@@ -953,7 +985,6 @@ fn render_pie_or_donut_plot(
     id_prefix: &str,
     labels: &[String],
     visible_series: &[(usize, &UiSeries, Hsla)],
-    _width: f32,
     height: f32,
     donut: bool,
     theme: &Theme,
@@ -1097,6 +1128,22 @@ fn render_pie_or_donut_plot(
         .child(wheel)
         .child(breakdown)
         .into_any_element()
+}
+
+fn paint_line(points: &[(f32, f32)], color: Hsla, (ox, oy): (f32, f32), window: &mut gpui::Window) {
+    if let Some(((x, y), rest)) = points.split_first().filter(|(_, rest)| !rest.is_empty()) {
+        let mut line = PathBuilder::stroke(px(2.0));
+        line.move_to(point(px(ox + *x), px(oy + *y)));
+        for (x, y) in rest {
+            line.line_to(point(px(ox + *x), px(oy + *y)));
+        }
+        if let Ok(path) = line.build() {
+            window.paint_path(path, color);
+        }
+    }
+    for (x, y) in points {
+        paint_filled_circle(ox + *x, oy + *y, 3.0, color, window);
+    }
 }
 
 fn paint_filled_circle(cx: f32, cy: f32, radius: f32, color: Hsla, window: &mut gpui::Window) {
@@ -1420,6 +1467,7 @@ mod tests {
         let labels: Vec<String> = (0..600).map(|i| format!("P{i}")).collect();
         let series: Vec<UiSeries> = (0..15)
             .map(|s| UiSeries {
+                chart_type: None,
                 label: format!("S{s}"),
                 values: (0..600).map(|i| (i + s) as f64).collect(),
             })

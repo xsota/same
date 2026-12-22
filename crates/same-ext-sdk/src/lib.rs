@@ -5,8 +5,8 @@
 
 pub use same_ext_api::chat_inline::*;
 pub use same_ext_api::ui::{
-    UiCanvasPrimitive, UiChoiceControl, UiDiagramEdge, UiDiagramNode, UiNumberControl, UiSection,
-    UiSeries,
+    UiCanvasPrimitive, UiChartKind, UiChoiceControl, UiDiagramEdge, UiDiagramNode, UiNumberControl,
+    UiSection, UiSeries,
 };
 pub use same_ext_api::{
     ui::{

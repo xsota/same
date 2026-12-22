@@ -9,7 +9,7 @@
 use super::theme_contrast::{tone_color_aa, tone_graphic_color};
 use crate::i18n::t;
 use gpui::{
-    canvas, div, point, prelude::FluentBuilder as _, px, AnyElement, FontWeight, Hsla,
+    canvas, div, point, prelude::FluentBuilder as _, px, AnyElement, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, SharedString,
     StatefulInteractiveElement as _, Styled as _,
 };
@@ -437,15 +437,7 @@ pub fn render_diagram(
     let up_col = tone_graphic_color(UiTone::Warning, theme);
     let down_col = tone_graphic_color(UiTone::Success, theme);
 
-    let edge_paint: Vec<(
-        (f32, f32),
-        (f32, f32),
-        (f32, f32),
-        (f32, f32),
-        Hsla,
-        f32,
-        bool,
-    )> = layout
+    let edge_paint: Vec<_> = layout
         .edges
         .iter()
         .map(|e| {

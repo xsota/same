@@ -419,3 +419,34 @@ fn oversized_blocks_fall_back_independently_in_both_languages() {
         assert_eq!(render(context(neighbor, false)).tree, expected);
     }
 }
+
+#[test]
+fn chart_types_normalize_and_legacy_fields_stay_omitted() {
+    use same_ext_api::ui::UiChartKind;
+
+    for kind in ["bar", "line", "area", "pie", "donut", "scatter"] {
+        let body = json!({"view": {
+            "kind": format!("{kind}_chart"), "labels": ["Jan"],
+            "series": [{"label":"Revenue", "values":[12], "chart_type":"bar"},
+                       {"label":"Forecast", "values":[15], "type":"line"}]
+        }});
+        let rendered = render(context(&body.to_string(), false));
+        let UiNode::Chart {
+            chart_type, series, ..
+        } = rendered.tree.root
+        else {
+            panic!("Expected chart for {kind}: {:?}", rendered.diagnostics);
+        };
+        assert_eq!(chart_type, serde_json::from_value(json!(kind)).unwrap());
+        assert_eq!(series[0].chart_type, Some(UiChartKind::Bar));
+        assert_eq!(series[1].chart_type, Some(UiChartKind::Line));
+    }
+
+    let rendered = render(context(
+        r#"{"view":{"kind":"chart","type":"doughnut","labels":["Jan"],"series":[{"label":"Revenue","values":[12],"chart_type":"invalid"}]}}"#,
+        false,
+    ));
+    let tree: Value = serde_json::from_str(&tree_json(&rendered)).unwrap();
+    assert_eq!(tree["root"]["chart_type"], "donut");
+    assert!(tree["root"]["series"][0].get("chart_type").is_none());
+}

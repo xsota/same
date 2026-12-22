@@ -53,7 +53,11 @@ Layout: v_stack{children,gap}, h_stack{children,wrap,align}, grid{columns,childr
 Display: text{text,size:xs|sm|base|lg,tone,bold}, markdown{text}, badge{text,tone},
  key_value{key,value,tone}, metric{label,value}, progress{label,value:0..1},
  gauge{label,value,min,max}, empty_state{title,description}, icon{name,label}
-Data: chart{labels,series:[{label,values}]} (one value per label),
+Data: chart{chart_type?,labels,series:[{label,values,chart_type?}]} (one value per label).
+Chart types: bar|line|area|pie|donut (alias doughnut)|scatter; type is an alias for chart_type.
+Short kinds: bar_chart|line_chart|area_chart|pie_chart|donut_chart|scatter_chart.
+Set chart_type to bar and line on individual series to overlay them on a shared Y axis.
+Other data:
  table{headers,rows:[[..]]}, timeline{items:[{title,subtitle,badge,tone}]},
  list{items:[{title,subtitle,badge,tone,action}]},
  diagram{nodes:[{id,label}],edges:[{from,to}]}, svg{source,alt},

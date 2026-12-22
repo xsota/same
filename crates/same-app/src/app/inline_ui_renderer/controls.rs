@@ -826,19 +826,31 @@ pub fn render_checklist(
     col.into_any_element()
 }
 
+pub struct TextInputView<'a> {
+    pub id_prefix: &'a str,
+    pub state_key: &'a str,
+    pub value: &'a str,
+    pub placeholder: Option<&'a str>,
+    pub entity: Option<&'a Entity<InputState>>,
+    pub submit_action_id: Option<&'a str>,
+}
+
 /// Renders a `TextInput` backed by `gpui_component::input::InputState` (with
 /// fallback read-only box when input state is not yet initialized).
 pub fn render_text_input(
-    id_prefix: &str,
-    state_key: &str,
-    value: &str,
-    placeholder: Option<&str>,
-    entity: Option<&Entity<InputState>>,
-    submit_action_id: Option<&str>,
+    view: TextInputView<'_>,
     theme: &Theme,
     lang: Language,
     on_submit: impl Fn(String, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let TextInputView {
+        id_prefix,
+        state_key,
+        value,
+        placeholder,
+        entity,
+        submit_action_id,
+    } = view;
     if let Some(entity) = entity {
         let mut row = div()
             .h_flex()

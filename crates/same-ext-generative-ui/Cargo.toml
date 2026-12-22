@@ -12,4 +12,5 @@ same-core.workspace = true
 same-ext-api.workspace = true
 same-mcp.workspace = true
 serde_json.workspace = true
+svgtypes = "0.16.2"
 tracing.workspace = true

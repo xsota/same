@@ -6420,6 +6420,7 @@ dependencies = [
  "same-ext-api",
  "same-mcp",
  "serde_json",
+ "svgtypes 0.16.2",
  "tracing",
 ]
 

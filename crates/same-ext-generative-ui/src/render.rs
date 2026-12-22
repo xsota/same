@@ -170,9 +170,12 @@ impl Renderer<'_> {
             return None;
         }
         let source = value.as_object()?;
-        let kind = match source.get("kind")?.as_str()? {
+        let raw_kind = source.get("kind")?.as_str()?;
+        let shorthand = raw_kind.strip_suffix("_chart").and_then(chart_type);
+        let kind = match raw_kind {
             "vstack" => "v_stack",
             "hstack" => "h_stack",
+            _ if shorthand.is_some() => "chart",
             other => other,
         };
         if let Some(condition) = source.get("visible_if").and_then(Value::as_str) {
@@ -212,6 +215,9 @@ impl Renderer<'_> {
             node.insert(key.clone(), resolved);
         }
         node.insert("kind".into(), kind.into());
+        if kind == "chart" {
+            normalize_chart_type(&mut node, shorthand);
+        }
 
         match kind {
             "v_stack" | "h_stack" | "card" | "scroll" | "grid" => {
@@ -369,7 +375,10 @@ impl Renderer<'_> {
                     stringify(label);
                 }
                 let labels = items(node, "labels")?.len();
-                items(node, "series")?.retain(|series| {
+                items(node, "series")?.retain_mut(|series| {
+                    if let Some(series) = series.as_object_mut() {
+                        normalize_chart_type(series, None);
+                    }
                     series
                         .get("values")
                         .and_then(Value::as_array)
@@ -768,4 +777,24 @@ pub fn render(context: ChatInlineRenderContext) -> Rendered {
 /// Stateless action handling; the host persists the returned state patch.
 pub fn handle_action(action: ChatInlineActionContext, action_id: &str) -> Result<UiActionResponse> {
     Block::new(action.context).dispatch(action_id, &action.input)
+}
+
+fn chart_type(raw: &str) -> Option<&'static str> {
+    Some(match raw.trim().to_ascii_lowercase().as_str() {
+        "bar" => "bar",
+        "line" => "line",
+        "area" => "area",
+        "pie" => "pie",
+        "donut" | "doughnut" => "donut",
+        "scatter" => "scatter",
+        _ => return None,
+    })
+}
+
+fn normalize_chart_type(node: &mut Map<String, Value>, shorthand: Option<&str>) {
+    let alias = node.remove("type");
+    let explicit = node.remove("chart_type").or(alias);
+    if let Some(kind) = shorthand.or_else(|| explicit.as_ref()?.as_str().and_then(chart_type)) {
+        node.insert("chart_type".into(), kind.into());
+    }
 }

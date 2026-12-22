@@ -117,11 +117,20 @@ impl SvgPalette {
 
     /// Resolves a paint value. Text is limited to tokens so it stays legible
     /// in every theme.
-    fn paint(&self, value: &str, text: bool) -> Option<String> {
+    fn paint(&self, value: &str, text: bool, protect: bool) -> Option<String> {
         let value = value.trim();
         if let Some(color) = self.token(value, text) {
             // Surface-like tokens would vanish as text on the chat background.
-            let color = if text && [self.bg, self.surface, self.border].contains(&color) {
+            let color = if text
+                && matches!(
+                    value,
+                    "$bg"
+                        | "$surface"
+                        | "$border"
+                        | "var(--bg)"
+                        | "var(--surface)"
+                        | "var(--border)"
+                ) {
                 self.fg
             } else {
                 color
@@ -134,24 +143,63 @@ impl SvgPalette {
         if text {
             return None;
         }
-        match value.to_ascii_lowercase().as_str() {
-            "black" | "#000" | "#000000" => return Some(format!("#{:06X}", self.fg)),
-            "white" | "#fff" | "#ffffff" => return Some(format!("#{:06X}", self.bg)),
-            _ => {}
+        let color: svgtypes::Color = value.parse().ok()?;
+        if color.alpha == 0 {
+            return Some("transparent".into());
         }
-        let hex = value.strip_prefix('#').is_some_and(|h| {
-            matches!(h.len(), 3 | 4 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit())
-        });
-        let named = value.len() <= 24 && value.bytes().all(|b| b.is_ascii_alphabetic());
-        let function = ["rgb(", "rgba(", "hsl(", "hsla("]
-            .iter()
-            .find_map(|p| value.strip_prefix(p)?.strip_suffix(')'))
-            .is_some_and(|args| {
-                args.bytes()
-                    .all(|b| b.is_ascii_digit() || b" ,.%".contains(&b))
-            });
-        (hex || named || function).then(|| value.to_owned())
+        let rgb = u32::from_be_bytes([0, color.red, color.green, color.blue]);
+        if protect {
+            let composite = mix_rgb(self.bg, rgb, f64::from(color.alpha) / 255.0);
+            if contrast(composite, self.bg) < 3.0 {
+                // Resolve insufficient alpha to opaque before adjusting brightness.
+                let target = if contrast(0, self.bg) > contrast(0xFFFFFF, self.bg) {
+                    0
+                } else {
+                    0xFFFFFF
+                };
+                let (mut low, mut high) = (0.0, 1.0);
+                for _ in 0..12 {
+                    let weight = (low + high) * 0.5;
+                    if contrast(mix_rgb(rgb, target, weight), self.bg) >= 3.0 {
+                        high = weight;
+                    } else {
+                        low = weight;
+                    }
+                }
+                return Some(format!("#{:06X}", mix_rgb(rgb, target, high)));
+            }
+        }
+        Some(if color.alpha == 255 {
+            format!("#{rgb:06X}")
+        } else {
+            format!("#{rgb:06X}{:02X}", color.alpha)
+        })
     }
+}
+
+fn luminance(hex: u32) -> f64 {
+    let channel = |shift: u32| {
+        let c = f64::from((hex >> shift) & 0xFF) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn contrast(fg: u32, bg: u32) -> f64 {
+    let (a, b) = (luminance(fg), luminance(bg));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn mix_rgb(from: u32, to: u32, weight: f64) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |rgb, shift| {
+        let a = f64::from((from >> shift) & 255);
+        let b = f64::from((to >> shift) & 255);
+        rgb | (((a + (b - a) * weight).round() as u32) << shift)
+    })
 }
 
 const ELEMENTS: [&str; 17] = [
@@ -298,6 +346,7 @@ impl Sanitizer<'_> {
         name: &str,
         value: &str,
         inside_resource: bool,
+        protect_fill: bool,
     ) -> Result<Option<String>> {
         let text = matches!(element, "text" | "tspan");
         if value.len() > 8 * 1024 {
@@ -312,7 +361,11 @@ impl Sanitizer<'_> {
                         self.local_ref(value)
                     }
                 } else {
-                    self.palette.paint(value, text && name == "fill")
+                    self.palette.paint(
+                        value,
+                        text && name == "fill",
+                        name != "fill" || protect_fill,
+                    )
                 }
             }
             "marker-start" | "marker-mid" | "marker-end" | "clip-path" => {
@@ -442,9 +495,36 @@ impl Sanitizer<'_> {
                 };
             }
         }
+        let mut fills = Vec::new();
         for (key, value) in plain.chain(styled) {
-            if let Some(clean) = self.attribute(name, key, value, inside_resource || resource)? {
+            if key == "fill" {
+                fills.push(value);
+                continue;
+            }
+            if let Some(clean) =
+                self.attribute(name, key, value, inside_resource || resource, false)?
+            {
                 attributes.insert(key.to_owned(), clean);
+            }
+        }
+        let visible_stroke = attributes
+            .get("stroke")
+            .is_some_and(|value| !matches!(value.as_str(), "none" | "transparent"))
+            && ["stroke-opacity", "stroke-width"].iter().all(|key| {
+                attributes
+                    .get(*key)
+                    .and_then(|value| value.parse::<f64>().ok())
+                    != Some(0.0)
+            });
+        for value in fills {
+            if let Some(clean) = self.attribute(
+                name,
+                "fill",
+                value,
+                inside_resource || resource,
+                !visible_stroke,
+            )? {
+                attributes.insert("fill".into(), clean);
             }
         }
         match name {
@@ -678,19 +758,61 @@ mod tests {
     }
 
     #[test]
+    fn shape_paints_are_corrected_without_changing_framed_fills() -> Result<()> {
+        for theme in [
+            ChatInlineTheme::OceanDark,
+            ChatInlineTheme::OceanLight,
+            ChatInlineTheme::ClassicDark,
+            ChatInlineTheme::ClassicLight,
+            ChatInlineTheme::TwilightDark,
+            ChatInlineTheme::TwilightLight,
+            ChatInlineTheme::SakuraDark,
+            ChatInlineTheme::SakuraLight,
+        ] {
+            let p = SvgPalette::for_theme(theme);
+            let bg = format!("#{:06X}", p.bg);
+            for paint in [
+                &bg,
+                "#111",
+                "#1112",
+                "#EEEEEE20",
+                "rgb(20,45,73)",
+                "rgba(20,45,73,0.2)",
+                "hsl(0,0%,95%)",
+                "hsla(0,0%,5%,0.1)",
+                "navy",
+                "white",
+            ] {
+                let svg = format!(
+                    r#"<svg><defs><linearGradient id="g"><stop stop-color="{paint}"/></linearGradient></defs><rect fill="{paint}" stroke="transparent"/><rect fill="{bg}" stroke="{paint}"/></svg>"#
+                );
+                let sanitized = sanitize_svg(&svg, &p)?;
+                let doc = roxmltree::Document::parse(&sanitized)?;
+                let elements: Vec<_> = doc
+                    .descendants()
+                    .filter(|n| n.has_tag_name("rect"))
+                    .collect();
+                assert_eq!(elements[1].attribute("fill"), Some(bg.as_str()));
+                let stop = doc.descendants().find(|n| n.has_tag_name("stop")).unwrap();
+                for corrected in [
+                    elements[0].attribute("fill"),
+                    elements[1].attribute("stroke"),
+                    stop.attribute("stop-color"),
+                ] {
+                    let color: svgtypes::Color = corrected.unwrap().parse()?;
+                    let rgb = u32::from_be_bytes([0, color.red, color.green, color.blue]);
+                    assert!(
+                        contrast(mix_rgb(p.bg, rgb, f64::from(color.alpha) / 255.0), p.bg) >= 3.0
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn text_colors_meet_wcag_aa() {
         use ChatInlineTheme::*;
-        fn luminance(hex: u32) -> f64 {
-            let channel = |shift: u32| {
-                let c = f64::from((hex >> shift) & 0xFF) / 255.0;
-                if c <= 0.03928 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-        }
         for theme in [
             OceanDark,
             OceanLight,
@@ -702,14 +824,18 @@ mod tests {
             SakuraLight,
         ] {
             let p = SvgPalette::for_theme(theme);
-            let mut pairs = vec![(p.on_accent, p.accent)];
-            for fg in [p.fg, p.muted, p.accent_text, p.success, p.warning, p.danger] {
-                pairs.extend([(fg, p.bg), (fg, p.surface)]);
-            }
-            for (fg, bg) in pairs {
-                let (a, b) = (luminance(fg), luminance(bg));
-                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(ratio >= 4.5, "{theme:?} {fg:06X} on {bg:06X} = {ratio:.2}");
+            let on_accent = p.paint("$on-accent", true, false).unwrap();
+            assert_eq!(on_accent, format!("#{:06X}", p.on_accent));
+            assert!(contrast(p.on_accent, p.accent) >= 4.5);
+            for token in [
+                "$fg", "$muted", "$accent", "$success", "$warning", "$danger",
+            ] {
+                let paint = p.paint(token, true, false).unwrap();
+                let fg = u32::from_str_radix(&paint[1..], 16).unwrap();
+                for bg in [p.bg, p.surface] {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= 4.5, "{theme:?} {token} on {bg:06X} = {ratio:.2}");
+                }
             }
         }
     }
