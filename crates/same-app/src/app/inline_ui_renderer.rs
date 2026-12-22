@@ -1380,6 +1380,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completion_scenarios_build_gpui_elements_before_and_after_actions() {
+        use same_ext_api::{ChatInlineLanguage, ChatInlineRenderContext, ChatInlineTheme};
+        use serde_json::{json, Map};
+
+        let theme = Theme::default();
+        let text_inputs = HashMap::new();
+        let scenarios = include!("../../../same-ext-generative-ui/src/scenario_fixtures.rs");
+        for (name, body, _, action) in scenarios {
+            let mut engine = same_ext_generative_ui::Block::new(ChatInlineRenderContext {
+                block_body: body.into(),
+                language: ChatInlineLanguage::En,
+                theme: ChatInlineTheme::OceanDark,
+                streaming: false,
+                local_state: Map::new(),
+            });
+            let result = engine.render();
+            assert!(!result.fallback, "{name}: {:?}", result.diagnostics);
+            let build = |node: &UiNode| {
+                let mut store = InlineUiStore::default();
+                store.collect_defaults(name, node);
+                let ctx = InlineRenderCtx {
+                    scope_id: name,
+                    surface_key: name,
+                    available_width: 640.0,
+                    lang: Language::En,
+                    theme: &theme,
+                    store: &store,
+                    text_inputs: &text_inputs,
+                };
+                drop(render_inline_ui_node(&ctx, node, 0, |_, _, _| {}));
+            };
+            build(&result.tree.root);
+            if let Some((key, input, _)) = action {
+                let updated = engine.dispatch(&format!("set:{key}"), &input).unwrap();
+                build(&updated.tree.unwrap().root);
+            }
+        }
+    }
+
+    #[test]
     fn responsive_grid_columns_adapts_to_viewport_width() {
         assert_eq!(responsive_grid_columns(4, 300.0), 1);
         assert_eq!(responsive_grid_columns(4, 480.0), 2);

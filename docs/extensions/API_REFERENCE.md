@@ -146,8 +146,8 @@ them together on a shared Y axis. Explicitly changing the plot type in the
 renderer switches the visible series to that plot type. The block-local
 state limit is 16 KiB.
 
-
 SVG corrects low-contrast stroke and gradient-stop paints and fills on
-unbordered shapes against the theme background. For text inside bordered
+unbordered shapes against the theme background. The `$bg` and `$surface`
+fill tokens retain their role as backdrops. For text inside bordered
 boxes, pair `$fg` with `$bg` or `$surface`, and `$on-accent` with
 `$accent`. SVG opacity attributes still affect the composited result.

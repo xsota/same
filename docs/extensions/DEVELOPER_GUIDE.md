@@ -190,8 +190,10 @@ ordinary code.
 
 Run the engine, app, and WASM sample regression tests with
 `cargo test --workspace --offline`. The headless suite covers all nine
-scenario definitions through engine output and state updates, and exercises
-SVG sanitization, diagram layout and chart rendering separately.
+scenario definitions through engine output, state updates, and native GPUI
+element construction. The headless renderer test uses the text input's
+read-only fallback because editable input state is attached to a window.
+Separate tests exercise SVG sanitization, diagram layout and chart geometry.
 
 Run the cache benchmark in a dedicated Linux or WSL test process:
 
