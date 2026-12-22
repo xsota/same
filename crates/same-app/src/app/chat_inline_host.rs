@@ -197,6 +197,17 @@ impl BlockEntry {
         self.seeded.clear();
     }
 
+    fn release_if_offscreen(
+        &mut self,
+        pass: u64,
+        is_modal: bool,
+        holds_typed_text: impl FnOnce(&Self) -> bool,
+    ) {
+        if self.is_native() && self.seen != pass && !is_modal && !holds_typed_text(self) {
+            self.release_offscreen();
+        }
+    }
+
     fn holds_typed_text(&self, cx: &gpui::App) -> bool {
         self.inputs.iter().any(|((_, state_key), input)| {
             self.seeded.get(state_key).map(String::as_str) != Some(input.read(cx).value().as_ref())
@@ -612,13 +623,9 @@ impl SameAppView {
         self.chat_inline.pass += 1;
         let modal = self.chat_inline.modal.clone();
         for (key, entry) in self.chat_inline.blocks.get_mut().iter_mut() {
-            if entry.is_native()
-                && entry.seen != pass
-                && Some(key) != modal.as_ref()
-                && !entry.holds_typed_text(cx)
-            {
-                entry.release_offscreen();
-            }
+            entry.release_if_offscreen(pass, Some(key) == modal.as_ref(), |entry| {
+                entry.holds_typed_text(cx)
+            });
             let Some(Ok(tree)) = entry.outcome.clone() else {
                 continue;
             };
@@ -1133,6 +1140,7 @@ mod tests {
                     ix: row,
                     compact: false,
                 });
+                entry.extension_id = generative_ui::EXTENSION_ID.into();
                 let mut native = Box::new(generative_ui::Block::new(ChatInlineRenderContext {
                     block_body: body.into(),
                     language: ChatInlineLanguage::En,
@@ -1144,10 +1152,14 @@ mod tests {
                 entry.show(&key.element_id(), tree, true);
                 entry.native = Some(native);
                 let weak = Rc::downgrade(entry.outcome.as_ref().unwrap().as_ref().unwrap());
-                entry.release_offscreen();
+                let mut cache = host.blocks.borrow_mut();
+                cache.insert(key.clone(), entry);
+                let entry = cache.get(&key).unwrap();
+                entry.release_if_offscreen(0, false, |_| false);
+                assert!(weak.upgrade().is_some());
+                entry.release_if_offscreen(1, false, |_| false);
                 assert!(weak.upgrade().is_none());
                 assert!(entry.native.is_none());
-                host.blocks.borrow_mut().insert(key, entry);
             }
             assert_eq!(
                 host.blocks.borrow_mut().iter_mut().count(),
