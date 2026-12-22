@@ -514,9 +514,10 @@ pub fn render_chart(
 
     let combo = !overridden
         && [UiChartKind::Bar, UiChartKind::Line].iter().all(|kind| {
-            visible_series
+            prepared
+                .series
                 .iter()
-                .any(|(_, series, _)| series.chart_type == Some(*kind))
+                .any(|series| series.chart_type == Some(*kind))
         });
     let plot_el = if visible_series.is_empty() || prepared.labels.is_empty() {
         div()
@@ -647,6 +648,7 @@ fn render_bar_plot(
     let n_cat = labels.len().max(1);
     let (lines, bars): (Vec<_>, Vec<_>) = visible_series
         .iter()
+        .copied()
         .partition(|(_, s, _)| combo && s.chart_type == Some(UiChartKind::Line));
     let n_ser = bars.len().max(1);
     let cat_w = plot_w / n_cat as f32;
