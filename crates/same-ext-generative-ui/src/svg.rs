@@ -379,7 +379,12 @@ impl Sanitizer<'_> {
                             protect_fill
                                 && !matches!(
                                     value,
-                                    "$bg" | "$surface" | "var(--bg)" | "var(--surface)"
+                                    "$bg"
+                                        | "$surface"
+                                        | "$border"
+                                        | "var(--bg)"
+                                        | "var(--surface)"
+                                        | "var(--border)"
                                 )
                         }
                         "stroke" => !matches!(value, "$on-accent" | "var(--on-accent)"),
@@ -791,9 +796,11 @@ mod tests {
         ] {
             let p = SvgPalette::for_theme(theme);
             let bg = format!("#{:06X}", p.bg);
+            let border = p.paint("$border", false, true).unwrap();
+            let border_rgb = u32::from_str_radix(border.trim_start_matches('#'), 16)?;
+            assert!(contrast(border_rgb, p.bg) >= 3.0);
             for paint in [
                 &bg,
-                "$border",
                 "$accent",
                 "$muted",
                 "#111",
@@ -850,19 +857,29 @@ mod tests {
             SakuraLight,
         ] {
             let p = SvgPalette::for_theme(theme);
-            let source = r#"<svg viewBox="0 0 160 40"><rect width="160" height="40" fill="$surface"/><text x="8" y="20" fill="$fg">Backdrop</text></svg>"#;
-            let sanitized = sanitize_svg(source, &p).unwrap();
-            let doc = roxmltree::Document::parse(&sanitized).unwrap();
-            let rect = doc.descendants().find(|n| n.has_tag_name("rect")).unwrap();
-            let text = doc.descendants().find(|n| n.has_tag_name("text")).unwrap();
-            assert_eq!(
-                rect.attribute("fill"),
-                Some(format!("#{:06X}", p.surface).as_str())
-            );
-            let fg =
-                u32::from_str_radix(text.attribute("fill").unwrap().trim_start_matches('#'), 16)
-                    .unwrap();
-            assert!(contrast(fg, p.surface) >= 4.5);
+            for (token, backdrop) in [
+                ("$bg", p.bg),
+                ("$surface", p.surface),
+                ("$border", p.border),
+            ] {
+                let source = format!(
+                    r#"<svg viewBox="0 0 160 40"><rect width="160" height="40" fill="{token}"/><text x="8" y="20" fill="$fg">Backdrop</text></svg>"#
+                );
+                let sanitized = sanitize_svg(&source, &p).unwrap();
+                let doc = roxmltree::Document::parse(&sanitized).unwrap();
+                let rect = doc.descendants().find(|n| n.has_tag_name("rect")).unwrap();
+                let text = doc.descendants().find(|n| n.has_tag_name("text")).unwrap();
+                assert_eq!(
+                    rect.attribute("fill"),
+                    Some(format!("#{backdrop:06X}").as_str())
+                );
+                let fg = u32::from_str_radix(
+                    text.attribute("fill").unwrap().trim_start_matches('#'),
+                    16,
+                )
+                .unwrap();
+                assert!(contrast(fg, backdrop) >= 4.5, "{theme:?} {token}");
+            }
             let on_accent = p.paint("$on-accent", true, false).unwrap();
             assert_eq!(on_accent, format!("#{:06X}", p.on_accent));
             assert!(contrast(p.on_accent, p.accent) >= 4.5);
