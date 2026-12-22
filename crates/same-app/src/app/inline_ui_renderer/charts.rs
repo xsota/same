@@ -72,6 +72,13 @@ impl From<UiChartKind> for ChartKind {
     }
 }
 
+fn uses_combined_plot(series: &[UiSeries], overridden: bool) -> bool {
+    !overridden
+        && [UiChartKind::Bar, UiChartKind::Line]
+            .iter()
+            .all(|kind| series.iter().any(|series| series.chart_type == Some(*kind)))
+}
+
 /// Normalized, point-clamped chart dataset ready for painting.
 #[derive(Debug, Clone)]
 pub struct PreparedChartData {
@@ -512,13 +519,7 @@ pub fn render_chart(
         .map(|(i, s)| (i, s, palette[i % palette.len()]))
         .collect();
 
-    let combo = !overridden
-        && [UiChartKind::Bar, UiChartKind::Line].iter().all(|kind| {
-            prepared
-                .series
-                .iter()
-                .any(|series| series.chart_type == Some(*kind))
-        });
+    let combo = uses_combined_plot(&prepared.series, overridden);
     let plot_el = if visible_series.is_empty() || prepared.labels.is_empty() {
         div()
             .h(px(120.0))
@@ -1463,6 +1464,68 @@ pub fn render_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepares_all_chart_kinds_and_detects_mixed_sales_series() {
+        let labels = ["Jan".into(), "Feb".into()];
+        let series = [
+            UiSeries {
+                chart_type: Some(UiChartKind::Bar),
+                label: "Revenue".into(),
+                values: vec![12.0, 15.0],
+            },
+            UiSeries {
+                chart_type: Some(UiChartKind::Line),
+                label: "Forecast".into(),
+                values: vec![13.0, 16.0],
+            },
+        ];
+        let kinds = [
+            UiChartKind::Bar,
+            UiChartKind::Line,
+            UiChartKind::Area,
+            UiChartKind::Pie,
+            UiChartKind::Donut,
+            UiChartKind::Scatter,
+        ];
+        let theme = Theme::default();
+        let hidden = HashSet::new();
+        let render = |kind, overridden, series: &[UiSeries]| {
+            render_chart(
+                ChartView {
+                    id_prefix: "sales",
+                    kind,
+                    overridden,
+                    hidden_series: &hidden,
+                    available_width: 640.0,
+                    theme: &theme,
+                    lang: Language::En,
+                },
+                &labels,
+                series,
+                |_, _, _| {},
+                |_, _, _| {},
+            )
+        };
+        for (declared, expected) in kinds.into_iter().zip(ChartKind::ALL) {
+            let mut single = series[0].clone();
+            single.chart_type = Some(declared);
+            let prepared = prepare_chart_data(&labels, &[single]);
+            assert_eq!(prepared.labels, labels);
+            assert_eq!(prepared.series[0].values, [12.0, 15.0]);
+            assert_eq!(
+                ChartKind::from(prepared.series[0].chart_type.unwrap()),
+                expected
+            );
+            assert!(!uses_combined_plot(&prepared.series, false));
+            drop(render(expected, false, &prepared.series));
+        }
+        let prepared = prepare_chart_data(&labels, &series);
+        assert!(uses_combined_plot(&prepared.series, false));
+        assert!(!uses_combined_plot(&prepared.series, true));
+        drop(render(ChartKind::Bar, false, &prepared.series));
+        drop(render(ChartKind::Line, true, &prepared.series));
+    }
 
     #[test]
     fn prepare_chart_data_clamps_points_and_series() {

@@ -137,3 +137,11 @@ may contain up to 64 KiB. Declarative trees limit combined nodes and items to
 and SVG complexity. SVG input uses a local allowlist and excludes external
 resources. Use `generative_ui_spec` for supported node, expression and action
 syntax when the built-in extension is enabled.
+
+Chart nodes accept `chart_type` values `bar`, `line`, `area`, `pie`,
+`donut`, and `scatter`. Without a type, the renderer uses bars for up to 16 labels
+and a line for longer series. Use
+`chart_type: "bar"` and `chart_type: "line"` on individual series to draw
+them together on a shared Y axis. Explicitly changing the plot type in the
+renderer switches the visible series to that plot type. The block-local
+state limit is 16 KiB.

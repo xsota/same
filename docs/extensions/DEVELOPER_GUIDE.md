@@ -188,25 +188,41 @@ composer and the submit proposal opens host confirmation. Switch sessions and
 disable and re-enable the extension from Settings. Disabled fences appear as
 ordinary code.
 
-Run the engine and app regression tests with `cargo test --workspace`.
-Run `cargo test -p same-app native_cache_releases_rendered_trees -- --nocapture`
-to see timings for headless fence scans, cache churn and slider dispatch. That
-test checks object lifetimes through weak references. GUI frame time, raster
-memory, scroll position and process RSS require profiling an app session.
+Run the engine, app, and WASM sample regression tests with
+`cargo test --workspace --offline`. The headless suite covers all nine
+scenario definitions through engine output and state updates, and exercises
+SVG sanitization, diagram layout and chart rendering separately.
 
-A single WSL debug test run measured 3.42 ms for 1,000 fenced messages with
-routing disabled and 0.73 ms for 1,000 plain messages with routing enabled.
-Rendering and releasing 1, 100 and 1,000 blocks took 0.48, 12.68 and 92.41 ms.
-Dispatching 1,000 slider changes and applying their trees took 103.25 ms.
-Peak RSS for the whole isolated test process was 18,668 KiB. The two scan
-cases use different messages, so their timings cannot isolate toggle overhead.
-This test omits window rendering and persistent state writes.
+Run the cache benchmark in a dedicated Linux or WSL test process:
 
-`cargo test -p same-app continuous_inline_updates -- --nocapture` exercises
-recalculation and SQLite writes together using a temporary database file.
-In one isolated WSL debug run, 1,000 slider writes took 110 µs p50 and
-186 µs p95 per update, and 1,000 bound text writes took 119 µs p50 and
-199 µs p95 per update. The test reopens the database to verify saved values
-and checks that exactly 16 KiB is accepted and 16 KiB plus one byte is rejected
-without replacing the previous value. Timing excludes GUI event processing and
-drawing.
+```sh
+SAME_INLINE_RSS_CHECK=1 cargo test -p same-app --offline native_cache_releases_rendered_trees -- --nocapture
+```
+
+A WSL debug run measured 2.57 ms for 1,000 fenced messages with routing
+disabled and 0.57 ms for 1,000 plain messages with routing enabled.
+The inputs differ, so these timings cannot isolate toggle overhead.
+Rendering and releasing 1, 100 and 1,000 blocks took 0.42, 4.39 and 48.51 ms.
+Dispatching 1,000 slider changes and applying their trees took 49.99 ms.
+
+The benchmark exercises the host's shared cache release path with changing
+session keys and with a stable key across extension resets. Weak references
+verify release on every iteration. Samples after reset 1, 26, 51, 76 and 101
+were:
+
+| Host reset workload | VmRSS samples (KiB) |
+| --- | --- |
+| Session keys changed | 20,700 → 21,084 → 21,084 → 21,084 → 21,084 |
+| Extension toggles simulated | 21,328 → 21,328 → 21,328 → 21,328 → 21,328 |
+
+Peak RSS (VmHWM) was 21,328 KiB. The isolated test checks that the spread
+after the first sample stays within 512 KiB. Desktop scroll position, frame
+time, raster memory and input latency still require windowed profiling.
+
+`cargo test -p same-app --offline continuous_inline_updates -- --nocapture`
+exercises recalculation and writes to a temporary SQLite database. In an
+isolated WSL debug run, 1,000 slider writes took 111 µs p50 and 184 µs p95 per
+update. Another 1,000 bound text writes took 108 µs p50 and 160 µs p95.
+The test reopens the database to verify saved values and checks that exactly
+16 KiB is accepted and 16 KiB plus one byte is rejected while preserving the
+previous value. Timings exclude GUI event processing and drawing.

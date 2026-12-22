@@ -323,7 +323,7 @@ fn completion_scenarios_render_and_update() {
         ),
         (
             "Sales",
-            r#"{"view":{"kind":"chart","labels":["Jan","Feb","Mar"],"series":[{"label":"Revenue","values":[12,15,19]}]}}"#,
+            r#"{"view":{"kind":"chart","chart_type":"bar","labels":["Jan","Feb","Mar"],"series":[{"label":"Revenue","values":[12,15,19],"chart_type":"bar"},{"label":"Forecast","values":[13,16,20],"chart_type":"line"}]}}"#,
             "Revenue",
             None,
         ),

@@ -292,26 +292,44 @@ mod tests {
 
     #[test]
     fn status_and_chart_palette_meet_contrast_across_all_8_themes() {
-        let chart_seeds: [u32; 8] = [
-            0x3B82F6, 0x10B981, 0xF59E0B, 0xEF4444, 0x8B5CF6, 0x06B6D4, 0xEC4899, 0x84CC16,
-        ];
-        for (ct, mode, bg, surface, _) in all_themes() {
-            for seed in chart_seeds {
-                let raw = rgb_u32_to_hsla(seed);
-                let g = ensure_graphic_contrast(ensure_graphic_contrast(raw, bg), surface);
+        for (ct, mode, bg, surface, fg) in all_themes() {
+            let mut theme = Theme::default();
+            theme.colors.background = bg;
+            theme.colors.sidebar = surface;
+            theme.colors.foreground = fg;
+            for tone in [
+                UiTone::Default,
+                UiTone::Muted,
+                UiTone::Accent,
+                UiTone::Success,
+                UiTone::Warning,
+                UiTone::Danger,
+            ] {
+                let text = tone_color_aa(tone, &theme);
+                for backdrop in [bg, surface] {
+                    assert!(
+                        contrast_ratio_hsla(text, backdrop) >= WCAG_AA_TEXT,
+                        "{ct:?} {mode:?} {tone:?}"
+                    );
+                }
+                let graphic = tone_graphic_color(tone, &theme);
                 assert!(
-                    contrast_ratio_hsla(g, bg) >= WCAG_AA_GRAPHIC - 0.01,
-                    "{ct:?} {mode:?} chart #{seed:06x} on bg < 3.0"
+                    contrast_ratio_hsla(graphic, bg) >= WCAG_AA_GRAPHIC,
+                    "{ct:?} {mode:?} {tone:?}"
                 );
-                assert!(
-                    contrast_ratio_hsla(g, surface) >= WCAG_AA_GRAPHIC - 0.01,
-                    "{ct:?} {mode:?} chart #{seed:06x} on surface < 3.0"
-                );
-                let lbl = ensure_wcag_aa(ensure_wcag_aa(g, bg), surface);
-                assert!(
-                    contrast_ratio_hsla(lbl, bg) >= WCAG_AA_TEXT - 0.01,
-                    "{ct:?} {mode:?} chart label #{seed:06x} on bg < 4.5"
-                );
+            }
+            for series in chart_series_palette(&theme) {
+                let label = chart_label_color(series, &theme);
+                for backdrop in [bg, surface] {
+                    assert!(
+                        contrast_ratio_hsla(series, backdrop) >= WCAG_AA_GRAPHIC,
+                        "{ct:?} {mode:?} series"
+                    );
+                    assert!(
+                        contrast_ratio_hsla(label, backdrop) >= WCAG_AA_TEXT,
+                        "{ct:?} {mode:?} label"
+                    );
+                }
             }
         }
     }

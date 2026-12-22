@@ -105,4 +105,7 @@ local fallback while its neighbors remain usable.
 
 The host validates action responses. A draft populates the composer and a submit
 proposal requires confirmation in host UI. The generated tree cannot invoke tool
-approval. Expressions and sanitized SVG run locally.
+approval. Expressions and sanitized SVG run locally. The chart renderer uses
+GPUI canvas for native plots, including bar and line series on a shared Y
+axis. When the extension is disabled, the native MCP tool list and call
+gate exclude `generative_ui_spec` even while memory tools are enabled.

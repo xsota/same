@@ -1198,15 +1198,64 @@ mod tests {
             entry.show(&key.element_id(), response.tree.unwrap(), true);
         }
         eprintln!("1000 slider updates: {:?}", started.elapsed());
-        for _ in 0..100 {
-            let entry = BlockEntry::new(Row {
-                ix: 0,
-                compact: false,
-            });
-            let weak = Rc::downgrade(&entry.store);
-            host.blocks.borrow_mut().insert(key.clone(), entry);
-            host.release();
-            assert!(weak.upgrade().is_none());
+        // Run the process-wide RSS assertion in a dedicated test invocation.
+        #[cfg(target_os = "linux")]
+        let rss_check = std::env::var_os("SAME_INLINE_RSS_CHECK").is_some();
+        #[cfg(not(target_os = "linux"))]
+        let rss_check = false;
+        let rss = |field: &str| -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        host.release();
+        for phase in ["session switch", "extension toggle"] {
+            let mut samples = Vec::new();
+            for round in 0..=100 {
+                let mut key = key.clone();
+                if phase == "session switch" {
+                    key.session_id = round.to_string();
+                }
+                let mut entry = BlockEntry::new(Row {
+                    ix: 0,
+                    compact: false,
+                });
+                let mut native = Box::new(generative_ui::Block::new(ChatInlineRenderContext {
+                    block_body: body.into(),
+                    language: ChatInlineLanguage::En,
+                    theme: ChatInlineTheme::OceanDark,
+                    streaming: false,
+                    local_state: Map::new(),
+                }));
+                entry.show(&key.element_id(), native.render().tree, true);
+                entry.native = Some(native);
+                let store = Rc::downgrade(&entry.store);
+                let outcome = Rc::downgrade(entry.outcome.as_ref().unwrap().as_ref().unwrap());
+                host.blocks.borrow_mut().insert(key, entry);
+                host.release();
+                assert!(store.upgrade().is_none());
+                assert!(outcome.upgrade().is_none());
+                assert_eq!(host.blocks.borrow_mut().iter_mut().count(), 0);
+                if rss_check && round % 25 == 0 {
+                    samples.push(rss("VmRSS:"));
+                }
+            }
+            if rss_check {
+                eprintln!("{phase} VmRSS (KiB): {samples:?}");
+                let warmed = &samples[1..];
+                let spread = warmed.iter().max().unwrap() - warmed.iter().min().unwrap();
+                assert!(spread <= 512, "{phase} RSS spread: {spread} KiB");
+            }
+        }
+        if rss_check {
+            eprintln!("Peak RSS: {} KiB", rss("VmHWM:"));
         }
     }
 
