@@ -40,3 +40,6 @@ same-mcp.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0"
+
+[dev-dependencies]
+rmcp.workspace = true

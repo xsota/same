@@ -865,8 +865,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn generative_ui_guidance_and_tool_follow_the_extension_switch() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn generative_ui_guidance_and_tool_follow_the_extension_switch() -> anyhow::Result<()> {
+        use rmcp::{model::CallToolRequestParams, ServiceExt};
         let extension = same_ext_generative_ui::EXTENSION_ID;
         let (storage, project, session) = fixture()?;
         // Memory is off in `job`, so only the extension can turn native MCP on.
@@ -876,9 +877,9 @@ mod tests {
             };
             ready.request
         };
-        let tool_names = |request: &PromptRequest| -> anyhow::Result<Vec<String>> {
+        let policy_for = |request: &PromptRequest| {
             let mcp = request.mcp_context.as_ref().expect("mcp context");
-            let policy = same_mcp::resolve_mcp_policy(
+            same_mcp::resolve_mcp_policy(
                 &storage,
                 &same_mcp::McpScopeContext {
                     project_id: mcp.project_id.clone(),
@@ -889,7 +890,10 @@ mod tests {
                     extension: mcp.extension.clone(),
                     ..Default::default()
                 },
-            )?;
+            )
+        };
+        let tool_names = |request: &PromptRequest| -> anyhow::Result<Vec<String>> {
+            let policy = policy_for(request)?;
             Ok(crate::native_extensions::native_tools()
                 .list_tools(&policy.native, false)
                 .into_iter()
@@ -920,9 +924,44 @@ mod tests {
         assert!(request.prompt.contains("I choose plan B"));
 
         storage.set_extension_enabled(extension, false)?;
-        let request = prepare(job(storage.clone(), project, session.clone()));
+        let request = prepare(job(storage.clone(), project.clone(), session.clone()));
         assert_eq!(request.prompt, "hello");
         assert!(tool_names(&request)?.is_empty());
+
+        let mut memory_on = job(storage.clone(), project, session.clone());
+        memory_on.proj_mem_enabled = true;
+        let request = prepare(memory_on);
+        assert!(request.mcp_context.as_ref().unwrap().native_mcp_enabled);
+        let spec = same_ext_generative_ui::mcp::SPEC_TOOL_NAME;
+        storage.set_extension_enabled(extension, true)?;
+        let gateway = same_mcp::McpGatewayServer::with_native_tools(
+            "generative-ui-test".into(),
+            Some(session.id.clone()),
+            policy_for(&request)?,
+            std::env::temp_dir(),
+            same_agent::ExecTarget::Host,
+            Some(storage.clone()),
+            None,
+            crate::native_extensions::native_tools(),
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server, client) = tokio::join!(gateway.serve(server_io), ().serve(client_io));
+        let (server, client) = (server?, client?);
+        let tools = client.peer().list_all_tools().await?;
+        assert!(tools.iter().any(|tool| tool.name == spec));
+
+        storage.set_extension_enabled(extension, false)?;
+        let tools = client.peer().list_all_tools().await?;
+        assert!(tools.iter().any(|tool| tool.name == "memory_search"));
+        assert!(!tools.iter().any(|tool| tool.name == spec));
+        let result = client
+            .peer()
+            .call_tool(CallToolRequestParams::new(spec))
+            .await?;
+        assert_eq!(result.is_error, Some(true));
+        assert!(serde_json::to_string(&result)?.contains("disabled"));
+        client.cancel().await?;
+        server.waiting().await?;
         Ok(())
     }
 }

@@ -201,3 +201,12 @@ Dispatching 1,000 slider changes and applying their trees took 103.25 ms.
 Peak RSS for the whole isolated test process was 18,668 KiB. The two scan
 cases use different messages, so their timings cannot isolate toggle overhead.
 This test omits window rendering and persistent state writes.
+
+`cargo test -p same-app continuous_inline_updates -- --nocapture` exercises
+recalculation and SQLite writes together using a temporary database file.
+In one isolated WSL debug run, 1,000 slider writes took 110 µs p50 and
+186 µs p95 per update, and 1,000 bound text writes took 119 µs p50 and
+199 µs p95 per update. The test reopens the database to verify saved values
+and checks that exactly 16 KiB is accepted and 16 KiB plus one byte is rejected
+without replacing the previous value. Timing excludes GUI event processing and
+drawing.

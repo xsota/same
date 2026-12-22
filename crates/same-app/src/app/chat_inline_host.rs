@@ -1211,6 +1211,104 @@ mod tests {
     }
 
     #[test]
+    fn continuous_inline_updates_persist_to_sqlite() -> anyhow::Result<()> {
+        use same_core::{Message, MessageRole, Storage};
+        use std::time::Instant;
+
+        let directory = std::env::temp_dir().join(format!("same-inline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory)?;
+        let result = (|| -> anyhow::Result<()> {
+            let db = Storage::open(&directory.join("state.db"))?;
+            let workspace = db.create_workspace("workspace")?;
+            let project = db.create_project(&workspace.id, "project", "/tmp", "")?;
+            let session = db.create_session(&project.id, None, "chat", "test", None)?;
+            let body = r#"{"state":{"n":0,"name":""},"computed":{"score":"n * n + len(name)"},"view":[{"kind":"slider","label":"Score","bind":"n","min":0,"max":1000},{"kind":"text_input","bind":"name"},{"kind":"text","text":"Score {{ score }}"}]}"#;
+            let message = Message {
+                id: "inline".into(),
+                session_id: session.id.clone(),
+                role: MessageRole::Assistant,
+                content: format!("```same-ui\n{body}\n```"),
+                thinking: None,
+                tool_calls: Vec::new(),
+                provider_id: None,
+                model: None,
+                created_at: chrono::Utc::now(),
+            };
+            db.append_message(&message)?;
+            let mut block = generative_ui::Block::new(ChatInlineRenderContext {
+                block_body: body.into(),
+                language: ChatInlineLanguage::En,
+                theme: ChatInlineTheme::OceanDark,
+                streaming: false,
+                local_state: Map::new(),
+            });
+            assert!(!block.render().fallback);
+            let mut state = Map::new();
+            for field in ["n", "name"] {
+                let mut samples = Vec::with_capacity(1_000);
+                for step in 1..=1_000 {
+                    let value = if field == "n" {
+                        Value::from(step)
+                    } else {
+                        Value::from(format!("担当 {step}"))
+                    };
+                    let started = Instant::now();
+                    let update = block.dispatch(&format!("set:{field}"), &value)?;
+                    let tree = update.tree.unwrap();
+                    state.extend(update.state_patch.unwrap());
+                    db.save_chat_inline_state(&session.id, &message.id, 0, &state)?;
+                    samples.push(started.elapsed());
+                    assert_eq!(state[field], value);
+                    if step == 1_000 {
+                        let expected = if field == "n" {
+                            "Score 1000000"
+                        } else {
+                            "Score 1000007"
+                        };
+                        assert!(serde_json::to_string(&tree)?.contains(expected));
+                    }
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "{field}: 1000 recalculations and SQLite writes, p50 {:?}, p95 {:?}",
+                    samples[499], samples[949]
+                );
+            }
+            let exact = Map::from_iter([(
+                "x".into(),
+                Value::from("a".repeat(MAX_CHAT_INLINE_STATE_BYTES - 8)),
+            )]);
+            assert_eq!(
+                serde_json::to_vec(&exact)?.len(),
+                MAX_CHAT_INLINE_STATE_BYTES
+            );
+            db.save_chat_inline_state(&session.id, &message.id, 1, &exact)?;
+            let oversized = Map::from_iter([(
+                "x".into(),
+                Value::from("a".repeat(MAX_CHAT_INLINE_STATE_BYTES - 7)),
+            )]);
+            assert!(db
+                .save_chat_inline_state(&session.id, &message.id, 1, &oversized)
+                .is_err());
+            drop(db);
+            let reopened = Storage::open(&directory.join("state.db"))?;
+            assert_eq!(
+                reopened.load_chat_inline_state(&session.id, &message.id, 0)?,
+                Some(state)
+            );
+            assert_eq!(
+                reopened.load_chat_inline_state(&session.id, &message.id, 1)?,
+                Some(exact)
+            );
+            Ok(())
+        })();
+        let cleanup = std::fs::remove_dir_all(directory);
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    #[test]
     fn every_theme_maps_to_its_own_inline_theme() {
         let mut seen = Vec::new();
         for color in ColorTheme::ALL {
