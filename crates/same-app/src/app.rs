@@ -3812,7 +3812,8 @@ impl SameAppView {
         self.provider_checks.retain(|(s, _), _| *s != scope);
         self.connect_results.retain(|(s, _), _| *s != scope);
         let (pref, cwd) = self.exec_context_for_scope(scope);
-        for provider in self.config.providers.iter().cloned() {
+        for provider in &self.config.providers {
+            let provider = provider.clone();
             let manager = self.agent_manager.clone();
             let tx = self.ui_tx.clone();
             let cwd = cwd.clone();
@@ -10036,7 +10037,7 @@ impl SameAppView {
         let aux_count = usize::from(can_promote) + usize::from(can_extract);
         let (aux_inline, aux_folded) = responsive::split_aux_actions(aux_count, self.breakpoint());
         let promote_inline = can_promote && aux_inline >= 1;
-        let extract_inline = can_extract && aux_inline >= 1 + usize::from(can_promote);
+        let extract_inline = can_extract && aux_inline > usize::from(can_promote);
         let extracting = self.memory_ui.consolidating;
         let aux_menu = (aux_folded > 0).then(|| {
             let view = cx.entity().downgrade();
@@ -13436,12 +13437,9 @@ impl Render for SameAppView {
                         cx.notify();
                     } else if this.renaming_session_id.take().is_some()
                         || this.font_menu_open.take().is_some()
-                    {
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    } else if ext::NATIVE_UI_EXTENSIONS
-                        .iter()
-                        .any(|ext| ext.dismiss_inline_editors(this))
+                        || ext::NATIVE_UI_EXTENSIONS
+                            .iter()
+                            .any(|ext| ext.dismiss_inline_editors(this))
                     {
                         window.focus(&this.focus_handle, cx);
                         cx.notify();

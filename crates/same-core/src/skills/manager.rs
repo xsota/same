@@ -562,6 +562,7 @@ impl SkillManager {
     /// - A single `SKILL.md` file
     /// - A single skill directory containing `SKILL.md`
     /// - A parent directory containing multiple skill subdirectories
+    ///
     /// Never executes any scripts.
     pub fn inspect_import_source(
         &self,

@@ -93,14 +93,12 @@ impl InlineUiStore {
             }
             UiNode::Select {
                 state_key,
-                selected,
+                selected: Some(sel),
                 ..
             } => {
-                if let Some(sel) = selected {
-                    self.choices
-                        .entry((scope_id.to_string(), state_key.clone()))
-                        .or_insert_with(|| sel.clone());
-                }
+                self.choices
+                    .entry((scope_id.to_string(), state_key.clone()))
+                    .or_insert_with(|| sel.clone());
             }
             UiNode::Radio { control, selected }
             | UiNode::SegmentedControl { control, selected } => {

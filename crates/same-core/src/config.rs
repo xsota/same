@@ -11,15 +11,11 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ThemeMode {
+    #[default]
     Dark,
     Light,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Dark
-    }
 }
 
 /// The colour theme. Each theme has a light and a dark palette; which one
@@ -68,15 +64,11 @@ pub enum SubmitKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Language {
+    #[default]
     Ja,
     En,
-}
-
-impl Default for Language {
-    fn default() -> Self {
-        Self::Ja
-    }
 }
 
 /// Where a project's agents run. Only meaningful on Windows, where a project

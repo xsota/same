@@ -206,7 +206,7 @@ impl SameAppView {
                 }
             } else if is_wasm {
                 self.fallback_if_wasm_disabled_or_faulted(extension_id);
-                let _ = self.wasm_ui.manager.stop_extension(extension_id);
+                self.wasm_ui.manager.stop_extension(extension_id);
             }
         }
 
@@ -1110,7 +1110,7 @@ impl SameAppView {
                                 t(lang, "ストレージ", "Storage"),
                                 usage_bytes as f64 / 1024.0,
                                 quota_kb,
-                                &rec.sha256.chars().take(12).collect::<String>(),
+                                rec.sha256.chars().take(12).collect::<String>(),
                             )),
                     )
                     .child(

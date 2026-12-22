@@ -380,10 +380,8 @@ fn parse_and_sanitize_attrs(
             return Err(SvgSanitizeError::ForbiddenContent(forbidden));
         }
         // Block external references in href/xlink:href or url(...)
-        if name_lower == "href" || name_lower == "xlink:href" {
-            if !val_trimmed.starts_with('#') {
-                return Err(SvgSanitizeError::ExternalReference);
-            }
+        if (name_lower == "href" || name_lower == "xlink:href") && !val_trimmed.starts_with('#') {
+            return Err(SvgSanitizeError::ExternalReference);
         }
         if val_lower.contains("url(") {
             // Only permit internal fragment references like url(#grad1)

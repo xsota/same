@@ -426,14 +426,11 @@ impl ServerHandler for McpGatewayServer {
         }
 
         let end = (offset + PAGE_SIZE).min(all_tools.len());
-        let mut res = ListToolsResult::default();
-        res.tools = all_tools[offset..end].to_vec();
-        res.next_cursor = if end < all_tools.len() {
-            Some(format!("{version}:{end}"))
-        } else {
-            None
-        };
-        Ok(res)
+        Ok(ListToolsResult {
+            tools: all_tools[offset..end].to_vec(),
+            next_cursor: (end < all_tools.len()).then(|| format!("{version}:{end}")),
+            ..Default::default()
+        })
     }
 
     async fn call_tool(

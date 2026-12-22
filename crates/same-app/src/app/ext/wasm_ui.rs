@@ -336,15 +336,13 @@ impl SameAppView {
             }
             UiNode::Select {
                 state_key,
-                selected,
+                selected: Some(sel),
                 ..
             } => {
-                if let Some(sel) = selected {
-                    self.wasm_ui
-                        .select_values
-                        .entry((ext_id.to_string(), state_key.clone()))
-                        .or_insert_with(|| sel.clone());
-                }
+                self.wasm_ui
+                    .select_values
+                    .entry((ext_id.to_string(), state_key.clone()))
+                    .or_insert_with(|| sel.clone());
             }
             _ => {}
         }

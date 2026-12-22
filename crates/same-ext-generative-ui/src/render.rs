@@ -549,7 +549,7 @@ impl Block {
             ChatInlineLanguage::En => en.to_owned(),
         };
         let spec = match parsed {
-            Ok(Parsed::Spec(spec)) => Ok(spec),
+            Ok(Parsed::Spec(spec)) => Ok(*spec),
             Ok(Parsed::UnsupportedVersion(version)) => Err(t(
                 &format!("未対応の same-ui バージョンです: {version}"),
                 &format!("Unsupported same-ui version: {version}"),

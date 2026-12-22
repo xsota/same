@@ -70,7 +70,7 @@ impl ContextManager {
                 non_ascii_chars += 1;
             }
         }
-        (ascii_chars + 3) / 4 + (non_ascii_chars * 2 + 2) / 3
+        ascii_chars.div_ceil(4) + (non_ascii_chars * 2).div_ceil(3)
     }
 
     /// Removes sensitive secrets (API keys, tokens, private keys, passwords) from text
@@ -659,7 +659,7 @@ fn redact_line_secrets(line: &str) -> String {
         }
 
         // Handle `key=value`, `key="multi word"`, `key: value`, `VAR=ghp_...`
-        if let Some(sep_idx) = token.find(|c| c == '=' || c == ':') {
+        if let Some(sep_idx) = token.find(['=', ':']) {
             let key_part = &token[..sep_idx];
             let val_part = &token[sep_idx + 1..];
             let val_stripped =

@@ -26,7 +26,7 @@ pub struct Spec {
 
 #[derive(Debug, Clone)]
 pub enum Parsed {
-    Spec(Spec),
+    Spec(Box<Spec>),
     UnsupportedVersion(String),
 }
 
@@ -155,7 +155,7 @@ pub fn parse_spec(
     if let Some(view) = &mut view {
         hoist_actions(view, &mut actions, &mut 0);
     }
-    Ok(Parsed::Spec(Spec {
+    Ok(Parsed::Spec(Box::new(Spec {
         title: document
             .get("title")
             .and_then(Value::as_str)
@@ -164,5 +164,5 @@ pub fn parse_spec(
         computed: object(&mut document, "computed"),
         actions,
         view,
-    }))
+    })))
 }

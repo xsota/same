@@ -4784,7 +4784,7 @@ impl SameAppView {
             })
     }
 
-    /// 3. Execution Timeline: fixed-height Gantt band of attempt spans (top) + category
+    /// Execution Timeline: fixed-height Gantt band of attempt spans (top) + category
     /// filtered event list (bottom). Clicking a span scrolls the list to its attempt event.
     fn render_board_timeline(
         &self,
@@ -5792,7 +5792,7 @@ impl SameAppView {
                 let quota_badge = quota_info
                     .as_ref()
                     .map(|(label, col, _)| (label.clone(), *col));
-                let quota_bar = quota_info.map(|(label, col, ratio)| (label, col, ratio));
+                let quota_bar = quota_info;
                 let pid_m = quest.project_id.clone();
                 let qid_m = quest.id.clone();
                 let m_sid = member.session_id.clone();
