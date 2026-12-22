@@ -57,7 +57,7 @@ rmcp = { version = "3.12", features = ["server", "client", "transport-io", "tran
 debug = "line-tables-only"
 
 # The expression engine recurses on untrusted input. Unoptimized frames are
-# several times larger and overflow a 1 MiB thread (the Windows main thread).
+# several times larger and overflow the 1 MiB thread its stack test runs on.
 [profile.dev.package.same-ext-generative-ui]
 opt-level = 2
 
