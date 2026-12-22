@@ -149,5 +149,6 @@ state limit is 16 KiB.
 SVG corrects low-contrast stroke and gradient-stop paints and fills on
 unbordered shapes against the theme background. The `$bg` and `$surface`
 fill tokens retain their role as backdrops. For text inside bordered
-boxes, pair `$fg` with `$bg` or `$surface`, and `$on-accent` with
-`$accent`. SVG opacity attributes still affect the composited result.
+boxes, pair `$fg` with `$bg` or `$surface`. The `$on-accent` token retains
+its contrast against `$accent` in text and strokes. SVG opacity attributes
+still affect the composited result.
