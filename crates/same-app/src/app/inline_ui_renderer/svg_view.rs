@@ -51,9 +51,12 @@ const ALLOWED_TAGS: &[&str] = &[
     "marker",
 ];
 
-const FORBIDDEN_SUBSTRINGS: &[&str] = &[
-    "<!doctype",
-    "<!entity",
+/// Refused anywhere in the source.
+const FORBIDDEN_DECLARATIONS: &[&str] = &["<!doctype", "<!entity"];
+
+/// Refused as element names. Only a whole name counts, so `<set>` is refused
+/// without also matching longer names.
+const FORBIDDEN_TAGS: &[&str] = &[
     "<script",
     "<foreignobject",
     "<iframe",
@@ -64,13 +67,20 @@ const FORBIDDEN_SUBSTRINGS: &[&str] = &[
     "<animate",
     "<set",
     "<feimage",
-    "<a ",
-    "<a>",
-    "javascript:",
-    "vbscript:",
-    "data:",
-    "@import",
+    "<a",
 ];
+
+/// Refused inside attribute values. Label text may say "data:" freely.
+const FORBIDDEN_IN_VALUES: &[&str] = &["javascript:", "vbscript:", "data:", "@import"];
+
+fn has_tag(lower: &str, tag: &str) -> bool {
+    lower.match_indices(tag).any(|(at, _)| {
+        lower[at + tag.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SvgSanitizeError {
@@ -149,8 +159,13 @@ pub fn sanitize_svg(source: &str, bg: Hsla, fg: Hsla) -> Result<SanitizedSvg, Sv
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    for forbidden in FORBIDDEN_SUBSTRINGS {
+    for forbidden in FORBIDDEN_DECLARATIONS {
         if lower.contains(forbidden) {
+            return Err(SvgSanitizeError::ForbiddenContent(forbidden));
+        }
+    }
+    for forbidden in FORBIDDEN_TAGS {
+        if has_tag(&lower, forbidden) {
             return Err(SvgSanitizeError::ForbiddenContent(forbidden));
         }
     }
@@ -361,6 +376,9 @@ fn parse_and_sanitize_attrs(
         }
         let val_trimmed = value.trim();
         let val_lower = val_trimmed.to_ascii_lowercase();
+        if let Some(forbidden) = FORBIDDEN_IN_VALUES.iter().find(|f| val_lower.contains(*f)) {
+            return Err(SvgSanitizeError::ForbiddenContent(forbidden));
+        }
         // Block external references in href/xlink:href or url(...)
         if name_lower == "href" || name_lower == "xlink:href" {
             if !val_trimmed.starts_with('#') {
@@ -760,13 +778,46 @@ mod tests {
                 rgb_u32_to_hsla(app.background),
                 rgb_u32_to_hsla(app.foreground),
             );
+            let cache = SvgImageCache::new(1);
+            // The filter for untrusted markup would recolour the shapes.
+            let (untrusted, _, _) = cache.get_or_sanitize(&clean, bg, fg).unwrap();
+            assert_ne!(untrusted.bytes, clean.as_bytes());
             let mut cache = SvgImageCache::new(1);
-            // The host's own filter is for untrusted markup and would refuse this.
-            assert!(cache.get_or_sanitize(&clean, bg, fg).is_err());
             cache.engine_output = true;
             let (image, width, height) = cache.get_or_sanitize(&clean, bg, fg).unwrap();
             assert_eq!(image.bytes, clean.as_bytes());
             assert_eq!((width, height), (120.0, 40.0));
         }
+    }
+
+    #[test]
+    fn sanitize_reads_schemes_in_attributes_and_tag_names_whole() {
+        let bg = rgb_u32_to_hsla(0xFFFFFF);
+        let fg = rgb_u32_to_hsla(0x0A0A0A);
+        let label = r#"<svg viewBox="0 0 90 20"><title>data: flow</title><text x="1" y="9">data: JSON, javascript: and @import</text></svg>"#;
+        let out = sanitize_svg(label, bg, fg).expect("label text is not a reference");
+        assert!(String::from_utf8(out.bytes).unwrap().contains("data: JSON"));
+
+        for bad in [
+            r#"<svg><rect fill="data:image/png;base64,AA"/></svg>"#,
+            r#"<svg><rect style="x: JavaScript:alert(1)"/></svg>"#,
+            "<svg><set/></svg>",
+            "<svg><set\nattributeName='x'/></svg>",
+            "<svg><a>x</a></svg>",
+            "<svg><USE/></svg>",
+        ] {
+            assert!(
+                matches!(
+                    sanitize_svg(bad, bg, fg),
+                    Err(SvgSanitizeError::ForbiddenContent(_))
+                ),
+                "{bad}"
+            );
+        }
+        // A longer name is not the forbidden one, but the allowlist refuses it.
+        assert!(matches!(
+            sanitize_svg("<svg><settings/></svg>", bg, fg),
+            Err(SvgSanitizeError::DisallowedTag(_))
+        ));
     }
 }
