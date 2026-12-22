@@ -1,8 +1,15 @@
 [package]
 name = "same-ext-generative-ui"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+rmcp.workspace = true
+roxmltree = "0.21"
+same-core.workspace = true
 same-ext-api.workspace = true
+same-mcp.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

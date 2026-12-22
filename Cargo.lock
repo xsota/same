@@ -6409,9 +6409,16 @@ dependencies = [
 
 [[package]]
 name = "same-ext-generative-ui"
-version = "0.1.0"
+version = "0.20.3"
 dependencies = [
+ "anyhow",
+ "rmcp",
+ "roxmltree 0.21.2",
+ "same-core",
  "same-ext-api",
+ "same-mcp",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
