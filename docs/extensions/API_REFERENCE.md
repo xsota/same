@@ -149,5 +149,5 @@ state limit is 16 KiB.
 SVG corrects low-contrast stroke and gradient-stop paints and fills on
 unbordered shapes against the theme background. The `$bg`, `$surface` and `$border`
 fill tokens retain their role as backdrops for `$fg` text. The `$on-accent` token retains
-its contrast against `$accent` in text and strokes. SVG opacity attributes
+its contrast against `$accent` in text, strokes and icon fills. SVG opacity attributes
 still affect the composited result.

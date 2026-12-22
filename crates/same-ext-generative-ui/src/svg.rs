@@ -374,9 +374,11 @@ impl Sanitizer<'_> {
                     }
                 } else {
                     let value = value.trim();
+                    let on_accent = matches!(value, "$on-accent" | "var(--on-accent)");
                     let protect = match name {
                         "fill" => {
                             protect_fill
+                                && !on_accent
                                 && !matches!(
                                     value,
                                     "$bg"
@@ -387,7 +389,7 @@ impl Sanitizer<'_> {
                                         | "var(--border)"
                                 )
                         }
-                        "stroke" => !matches!(value, "$on-accent" | "var(--on-accent)"),
+                        "stroke" => !on_accent,
                         _ => true,
                     };
                     self.palette.paint(value, text && name == "fill", protect)
@@ -883,7 +885,7 @@ mod tests {
             let on_accent = p.paint("$on-accent", true, false).unwrap();
             assert_eq!(on_accent, format!("#{:06X}", p.on_accent));
             assert!(contrast(p.on_accent, p.accent) >= 4.5);
-            let accent_box = r#"<svg viewBox="0 0 160 40"><rect width="160" height="40" fill="$accent" stroke="$on-accent"/><text x="8" y="20" fill="$on-accent">Accent</text></svg>"#;
+            let accent_box = r#"<svg viewBox="0 0 160 40"><rect width="160" height="40" fill="$accent" stroke="$on-accent"/><circle cx="8" cy="8" r="3" fill="var(--on-accent)"/><text x="8" y="20" fill="$on-accent">Accent</text></svg>"#;
             let sanitized = sanitize_svg(accent_box, &p).unwrap();
             let doc = roxmltree::Document::parse(&sanitized).unwrap();
             let rect = doc.descendants().find(|n| n.has_tag_name("rect")).unwrap();
@@ -892,7 +894,12 @@ mod tests {
                 rect.attribute("fill"),
                 Some(format!("#{:06X}", p.accent).as_str())
             );
+            let icon = doc
+                .descendants()
+                .find(|n| n.has_tag_name("circle"))
+                .unwrap();
             assert_eq!(rect.attribute("stroke"), Some(on_accent.as_str()));
+            assert_eq!(icon.attribute("fill"), Some(on_accent.as_str()));
             assert_eq!(text.attribute("fill"), Some(on_accent.as_str()));
             for token in [
                 "$fg", "$muted", "$accent", "$success", "$warning", "$danger",
