@@ -1,4 +1,6 @@
 pub mod capabilities;
+pub mod chat_inline;
+pub use chat_inline::*;
 pub mod events;
 pub mod manifest;
 pub mod ui;

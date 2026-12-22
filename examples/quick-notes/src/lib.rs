@@ -240,7 +240,7 @@ impl ExtensionGuest for QuickNotesExt {
             tree: Some(tree),
             notify,
             open_view,
-            close_view: false,
+            ..UiActionResponse::default()
         })
     }
 

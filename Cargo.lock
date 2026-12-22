@@ -6408,6 +6408,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "same-ext-generative-ui"
+version = "0.1.0"
+dependencies = [
+ "same-ext-api",
+]
+
+[[package]]
 name = "same-ext-quest"
 version = "0.20.3"
 dependencies = [

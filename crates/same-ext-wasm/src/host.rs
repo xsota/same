@@ -221,6 +221,7 @@ pub struct HostState {
     pub active_context: Arc<RwLock<ActiveContextSnapshot>>,
     pub side_effects: Vec<HostSideEffect>,
     host_bytes_used: usize,
+    chat_inline_call: bool,
     log_rate: SlidingWindowRate,
     notify_rate: SlidingWindowRate,
 }
@@ -252,6 +253,7 @@ impl HostState {
             active_context,
             side_effects: Vec::new(),
             host_bytes_used: 0,
+            chat_inline_call: false,
             log_rate: SlidingWindowRate::new(LOG_RATE_LIMIT_PER_MIN),
             notify_rate: SlidingWindowRate::new(NOTIFY_RATE_LIMIT_PER_MIN),
         }
@@ -260,6 +262,19 @@ impl HostState {
     pub fn begin_call(&mut self) {
         self.host_bytes_used = 0;
         self.side_effects.clear();
+    }
+
+    pub(crate) fn set_chat_inline_call(&mut self, inline: bool) {
+        self.chat_inline_call = inline;
+    }
+
+    fn require_non_inline_call(&self) -> std::result::Result<(), HostError> {
+        if self.chat_inline_call {
+            return Err(HostError::PermissionDenied(
+                "host imports are unavailable during chat inline calls".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn take_side_effects(&mut self) -> Vec<HostSideEffect> {
@@ -278,6 +293,7 @@ impl HostState {
     }
 
     fn require_capability(&self, cap: &str, scope: &str) -> std::result::Result<(), HostError> {
+        self.require_non_inline_call()?;
         match self
             .storage
             .has_extension_capability(&self.extension_id, cap, scope)
@@ -298,6 +314,7 @@ impl same::extension::types::Host for HostState {}
 
 impl same::extension::logging::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) -> std::result::Result<(), HostError> {
+        self.require_non_inline_call()?;
         self.charge_host_bytes(message.len())?;
         if !self.log_rate.allow() {
             return Err(HostError::RateLimited(

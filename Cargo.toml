@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/same-ext-api",
+    "crates/same-ext-generative-ui",
     "crates/same-core",
     "crates/same-ext-quest",
     "crates/same-acp",

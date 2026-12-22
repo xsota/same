@@ -64,6 +64,7 @@ fn assert_preserved(expected: Snapshot, actual: Snapshot) {
 }
 
 fn assert_preserved_with_quest_v2(expected: Snapshot, mut actual: Snapshot) {
+    assert_eq!(actual.remove("chat_inline_state"), Some(Vec::new()));
     let migrations = actual
         .get_mut("extension_migrations")
         .expect("extension_migrations table");

@@ -1,11 +1,13 @@
 use same_ext_quest::QuestCrud;
 mod app_runtime;
 mod approvals;
+mod chat_inline_host;
 mod chat_ui;
 mod command_palette;
 mod ext;
 mod extensions;
 mod global_inbox;
+mod inline_ui_renderer;
 mod markdown_cache;
 mod mcp;
 mod memory;

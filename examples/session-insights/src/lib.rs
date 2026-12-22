@@ -221,7 +221,7 @@ impl ExtensionGuest for SessionInsightsExt {
             tree: Some(tree),
             notify,
             open_view: None,
-            close_view: false,
+            ..UiActionResponse::default()
         })
     }
 

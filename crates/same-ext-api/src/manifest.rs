@@ -407,6 +407,8 @@ pub struct SettingFieldSchema {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContributionsSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_inline: Vec<crate::ChatInlineContribution>,
     #[serde(default)]
     pub views: Vec<ViewContribution>,
     #[serde(default)]
@@ -496,6 +498,7 @@ impl ExtensionManifest {
 
     pub fn validate_for_version(&self, host_same_version: &str) -> Result<()> {
         self.to_descriptor().validate()?;
+        crate::chat_inline_routes([self])?;
 
         // SemVer check for extension's own version.
         Version::parse(self.version.trim()).with_context(|| {
@@ -596,7 +599,8 @@ impl ExtensionManifest {
         }
 
         // Validate contributions match capabilities & have unique IDs.
-        let has_ui_contrib = !self.contributions.views.is_empty()
+        let has_ui_contrib = !self.contributions.chat_inline.is_empty()
+            || !self.contributions.views.is_empty()
             || !self.contributions.sidebar.is_empty()
             || !self.contributions.panels.is_empty()
             || !self.contributions.commands.is_empty();

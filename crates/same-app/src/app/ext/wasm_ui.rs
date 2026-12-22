@@ -1137,6 +1137,7 @@ impl SameAppView {
                 }
                 list.into_any_element()
             }
+            _ => div().into_any_element(),
         }
     }
 

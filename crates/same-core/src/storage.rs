@@ -762,6 +762,7 @@ impl Storage {
         tx.commit()?;
         migrate_session_groups(&mut conn)?;
         migrate_extensions_v11(&mut conn)?;
+        crate::chat_inline_state::ensure_schema(&conn)?;
         Ok(())
     }
 

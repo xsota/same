@@ -3,6 +3,11 @@
 //! Community and third-party developers implement [`ExtensionGuest`] and export it with
 //! [`export_extension!`], compiling cleanly to `wasm32-unknown-unknown` without WASI imports.
 
+pub use same_ext_api::chat_inline::*;
+pub use same_ext_api::ui::{
+    UiCanvasPrimitive, UiChoiceControl, UiDiagramEdge, UiDiagramNode, UiNumberControl, UiSection,
+    UiSeries,
+};
 pub use same_ext_api::{
     ui::{
         DeclarativeUiTree, UiActionResponse, UiAlign, UiButtonVariant, UiListItem, UiNode,
@@ -186,10 +191,15 @@ pub trait ExtensionGuest {
     }
 
     fn render_surface(
-        _surface_kind: &str,
-        _surface_id: &str,
-        _context_json: &str,
+        surface_kind: &str,
+        surface_id: &str,
+        context_json: &str,
     ) -> Result<DeclarativeUiTree, String> {
+        if surface_kind == CHAT_INLINE_SURFACE_KIND {
+            let context =
+                ChatInlineRenderContext::from_json_str(context_json).map_err(|e| e.to_string())?;
+            return Self::render_chat_inline(surface_id, &context);
+        }
         Ok(DeclarativeUiTree::new(UiNode::Text {
             text: String::new(),
             size: UiTextSize::Sm,
@@ -198,11 +208,31 @@ pub trait ExtensionGuest {
         }))
     }
 
+    fn render_chat_inline(
+        _fence: &str,
+        _context: &ChatInlineRenderContext,
+    ) -> Result<DeclarativeUiTree, String> {
+        Err("chat inline rendering is not implemented".into())
+    }
+
     fn on_ui_action(
-        _surface_kind: &str,
-        _surface_id: &str,
+        surface_kind: &str,
+        surface_id: &str,
+        action_id: &str,
+        payload_json: &str,
+    ) -> Result<UiActionResponse, String> {
+        if surface_kind == CHAT_INLINE_SURFACE_KIND {
+            let action =
+                ChatInlineActionContext::from_json_str(payload_json).map_err(|e| e.to_string())?;
+            return Self::on_chat_inline_action(surface_id, action_id, &action);
+        }
+        Ok(UiActionResponse::default())
+    }
+
+    fn on_chat_inline_action(
+        _fence: &str,
         _action_id: &str,
-        _payload_json: &str,
+        _action: &ChatInlineActionContext,
     ) -> Result<UiActionResponse, String> {
         Ok(UiActionResponse::default())
     }

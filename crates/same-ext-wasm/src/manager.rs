@@ -5,8 +5,9 @@ use crate::host::{
 use anyhow::{anyhow, bail, Context, Result};
 use same_core::{EventBus, EventGateway, InstalledExtensionRecord, SameEvent, Storage};
 use same_ext_api::{
-    DeclarativeUiTree, ExtensionLogLevel, ExtensionManifest, ExtensionRuntimeStatus,
-    PublicExtensionEvent, UiActionResponse,
+    ChatInlineActionContext, ChatInlineRenderContext, DeclarativeUiTree, ExtensionLogLevel,
+    ExtensionManifest, ExtensionRuntimeStatus, PublicExtensionEvent, UiActionResponse,
+    CHAT_INLINE_SURFACE_KIND,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -406,6 +407,9 @@ impl WasmExtensionManager {
         surface_id: &str,
         context_json: &str,
     ) -> Result<DeclarativeUiTree> {
+        if surface_kind == CHAT_INLINE_SURFACE_KIND {
+            ChatInlineRenderContext::from_json_str(context_json)?;
+        }
         if !self
             .storage
             .has_extension_capability(extension_id, "ui", "")
@@ -442,6 +446,9 @@ impl WasmExtensionManager {
         action_id: &str,
         payload_json: &str,
     ) -> Result<UiActionResponse> {
+        if surface_kind == CHAT_INLINE_SURFACE_KIND {
+            ChatInlineActionContext::from_json_str(payload_json)?;
+        }
         if !self
             .storage
             .has_extension_capability(extension_id, "ui", "")
@@ -866,15 +873,28 @@ fn run_extension_worker(
                 reply,
             } => {
                 let res = (|| -> Result<DeclarativeUiTree> {
+                    let inline = surface_kind == CHAT_INLINE_SURFACE_KIND;
+                    if inline
+                        && !manifest
+                            .contributions
+                            .chat_inline
+                            .iter()
+                            .any(|item| item.fence == surface_id)
+                    {
+                        bail!("extension did not declare chat inline fence {surface_id:?}");
+                    }
                     prepare_budget(&mut store, &manifest, &ticker)?;
                     let _guard = ticker.enter_call();
                     store.data_mut().begin_call();
-                    match instance.call_render_surface(
+                    store.data_mut().set_chat_inline_call(inline);
+                    let result = instance.call_render_surface(
                         &mut store,
                         &surface_kind,
                         &surface_id,
                         &context_json,
-                    ) {
+                    );
+                    store.data_mut().set_chat_inline_call(false);
+                    match result {
                         Ok(Ok(json)) => {
                             let effects = store.data_mut().take_side_effects();
                             apply_side_effects(effects, &inbox_map, &host_tx);
@@ -906,23 +926,48 @@ fn run_extension_worker(
                 reply,
             } => {
                 let res = (|| -> Result<UiActionResponse> {
+                    let inline = surface_kind == CHAT_INLINE_SURFACE_KIND;
+                    if inline
+                        && !manifest
+                            .contributions
+                            .chat_inline
+                            .iter()
+                            .any(|item| item.fence == surface_id)
+                    {
+                        bail!("extension did not declare chat inline fence {surface_id:?}");
+                    }
                     prepare_budget(&mut store, &manifest, &ticker)?;
                     let _guard = ticker.enter_call();
                     store.data_mut().begin_call();
-                    match instance.call_on_ui_action(
+                    store.data_mut().set_chat_inline_call(inline);
+                    let result = instance.call_on_ui_action(
                         &mut store,
                         &surface_kind,
                         &surface_id,
                         &action_id,
                         &payload_json,
-                    ) {
+                    );
+                    store.data_mut().set_chat_inline_call(false);
+                    match result {
                         Ok(Ok(json)) => {
                             let effects = store.data_mut().take_side_effects();
                             apply_side_effects(effects, &inbox_map, &host_tx);
-                            let _ = host_tx.send(WasmHostEvent::UiDirty {
-                                extension_id: ext_id.clone(),
-                            });
-                            UiActionResponse::from_json_str(&json)
+                            let response = UiActionResponse::from_json_str(&json)?;
+                            if inline {
+                                if response.open_view.is_some()
+                                    || response.close_view
+                                    || response.notify.is_some()
+                                {
+                                    bail!(
+                                        "chat inline actions cannot navigate or send notifications"
+                                    );
+                                }
+                            } else {
+                                let _ = host_tx.send(WasmHostEvent::UiDirty {
+                                    extension_id: ext_id.clone(),
+                                });
+                            }
+                            Ok(response)
                         }
                         Ok(Err(e)) => bail!("{e}"),
                         Err(trap) => {

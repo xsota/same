@@ -1,3 +1,4 @@
+mod chat_inline_state;
 pub mod config;
 pub mod consolidation;
 pub mod context;

@@ -246,7 +246,7 @@ impl ExtensionGuest for StarterExtension {{
             tree: Some(tree),
             notify: None,
             open_view: None,
-            close_view: false,
+            ..UiActionResponse::default()
         }})
     }}
 
