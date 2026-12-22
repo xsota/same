@@ -12,10 +12,11 @@ mod view;
 use super::inline_ui_renderer::svg_view::SvgImageCache;
 use super::inline_ui_renderer::{InlineUiEvent, InlineUiStore};
 use super::markdown_cache::MarkdownViewCache;
+use super::skills::extract_dollar_skill_names;
 use super::{MainView, NoteKind, SameAppView, UiAsyncMsg};
 use crate::i18n::t;
-use gpui::{AppContext as _, ClipboardItem, Context, Entity, Pixels, Window};
-use gpui_component::input::InputState;
+use gpui::{AppContext as _, ClipboardItem, Context, Entity, Pixels, Subscription, Window};
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::text::TextViewState;
 use lru::Lru;
 use same_core::{ColorTheme, Language, ThemeMode};
@@ -120,8 +121,10 @@ struct BlockEntry {
     store: Rc<RefCell<InlineUiStore>>,
     /// Text fields, keyed as the renderer expects: (scope, state key).
     inputs: HashMap<(String, String), Entity<InputState>>,
-    /// The tree value each text field was last set to.
+    /// The value each text field and the tree last agreed on.
     seeded: HashMap<String, String>,
+    /// Change listeners of the text fields, dropped with them.
+    subscriptions: Vec<Subscription>,
     svg_capacity: usize,
     /// The render pass that last painted this block.
     seen: u64,
@@ -145,13 +148,19 @@ impl BlockEntry {
             store: Rc::default(),
             inputs: HashMap::new(),
             seeded: HashMap::new(),
+            subscriptions: Vec::new(),
             svg_capacity: 0,
             seen: 0,
         }
     }
 
+    fn is_native(&self) -> bool {
+        NATIVE_INLINE.iter().any(|(id, _)| *id == self.extension_id)
+    }
+
     /// Shows `tree`, whose control values now are the source of truth.
     fn show(&mut self, scope: &str, tree: DeclarativeUiTree) {
+        let native = self.is_native();
         let mut store = self.store.borrow_mut();
         store.numbers.clear();
         store.booleans.clear();
@@ -167,6 +176,7 @@ impl BlockEntry {
             self.svg_capacity = capacity;
             store.svg_cache = SvgImageCache::new(capacity);
         }
+        store.svg_cache.engine_output = native;
         drop(store);
         self.outcome = Some(Ok(Rc::new(tree)));
     }
@@ -181,6 +191,7 @@ impl BlockEntry {
         self.outcome = None;
         self.svg_capacity = 0;
         self.store.borrow_mut().svg_cache = SvgImageCache::new(1);
+        self.subscriptions.clear();
         self.inputs.clear();
         self.seeded.clear();
     }
@@ -213,6 +224,8 @@ struct TextField<'a> {
     state_key: &'a str,
     value: &'a str,
     placeholder: Option<&'a str>,
+    /// Bound to a declared state key, so edits drive the block.
+    bound: bool,
 }
 
 fn text_fields<'a>(root: &'a UiNode, out: &mut Vec<TextField<'a>>) {
@@ -221,6 +234,7 @@ fn text_fields<'a>(root: &'a UiNode, out: &mut Vec<TextField<'a>>) {
             state_key,
             value,
             placeholder,
+            submit_action_id,
             ..
         } = node
         {
@@ -228,6 +242,7 @@ fn text_fields<'a>(root: &'a UiNode, out: &mut Vec<TextField<'a>>) {
                 state_key,
                 value,
                 placeholder: placeholder.as_deref(),
+                bound: submit_action_id.is_some(),
             });
         }
     });
@@ -596,10 +611,7 @@ impl SameAppView {
         self.chat_inline.pass += 1;
         let modal = self.chat_inline.modal.clone();
         for (key, entry) in self.chat_inline.blocks.get_mut().iter_mut() {
-            let native = NATIVE_INLINE
-                .iter()
-                .any(|(id, _)| *id == entry.extension_id);
-            if native
+            if entry.is_native()
                 && entry.seen != pass
                 && Some(key) != modal.as_ref()
                 && !entry.holds_typed_text(cx)
@@ -617,7 +629,27 @@ impl SameAppView {
                     .entry((key.element_id(), field.state_key.to_string()))
                     .or_insert_with(|| {
                         let placeholder = field.placeholder.unwrap_or_default().to_string();
-                        cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+                        let input =
+                            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                        let key = key.clone();
+                        let state_key = field.state_key.to_string();
+                        entry.subscriptions.push(cx.subscribe_in(
+                            &input,
+                            window,
+                            move |this, input, event: &InputEvent, window, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    let value = input.read(cx).value().to_string();
+                                    this.chat_inline_typed(
+                                        key.clone(),
+                                        &state_key,
+                                        value,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        ));
+                        input
                     });
                 // Only a changed tree value replaces what the user typed.
                 if entry.seeded.get(field.state_key).map(String::as_str) != Some(field.value) {
@@ -629,6 +661,42 @@ impl SameAppView {
                 }
             }
         }
+    }
+
+    /// Typing into a bound field of a native block updates it locally right away.
+    /// WASM blocks only receive the text when the user submits the field.
+    fn chat_inline_typed(
+        &mut self,
+        key: BlockKey,
+        state_key: &str,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let mut blocks = self.chat_inline.blocks.borrow_mut();
+            let Some(entry) = blocks.get(&key) else {
+                return;
+            };
+            // `seeded` also matches when the change came from the tree itself.
+            if entry.native.is_none()
+                || entry.streaming
+                || entry.live
+                || entry.seeded.get(state_key) == Some(&value)
+            {
+                return;
+            }
+            let Some(Ok(tree)) = &entry.outcome else {
+                return;
+            };
+            let mut fields = Vec::new();
+            text_fields(&tree.root, &mut fields);
+            if !fields.iter().any(|f| f.bound && f.state_key == state_key) {
+                return;
+            }
+            entry.seeded.insert(state_key.to_string(), value.clone());
+        }
+        self.chat_inline_action(key, format!("set:{state_key}"), value.into(), window, cx);
     }
 
     /// A widget of a rendered block was used: view changes stay in the block's
@@ -890,7 +958,16 @@ impl SameAppView {
                 self.note(NoteKind::Info, t(lang, "コピーしました", "Copied"));
             }
             if let Some(draft) = response.draft_prompt {
-                if self.prompt_input.read(cx).value().trim().is_empty() {
+                if draft.trim_start().starts_with('/') || self.mentions_skill(&draft) {
+                    self.note(
+                        NoteKind::Info,
+                        t(
+                            lang,
+                            "生成 UI からコマンドやスキル呼び出しは挿入できません",
+                            "Generated UI cannot insert commands or skill calls",
+                        ),
+                    );
+                } else if self.prompt_input.read(cx).value().trim().is_empty() {
                     self.prompt_input
                         .update(cx, |input, cx| input.set_value(draft, window, cx));
                 } else {
@@ -910,6 +987,16 @@ impl SameAppView {
             }
         }
         self.chat_inline_changed(&key, cx);
+    }
+
+    /// Whether sending `text` would invoke one of the user's `$skill`s.
+    fn mentions_skill(&self, text: &str) -> bool {
+        let names = extract_dollar_skill_names(text);
+        !names.is_empty()
+            && self
+                .available_prompt_skills()
+                .iter()
+                .any(|s| names.iter().any(|n| s.name.eq_ignore_ascii_case(n)))
     }
 
     fn save_chat_inline_state(&mut self, key: &BlockKey, state: Map<String, Value>) {
@@ -968,11 +1055,11 @@ impl SameAppView {
                     "応答の完了を待ち、入力欄と添付を空にしてから送信してください",
                     "Wait for the reply to finish and empty the composer and attachments first",
                 ))
-            } else if prompt.trim_start().starts_with('/') {
+            } else if prompt.trim_start().starts_with('/') || self.mentions_skill(&prompt) {
                 Some(t(
                     lang,
-                    "生成 UI からコマンドは送信できません",
-                    "Generated UI cannot send commands",
+                    "生成 UI からコマンドやスキル呼び出しは送信できません",
+                    "Generated UI cannot send commands or invoke skills",
                 ))
             } else {
                 None

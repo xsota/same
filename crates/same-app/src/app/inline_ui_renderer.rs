@@ -26,156 +26,17 @@ use self::diagram::{render_diagram, DiagramSpec};
 use self::svg_view::{render_svg_node, SvgImageCache};
 use self::theme_contrast::tone_color_aa;
 use self::vector_canvas::{render_vector_scene, VectorScene};
-use super::SameAppView;
 use crate::i18n::t;
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _,
+    div, prelude::FluentBuilder as _, px, AnyElement, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
 };
 use gpui_component::input::InputState;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme};
+use gpui_component::{Icon, IconName, Sizable as _, StyledExt as _, Theme};
 use same_core::Language;
-use same_ext_api::ui::{DeclarativeUiTree, UiAlign, UiNode, UiSection, UiTextSize, UiTone};
-use std::cell::RefCell;
+use same_ext_api::ui::{UiAlign, UiNode, UiSection, UiTextSize, UiTone};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
-
-/// Callback invoked when a chat inline UI control triggers an extension action.
-#[allow(dead_code)]
-pub(in crate::app) type OnInlineAction =
-    Rc<dyn Fn(String, serde_json::Value, &mut gpui::Window, &mut gpui::App)>;
-
-thread_local! {
-    static CHAT_INLINE_UI_STORE: RefCell<InlineUiStore> = RefCell::new(InlineUiStore::default());
-    static CHAT_INLINE_EMPTY_INPUTS: HashMap<(String, String), Entity<InputState>> = HashMap::new();
-}
-
-/// Renders a validated `DeclarativeUiTree` for an inline chat block using the
-/// shared native GPUI renderer, persisting ephemeral view state (tabs,
-/// accordions, chart kind/legend toggles, diagram highlights, control values)
-/// per `scope_id`.
-#[allow(dead_code)]
-pub(in crate::app) fn render_inline_tree(
-    tree: &DeclarativeUiTree,
-    scope_id: &str,
-    lang: Language,
-    actions_enabled: bool,
-    on_action: OnInlineAction,
-    cx: &mut Context<SameAppView>,
-) -> AnyElement {
-    let theme = cx.theme().clone();
-    let available_width = (cx.entity().read(cx).viewport_width - 360.0).max(280.0);
-    let view = cx.entity().downgrade();
-    let scope_owned = scope_id.to_string();
-
-    CHAT_INLINE_UI_STORE.with(|cell| {
-        cell.borrow_mut().collect_defaults(scope_id, &tree.root);
-        let store = cell.borrow();
-        CHAT_INLINE_EMPTY_INPUTS.with(|empty_inputs| {
-            let render_ctx = InlineRenderCtx {
-                scope_id,
-                surface_key: scope_id,
-                available_width,
-                lang,
-                theme: &theme,
-                store: &store,
-                text_inputs: empty_inputs,
-            };
-            render_inline_ui_node(&render_ctx, &tree.root, 0, move |ev, window, app| {
-                let mut dispatch: Option<(String, serde_json::Value)> = None;
-                CHAT_INLINE_UI_STORE.with(|store_cell| {
-                    let mut st = store_cell.borrow_mut();
-                    match ev {
-                        InlineUiEvent::Action { action_id } => {
-                            let mut map = serde_json::Map::new();
-                            st.export_scope_values(&scope_owned, &mut map);
-                            dispatch = Some((action_id, serde_json::Value::Object(map)));
-                        }
-                        InlineUiEvent::SetNumber {
-                            state_key,
-                            value,
-                            action_id,
-                        } => {
-                            st.numbers
-                                .insert((scope_owned.clone(), state_key.clone()), value);
-                            if let Some(aid) = action_id {
-                                dispatch = Some((aid, serde_json::json!({ state_key: value })));
-                            }
-                        }
-                        InlineUiEvent::SetBool {
-                            state_key,
-                            value,
-                            action_id,
-                        } => {
-                            st.booleans
-                                .insert((scope_owned.clone(), state_key.clone()), value);
-                            if let Some(aid) = action_id {
-                                dispatch = Some((aid, serde_json::json!({ state_key: value })));
-                            }
-                        }
-                        InlineUiEvent::SetChoice {
-                            state_key,
-                            value,
-                            action_id,
-                        } => {
-                            st.choices
-                                .insert((scope_owned.clone(), state_key.clone()), value.clone());
-                            if let Some(aid) = action_id {
-                                dispatch = Some((aid, serde_json::json!({ state_key: value })));
-                            }
-                        }
-                        InlineUiEvent::ToggleMultiChoice {
-                            state_key,
-                            value,
-                            action_id,
-                        } => {
-                            st.toggle_checklist_item(&scope_owned, &state_key, &value);
-                            if let Some(aid) = action_id {
-                                let vals = st
-                                    .multi_choices
-                                    .get(&(scope_owned.clone(), state_key.clone()))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                dispatch = Some((aid, serde_json::json!({ state_key: vals })));
-                            }
-                        }
-                        InlineUiEvent::SelectTab { node_key, index } => {
-                            st.active_tabs.insert(node_key, index);
-                        }
-                        InlineUiEvent::ToggleAccordion { node_key, index } => {
-                            st.toggle_accordion_section(&node_key, index);
-                        }
-                        InlineUiEvent::SetChartKind { node_key, kind } => {
-                            st.chart_kinds.insert(node_key, kind);
-                        }
-                        InlineUiEvent::ToggleChartSeries {
-                            node_key,
-                            series_idx,
-                        } => {
-                            st.toggle_chart_series(&node_key, series_idx);
-                        }
-                        InlineUiEvent::SelectDiagramNode { node_key, node_id } => match node_id {
-                            Some(id) => {
-                                st.active_diagram_nodes.insert(node_key, id);
-                            }
-                            None => {
-                                st.active_diagram_nodes.remove(&node_key);
-                            }
-                        },
-                    }
-                });
-                if actions_enabled {
-                    if let Some((aid, val)) = dispatch {
-                        on_action(aid, val, window, app);
-                    }
-                }
-                let _ = view.update(app, |_, cx| cx.notify());
-            })
-        })
-    })
-}
 
 /// Per-scope UI state for inline and WASM declarative UI trees:
 /// holds interactive control values, tab/accordion view state, chart toggles,

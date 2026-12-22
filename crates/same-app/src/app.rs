@@ -1203,7 +1203,7 @@ impl SameAppView {
         let config = AppConfig::load_or_default(&paths)?;
         let storage = Arc::new(Storage::open_with(
             &paths.db_file,
-            same_ext_quest::storage_extensions(),
+            crate::native_extensions::storage_extensions(),
         )?);
         // No agent process survives a restart: sessions persisted as running
         // would otherwise show a Stop button that can never do anything.
@@ -1219,7 +1219,7 @@ impl SameAppView {
         let events = EventBus::new(1024);
         let wasm_manager =
             same_ext_wasm::WasmExtensionManager::new(Arc::clone(&storage), events.clone())?;
-        let mut native_tools = same_ext_quest::mcp::native_tools();
+        let mut native_tools = crate::native_extensions::native_tools();
         native_tools.register_dynamic(same_ext_wasm::WasmMcpBridge::with_manager(
             wasm_manager.clone(),
         ));

@@ -861,4 +861,71 @@ mod tests {
         assert_eq!(runs[0].status, AgentRunStatus::Running);
         Ok(())
     }
+
+    #[test]
+    fn generative_ui_guidance_and_tool_follow_the_extension_switch() -> anyhow::Result<()> {
+        let extension = same_ext_generative_ui::EXTENSION_ID;
+        let storage = Arc::new(Storage::open_in_memory_with(
+            crate::native_extensions::storage_extensions(),
+        )?);
+        let workspace = storage.create_workspace("Workspace")?;
+        let project = storage.create_project(&workspace.id, "Project", "/tmp/same-ps", "")?;
+        let session =
+            storage.create_session(&project.id, None, DEFAULT_SESSION_TITLE, "codex", None)?;
+        // Memory is off in `job`, so only the extension can turn native MCP on.
+        let prepare = |job: PromptStartJob| {
+            let Preparation::Ready(ready) = job.prepare(&AtomicBool::new(false)) else {
+                panic!("expected a ready prompt");
+            };
+            ready.request
+        };
+        let tool_names = |request: &PromptRequest| -> anyhow::Result<Vec<String>> {
+            let mcp = request.mcp_context.as_ref().expect("mcp context");
+            let policy = same_mcp::resolve_mcp_policy(
+                &storage,
+                &same_mcp::McpScopeContext {
+                    project_id: mcp.project_id.clone(),
+                    session_id: Some(session.id.clone()),
+                    native_mcp_enabled: mcp.native_mcp_enabled,
+                    disable_project_memory: !mcp.allow_project_memory,
+                    allow_personal_memory_read: mcp.allow_personal_memory_read,
+                    extension: mcp.extension.clone(),
+                    ..Default::default()
+                },
+            )?;
+            Ok(crate::native_extensions::native_tools()
+                .list_tools(&policy.native, false)
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect())
+        };
+        let guidance = same_ext_generative_ui::mcp::PROMPT_GUIDANCE;
+
+        let request = prepare(job(storage.clone(), project.clone(), session.clone()));
+        assert!(request.prompt.starts_with(guidance));
+        assert!(request.prompt.ends_with("hello"));
+        // Forcing native MCP on must not bring the disabled memory tools along.
+        assert_eq!(
+            tool_names(&request)?,
+            [same_ext_generative_ui::mcp::SPEC_TOOL_NAME]
+        );
+
+        // A new provider session after a switch gets the hint and the
+        // message a block's submit action sent.
+        let mut switched = job(storage.clone(), project.clone(), session.clone());
+        let mut chosen = switched.user_msg.clone();
+        chosen.id = Uuid::new_v4().to_string();
+        chosen.content = "I choose plan B".into();
+        switched.prior_messages = vec![chosen];
+        switched.had_prior_messages = true;
+        let request = prepare(switched);
+        assert!(request.prompt.contains(guidance));
+        assert!(request.prompt.contains("I choose plan B"));
+
+        storage.set_extension_enabled(extension, false)?;
+        let request = prepare(job(storage.clone(), project, session.clone()));
+        assert_eq!(request.prompt, "hello");
+        assert!(tool_names(&request)?.is_empty());
+        Ok(())
+    }
 }

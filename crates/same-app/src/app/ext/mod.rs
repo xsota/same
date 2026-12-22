@@ -28,6 +28,7 @@ use super::*;
 use std::any::Any;
 use std::collections::hash_map::DefaultHasher;
 
+pub(in crate::app) mod generative_ui;
 pub(in crate::app) mod quest;
 pub(in crate::app) mod wasm_ui;
 
@@ -437,18 +438,26 @@ pub(in crate::app) fn compose_prompt_extensions(
     has_external_session: bool,
     consume_fresh: bool,
 ) -> PromptExtensionResult {
-    quest::compose_quest_prompt_extension(
+    let mut result = quest::compose_quest_prompt_extension(
         storage,
         session,
         project,
         had_prior_messages,
         has_external_session,
         consume_fresh,
-    )
+    );
+    // `None` while disabled, so neither the hint nor the MCP tool is offered.
+    if let Some(guidance) = same_ext_generative_ui::mcp::prompt_guidance(storage) {
+        let rest = result.session_prefix.unwrap_or_default();
+        result.session_prefix = Some(format!("{guidance}\n\n{rest}"));
+        result.force_native_mcp = true;
+    }
+    result
 }
 
 /// Every statically linked Official Native Extension with a GUI part.
-pub(in crate::app) static NATIVE_UI_EXTENSIONS: &[&dyn NativeUiExtension] = &[&quest::QuestUi];
+pub(in crate::app) static NATIVE_UI_EXTENSIONS: &[&dyn NativeUiExtension] =
+    &[&quest::QuestUi, &generative_ui::GenerativeUi];
 
 /// The registered extension `extension_id`, enabled or not.
 pub(in crate::app) fn registered(extension_id: &str) -> Option<&'static dyn NativeUiExtension> {

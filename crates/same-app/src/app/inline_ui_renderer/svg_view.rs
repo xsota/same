@@ -468,8 +468,28 @@ struct CachedSvgEntry {
     height: f32,
 }
 
+/// Wraps engine output, whose root always carries numeric `width` and `height`.
+fn engine_svg(source: &str) -> SanitizedSvg {
+    let root = source.split('>').next().unwrap_or_default();
+    let size = |name: &str, default: f32| {
+        root.split_once(&format!(" {name}=\""))
+            .and_then(|(_, rest)| rest.split('"').next()?.parse::<f32>().ok())
+            .map_or(default, |v| v.clamp(24.0, MAX_SVG_DIM))
+    };
+    SanitizedSvg {
+        width: size("width", 320.0),
+        height: size("height", 180.0),
+        bytes: source.as_bytes().to_vec(),
+    }
+}
+
 /// Bounded LRU cache of sanitized GPUI SVG `Image` objects.
 pub struct SvgImageCache {
+    /// The sources were re-serialised by the native engine's sanitizer with
+    /// theme colours already applied: sanitizing them again here would recolour
+    /// its backgrounds and reject harmless text such as "Data:". Never set for
+    /// trees that come from sandboxed extensions.
+    pub engine_output: bool,
     capacity: usize,
     entries: RefCell<VecDeque<CachedSvgEntry>>,
 }
@@ -483,6 +503,7 @@ impl Default for SvgImageCache {
 impl SvgImageCache {
     pub fn new(capacity: usize) -> Self {
         Self {
+            engine_output: false,
             capacity: capacity.max(1),
             entries: RefCell::new(VecDeque::new()),
         }
@@ -513,7 +534,11 @@ impl SvgImageCache {
                 }
             }
         }
-        let sanitized = sanitize_svg(source, bg, fg)?;
+        let sanitized = if self.engine_output {
+            engine_svg(source)
+        } else {
+            sanitize_svg(source, bg, fg)?
+        };
         let image = Arc::new(Image::from_bytes(ImageFormat::Svg, sanitized.bytes));
         let out = (Arc::clone(&image), sanitized.width, sanitized.height);
         let mut entries = self.entries.borrow_mut();
@@ -551,7 +576,12 @@ pub fn render_svg_node(
     theme: &Theme,
     lang: Language,
 ) -> AnyElement {
-    match cache.get_or_sanitize(source, theme.sidebar, theme.foreground) {
+    let surface = if cache.engine_output {
+        theme.background
+    } else {
+        theme.sidebar
+    };
+    match cache.get_or_sanitize(source, surface, theme.foreground) {
         Ok((image, w, h)) => {
             let cap_w = max_width.clamp(120.0, 760.0);
             let scale = if w > cap_w { cap_w / w } else { 1.0 };
@@ -571,7 +601,7 @@ pub fn render_svg_node(
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(theme.border)
-                .bg(theme.sidebar)
+                .bg(surface)
                 .items_center()
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .child(
@@ -702,5 +732,41 @@ mod tests {
         assert_eq!(cache.len(), 2);
         // Sanity check contrast helper linkage
         assert!(contrast_ratio_hsla(fg, bg) >= 4.5);
+    }
+
+    #[test]
+    fn native_engine_output_is_shown_unchanged_in_every_theme() {
+        use same_core::{ColorTheme, ThemeMode};
+        use same_ext_api::ChatInlineTheme as T;
+        use same_ext_generative_ui::svg::{sanitize_svg as engine_sanitize, SvgPalette};
+
+        let source = r#"<svg viewBox="0 0 120 40"><rect width="120" height="40" fill="$surface" stroke="$border"/><rect width="40" height="20" fill="$accent"/><text x="2" y="12" fill="$on-accent">Data: 42</text></svg>"#;
+        for (inline, color, mode) in [
+            (T::OceanDark, ColorTheme::Ocean, ThemeMode::Dark),
+            (T::OceanLight, ColorTheme::Ocean, ThemeMode::Light),
+            (T::ClassicDark, ColorTheme::Classic, ThemeMode::Dark),
+            (T::ClassicLight, ColorTheme::Classic, ThemeMode::Light),
+            (T::TwilightDark, ColorTheme::Twilight, ThemeMode::Dark),
+            (T::TwilightLight, ColorTheme::Twilight, ThemeMode::Light),
+            (T::SakuraDark, ColorTheme::Sakura, ThemeMode::Dark),
+            (T::SakuraLight, ColorTheme::Sakura, ThemeMode::Light),
+        ] {
+            let engine = SvgPalette::for_theme(inline);
+            let app = crate::theme::palette(color, mode);
+            // The engine draws for the background the app paints behind it.
+            assert_eq!(engine.bg, app.background);
+            let clean = engine_sanitize(source, &engine).unwrap();
+            let (bg, fg) = (
+                rgb_u32_to_hsla(app.background),
+                rgb_u32_to_hsla(app.foreground),
+            );
+            let mut cache = SvgImageCache::new(1);
+            // The host's own filter is for untrusted markup and would refuse this.
+            assert!(cache.get_or_sanitize(&clean, bg, fg).is_err());
+            cache.engine_output = true;
+            let (image, width, height) = cache.get_or_sanitize(&clean, bg, fg).unwrap();
+            assert_eq!(image.bytes, clean.as_bytes());
+            assert_eq!((width, height), (120.0, 40.0));
+        }
     }
 }

@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod brand;
 mod i18n;
+mod native_extensions;
 mod theme;
 mod updater;
 mod workspace_fs;
@@ -159,9 +160,9 @@ fn run_mcp_serve_cli(args: &[String]) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let storage = std::sync::Arc::new(same_core::Storage::open_with(
         &db_path,
-        same_ext_quest::storage_extensions(),
+        native_extensions::storage_extensions(),
     )?);
-    let mut tools = same_ext_quest::mcp::native_tools();
+    let mut tools = native_extensions::native_tools();
     if let Ok(bridge) = same_ext_wasm::WasmMcpBridge::for_storage(std::sync::Arc::clone(&storage)) {
         tools.register_dynamic(bridge);
     }
