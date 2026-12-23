@@ -2,7 +2,7 @@
 
 SAME supports two kinds of extensions:
 
-- **Native Extensions (`kind = "native"`)**: Official features compiled directly into SAME (`crates/same-ext-quest`, ID `same.quest`).
+- **Native Extensions (`kind = "native"`)**: Official features compiled directly into SAME (`crates/same-ext-quest` / `same.quest`, `crates/same-ext-generative-ui` / `same.generative-ui`).
 - **Sandboxed Extensions (`kind = "wasm"`)**: Community and third-party extensions compiled to WebAssembly Component Model (`.wasm`) binaries, executed in an isolated **Wasmtime** sandbox via the `same:extension@1.0.0` WIT contract (`wit/same-extension.wit`).
 
 Third-party developers do **not** need to fork SAME or rebuild the SAME desktop binary. Users can install your `.wasm` package at runtime via **Settings → Extensions** or the `same-ext` CLI.
@@ -133,6 +133,7 @@ Supported surfaces (declared under `[contributions]` in `extension.toml`):
 | Main View | `[[contributions.views]]` | `"view"` |
 | Left Sidebar Section | `[[contributions.sidebar]]` | `"sidebar"` |
 | Right Panel Tab | `[[contributions.panels]]` | `"panel"` |
+| Chat Inline Block | `[[contributions.chat_inline]]` | `"chat_inline"` |
 | Settings Schema | `[[contributions.settings]]` | Host-rendered in Settings → Extensions |
 | Command Palette | `[[contributions.commands]]` | Dispatched via `on_command(id)` |
 | Global Inbox & Toasts | `notifications = true` capability | `notifications::notify` / `upsert_inbox_item` |
