@@ -171,10 +171,10 @@ impl SameAppView {
                                     if restored_standalone.insert(sid.clone())
                                         && (unarchived_by_pin
                                             || view.storage.restore_session(sid, now).is_ok())
-                                        {
-                                            report.archived_sessions =
-                                                report.archived_sessions.saturating_sub(1);
-                                        }
+                                    {
+                                        report.archived_sessions =
+                                            report.archived_sessions.saturating_sub(1);
+                                    }
                                 }
                             }
                         }
